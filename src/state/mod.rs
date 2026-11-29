@@ -536,6 +536,8 @@ pub struct AppState {
 
     /// Whether the app should quit on next tick
     pub should_quit:      bool,
+    /// Whether the app should relaunch into the newly installed binary after cleanup
+    pub should_relaunch:  bool,
 
     /// Exit confirmation popup modal state (guards against accidental `q` / `Esc` presses)
     pub exit_confirm_open:   bool,
@@ -1039,6 +1041,7 @@ impl AppState {
             preload_done:     0,
             preload_generation: 0,
             should_quit:      false,
+            should_relaunch:  false,
             exit_confirm_open: false,
             exit_confirm_cursor: 0,
             context_menu: None,

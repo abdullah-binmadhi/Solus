@@ -2229,7 +2229,7 @@ async fn main() -> anyhow::Result<()> {
                         state.overlay_base = state.current_base_screen();
                         state.screen = Screen::UpdateModal;
                     }
-                    state.show_toast(format!("󰄬 Solus updated to {}! Press Enter to exit.", version), unix_now());
+                    state.show_toast(format!("󰄬 Solus updated to {}! Press Enter to relaunch now.", version), unix_now());
                 }
                 AppMessage::UpdateFailed(err) => {
                     state.is_updating = false;
@@ -2701,6 +2701,22 @@ async fn main() -> anyhow::Result<()> {
         DisableBracketedPaste,
     )?;
     terminal.show_cursor()?;
+
+    if state.should_relaunch {
+        if let Ok(exe) = std::env::current_exe() {
+            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let _ = std::process::Command::new(&exe).args(&args).exec();
+            }
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new(&exe).args(&args).spawn();
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2935,8 +2951,12 @@ async fn handle_update_modal(
         }
         state::UpdateModalPhase::RestartRequired { .. } => {
             match key.code {
-                KeyCode::Enter | KeyCode::Char('q') => {
-                    // Gracefully exit Solus so user can relaunch into the new version
+                KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Char('u') | KeyCode::Char('U') => {
+                    // Gracefully exit and relaunch directly into the newly installed binary
+                    state.should_relaunch = true;
+                    state.should_quit = true;
+                }
+                KeyCode::Char('q') => {
                     state.should_quit = true;
                 }
                 KeyCode::Esc => {

@@ -50,7 +50,6 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         UpdateModalPhase::Failed { .. } => " ⚠ Solus Update Notice ⚠ ".to_string(),
     };
 
-    let modal_bg = Color::Rgb(15, 16, 25);
     let block = Block::default()
         .title(Span::styled(
             title,
@@ -61,8 +60,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         .title_alignment(Alignment::Center)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(modal_bg));
+        .border_style(Style::default().fg(border_color));
 
     let inner = block.inner(area).inner(Margin {
         horizontal: 1,

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 
 const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/abdullah-binmadhi/Solus/releases/latest";
+const GITHUB_MANIFEST_URL: &str =
+    "https://github.com/abdullah-binmadhi/Solus/releases/latest/download/latest.json";
 const USER_AGENT: &str = concat!("solus/", env!("CARGO_PKG_VERSION"));
 
 /// Asset entry in GitHub release response.
@@ -60,11 +62,11 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[NEW] 4-Stage Video Mastering & Unified Player Engines: Solus now powers mpv, mpv.net, and Celluloid with unified 4:4:4 chroma upscaling, Anime4K era restoration, debanding, and smooth motion interpolation. How to use: Open Settings ('s') or press 'a' (Shaders), 'd' (Deband), 'm' (Motion), and 'g' (Performance) during playback.",
-    "[NEW] Multi-Provider Stream Discovery & Clean/Hardsub Indicators: Automatically probes verified providers (ZokoAnime, MegaPlay Direct/Hardsub, Vidmoly, AnimeHeaven, AnimeGG, and HiAnime) with Clean [CLN] vs Hardsub [EN] tags and demuxed audio tracks. How to use: Press 'Enter' on an episode to pick a server and subtitle track cleanly (hardsubbed videos use their embedded subtitles only).",
-    "[NEW] Voice-Synced Subtitles (Audio Alignment + VAD): Automatically aligns external subtitles to dialogue using reference timing and voice-activity matching, and remembers clean provider offsets per anime. How to use: Press 'y' in the player to snap subtitles to speech immediately, or open the HUD ('i' / 'S') for manual delay steps.",
-    "[IMPROVED] Interactive Player HUD Controls: Skip Intro, Skip Outro, and Next Episode buttons live neatly inside the Solus HUD right under the SubSync bar for on-demand control without intrusive popups. How to use: Press 'i' or 'Shift+I' in the player to toggle or pin the HUD, or press 'Tab' to skip intro/outro and 'n' / 'N' for Next Episode.",
-    "[FIXED] Crisper Loading Screen & Thumbnail Persistence: Locked the launch loading bar alignment cleanly inside the Y2K card and fixed episode thumbnails disappearing after playback or overlays. How to use: Launch any episode with 'Enter'; your episode artwork stays intact when returning to menus.",
+    "[NEW] Right-Click Context Menus with Keybind Parity: Right-click any anime card on Home, episode on Detail, item in Watch Queue or Saved Playlists, Search result, or Release Calendar entry to play, enqueue, manage playlists, download, or toggle watchlist. How to use: Right-click any item (or press '.' to open via keyboard); every option shows its matching shortcut inline.",
+    "[IMPROVED] Transparent Settings & Update Overlays: Removed the solid dark backgrounds from Control Hub v2 ('s') and Update/What's New modals so your terminal transparency and wallpaper shine cleanly through every panel. How to use: Press 's' anywhere in Solus to open the transparent Control Hub.",
+    "[IMPROVED] Rate-Limit-Free Auto-Updater & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first to avoid API rate limits, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.",
+    "[IMPROVED] Separated Terminal & Solus Installers: First-time installs let you pick Ghostty or Kitty (macOS/Linux) and WezTerm, Rio, or Windows Terminal (Windows), while existing users can update cleanly with '--no-terminal' / '-NoTerminal'. How to use: Run the installer with '--no-terminal' anytime to update without touching your terminal.",
+    "[FIXED] Mid-Stream Crash Recovery & Wayland PiP: Prevented false auto-advance when a stream drops early, added automatic mid-stream recovery, Wayland PiP support for Hyprland/Sway, and OpenGL fallback on Linux GPU init errors. How to use: Playback automatically recovers mid-stream without losing your episode position.",
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -771,17 +773,36 @@ pub fn evaluate_release_update(
 }
 
 /// Check GitHub for the latest release in a non-blocking asynchronous call.
+///
+/// Prefers the rate-limit-free CDN `latest.json` manifest asset first, falling back
+/// to the GitHub Releases REST API if the manifest is unavailable.
 pub async fn check_for_updates(client: &reqwest::Client, current_version: &str) -> Result<Option<UpdateInfo>> {
-    let resp = client
-        .get(GITHUB_RELEASES_URL)
+    let manifest_release = match client
+        .get(GITHUB_MANIFEST_URL)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
         .timeout(Duration::from_secs(6))
         .send()
-        .await?
-        .error_for_status()?;
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp.json::<GitHubRelease>().await.ok(),
+        _ => None,
+    };
 
-    let release: GitHubRelease = resp.json().await?;
+    let release = match manifest_release {
+        Some(r) => r,
+        None => {
+            let resp = client
+                .get(GITHUB_RELEASES_URL)
+                .header(reqwest::header::USER_AGENT, USER_AGENT)
+                .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await?
+                .error_for_status()?;
+            resp.json().await?
+        }
+    };
+
     Ok(evaluate_release_update(
         release,
         current_version,
@@ -1093,11 +1114,11 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
         assert_eq!(notes.len(), 5);
-        assert!(notes.iter().any(|n| n.contains("4-Stage Video Mastering") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Multi-Provider Stream Discovery") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Voice-Synced Subtitles") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Interactive Player HUD Controls") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Loading Screen & Thumbnail Persistence") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Right-Click Context Menus") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Transparent Settings & Update Overlays") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Rate-Limit-Free Auto-Updater") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Separated Terminal & Solus Installers") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Mid-Stream Crash Recovery") && n.contains("How to use:")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
             assert!(!lower.contains("plain english"), "should not mention plain english: {n}");

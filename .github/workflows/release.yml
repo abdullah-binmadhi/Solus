@@ -129,10 +129,59 @@ jobs:
             echo "commit_msg=$commit_msg"
           } >> "$GITHUB_OUTPUT"
 
-      - name: generate sha256 checksums
+      - name: generate sha256 checksums and latest.json manifest
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TS: ${{ steps.meta.outputs.commit_ts }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          COMMIT_MSG: ${{ steps.meta.outputs.commit_msg }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           (cd artifacts && sha256sum solus-* ani-tui-* > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          tag = os.environ["RELEASE_TAG"]
+          sha = os.environ["RELEASE_SHA"]
+          ts = os.environ["RELEASE_TS"]
+          short_sha = os.environ["SHORT_SHA"]
+          commit_msg = os.environ["COMMIT_MSG"]
+          repo = os.environ["REPO_SLUG"]
+          base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+
+          notes_block = "\n".join([
+              f"<!-- solus-sha:{sha} -->",
+              f"<!-- solus-ts:{ts} -->",
+              "<!-- solus-notes-start -->",
+              "- [NEW] Right-Click Context Menus with Keybind Parity: Right-click any anime card on Home, episode on Detail, item in Watch Queue or Saved Playlists, Search result, or Release Calendar entry to play, enqueue, manage playlists, download, or toggle watchlist. How to use: Right-click any item (or press '.' to open via keyboard); every option shows its matching shortcut inline.",
+              "- [IMPROVED] Transparent Settings & Update Overlays: Removed the solid dark backgrounds from Control Hub v2 ('s') and Update/What's New modals so your terminal transparency and wallpaper shine cleanly through every panel. How to use: Press 's' anywhere in Solus to open the transparent Control Hub.",
+              "- [IMPROVED] Rate-Limit-Free Auto-Updater & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first to avoid API rate limits, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.",
+              "- [IMPROVED] Separated Terminal & Solus Installers: First-time installs let you pick Ghostty or Kitty (macOS/Linux) and WezTerm, Rio, or Windows Terminal (Windows), while existing users can update cleanly with '--no-terminal' / '-NoTerminal'. How to use: Run the installer with '--no-terminal' anytime to update without touching your terminal.",
+              "- [FIXED] Mid-Stream Crash Recovery & Wayland PiP: Prevented false auto-advance when a stream drops early, added automatic mid-stream recovery, Wayland PiP support for Hyprland/Sway, and OpenGL fallback on Linux GPU init errors. How to use: Playback automatically recovers mid-stream without losing your episode position.",
+              "<!-- solus-notes-end -->",
+              f"Automated build for commit `{short_sha}`: {commit_msg}",
+          ])
+
+          artifacts_dir = pathlib.Path("artifacts")
+          assets = []
+          for p in sorted(artifacts_dir.iterdir()):
+              if p.is_file() and p.name != "latest.json":
+                  assets.append({
+                      "name": p.name,
+                      "browser_download_url": f"{base_dl}/{p.name}",
+                  })
+
+          manifest = {
+              "tag_name": tag,
+              "body": notes_block,
+              "assets": assets,
+          }
+          (artifacts_dir / "latest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
 
       - name: create release
         uses: softprops/action-gh-release@v2
@@ -143,11 +192,11 @@ jobs:
             <!-- solus-sha:${{ github.sha }} -->
             <!-- solus-ts:${{ steps.meta.outputs.commit_ts }} -->
             <!-- solus-notes-start -->
-            - [NEW] Right-Click Context Menus with Keybind Parity: Right-click any anime card on Home, episode on Detail, item in Watch Queue or Saved Playlists, Search result, or Release Calendar entry to play, enqueue, manage playlists, download, or toggle watchlist—with matching keyboard shortcuts shown inline (or press '.' to open via keyboard).
-            - [IMPROVED] Transparent Settings Overlay (Control Hub v2): Removed the solid black backgrounds from the Settings panels so your terminal transparency and wallpaper shine cleanly through every section. How to use: Press 's' anywhere in Solus to open the redesigned transparent Control Hub.
-            - [IMPROVED] Separated Terminal & Solus Installers: First-time installs now let you choose Ghostty or Kitty on macOS/Linux (--terminal ghostty|kitty) and WezTerm, Rio, or Windows Terminal on Windows (-Terminal wezterm|rio|wt), while existing users can install or update Solus cleanly without touching their terminal (--no-terminal / -NoTerminal) with automatic SHA256 verification.
-            - [FIXED] Mid-Stream Crash Recovery & Playback Stability: Prevented false auto-advance when a stream drops early and added automatic mid-stream recovery, plus Wayland Picture-in-Picture support for Hyprland and Sway and automatic OpenGL fallback on Linux GPU init errors.
-            - [FIXED] Safer Self-Updater Architecture Checks: Verified exact linux-aarch64 asset matching and ELF architecture validation before installing updates.
+            - [NEW] Right-Click Context Menus with Keybind Parity: Right-click any anime card on Home, episode on Detail, item in Watch Queue or Saved Playlists, Search result, or Release Calendar entry to play, enqueue, manage playlists, download, or toggle watchlist. How to use: Right-click any item (or press '.' to open via keyboard); every option shows its matching shortcut inline.
+            - [IMPROVED] Transparent Settings & Update Overlays: Removed the solid dark backgrounds from Control Hub v2 ('s') and Update/What's New modals so your terminal transparency and wallpaper shine cleanly through every panel. How to use: Press 's' anywhere in Solus to open the transparent Control Hub.
+            - [IMPROVED] Rate-Limit-Free Auto-Updater & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first to avoid API rate limits, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.
+            - [IMPROVED] Separated Terminal & Solus Installers: First-time installs let you pick Ghostty or Kitty (macOS/Linux) and WezTerm, Rio, or Windows Terminal (Windows), while existing users can update cleanly with '--no-terminal' / '-NoTerminal'. How to use: Run the installer with '--no-terminal' anytime to update without touching your terminal.
+            - [FIXED] Mid-Stream Crash Recovery & Wayland PiP: Prevented false auto-advance when a stream drops early, added automatic mid-stream recovery, Wayland PiP support for Hyprland/Sway, and OpenGL fallback on Linux GPU init errors. How to use: Playback automatically recovers mid-stream without losing your episode position.
             <!-- solus-notes-end -->
             Automated build for commit `${{ steps.meta.outputs.short_sha }}`: ${{ steps.meta.outputs.commit_msg }}
           files: artifacts/*
