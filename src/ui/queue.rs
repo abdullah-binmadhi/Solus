@@ -129,7 +129,7 @@ fn current_unix() -> u64 {
 }
 
 /// Render the centered Split-Bento Watch Session Queue & Saved Playlists Hub (`[Q]`).
-pub fn render_overlay(frame: &mut Frame, state: &AppState) {
+pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
     let frame_area = frame.area();
     let (pct_x, pct_y) = modal_pct(frame_area);
     let area = centered_rect(pct_x, pct_y, frame_area);
@@ -226,7 +226,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
 fn render_session_queue_pane(
     frame: &mut Frame,
     area:  Rect,
-    state: &AppState,
+    state: &mut AppState,
     theme: &ThemePalette,
     now:   u64,
 ) {
@@ -402,14 +402,24 @@ fn render_session_queue_pane(
                 .saturating_sub(max_items_visible.saturating_sub(1))
         };
 
-        for (rel_idx, item) in state
+        let mut queue_hitboxes: Vec<(Rect, crate::state::ContextTarget)> = Vec::new();
+        for (vis_i, (rel_idx, item)) in state
             .queue
             .items
             .iter()
             .enumerate()
             .skip(start)
             .take(max_items_visible.max(1))
+            .enumerate()
         {
+            let row_y = chunks[1].y + 1 + (vis_i * rows_per_item) as u16;
+            if row_y < chunks[1].bottom() {
+                let row_h = (rows_per_item as u16).min(chunks[1].bottom().saturating_sub(row_y));
+                queue_hitboxes.push((
+                    Rect::new(chunks[1].x, row_y, chunks[1].width, row_h),
+                    crate::state::ContextTarget::QueueItem { index: rel_idx },
+                ));
+            }
             let selected = focused && rel_idx == state.queue_cursor;
             let status = item.status(now);
             let badge = status.badge();
@@ -487,6 +497,7 @@ fn render_session_queue_pane(
         }
 
         frame.render_widget(Paragraph::new(lines), chunks[1]);
+        state.ui_hitboxes.extend(queue_hitboxes);
     }
 
     // 3. Bottom Session Status Bar
@@ -539,7 +550,7 @@ fn render_session_queue_pane(
 fn render_saved_playlists_pane(
     frame: &mut Frame,
     area:  Rect,
-    state: &AppState,
+    state: &mut AppState,
     theme: &ThemePalette,
 ) {
     let focused = state.queue_focus_pane == 1;
@@ -571,6 +582,10 @@ fn render_saved_playlists_pane(
     if inner.width < 12 || inner.height < 6 {
         return;
     }
+
+    state
+        .ui_hitboxes
+        .push((inner, crate::state::ContextTarget::SavedPlaylistsEmpty));
 
     if state.saved_playlists.is_empty() {
         let chunks = Layout::default()
@@ -644,13 +659,23 @@ fn render_saved_playlists_pane(
         let start = state.playlist_cursor.saturating_sub(max_vis.saturating_sub(1));
         let mut lines = Vec::new();
 
-        for (idx, pl) in state
+        let mut pl_hitboxes: Vec<(Rect, crate::state::ContextTarget)> = Vec::new();
+        for (vis_i, (idx, pl)) in state
             .saved_playlists
             .iter()
             .enumerate()
             .skip(start)
             .take(max_vis)
+            .enumerate()
         {
+            let row_y = chunks[0].y + (vis_i * 2) as u16;
+            if row_y < chunks[0].bottom() {
+                let row_h = 2u16.min(chunks[0].bottom().saturating_sub(row_y));
+                pl_hitboxes.push((
+                    Rect::new(chunks[0].x, row_y, chunks[0].width, row_h),
+                    crate::state::ContextTarget::SavedPlaylist { index: idx },
+                ));
+            }
             let selected = idx == state.playlist_cursor;
             let row_bg = if selected { BG_CARD_ACTIVE } else { BG_MODAL };
             let ptr = if selected { " ▶ ◈ " } else { "   ◈ " };
@@ -701,6 +726,7 @@ fn render_saved_playlists_pane(
         }
 
         frame.render_widget(Paragraph::new(lines), chunks[0]);
+        state.ui_hitboxes.extend(pl_hitboxes);
     }
 
     // Bottom preview pane: items of selected playlist (interactive editor when playlist_focus_items)
@@ -1200,7 +1226,7 @@ mod tests {
 
         for (w, h) in [(80u16, 24u16), (124u16, 38u16)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            terminal.draw(|f| render_overlay(f, &state)).unwrap();
+            terminal.draw(|f| render_overlay(f, &mut state)).unwrap();
             let buf = terminal.backend().buffer();
             let mut rendered = String::new();
             for y in 0..h {

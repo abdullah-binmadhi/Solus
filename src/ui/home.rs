@@ -1325,6 +1325,14 @@ fn render_bento_split(frame: &mut Frame, area: Rect, state: &mut AppState, data:
         if rect.x + rect.width <= cw_inner.x + cw_inner.width {
             let progress = data.progress_labels.get(&anime.id).map(String::as_str);
             let selected = cw_active && (cw_start + i == cw_offset);
+            state.ui_hitboxes.push((
+                rect,
+                crate::state::ContextTarget::HomeAnime {
+                    anime: anime.clone(),
+                    row: CategoryRow::ContinueWatching,
+                    index: cw_start + i,
+                },
+            ));
             render_card(frame, rect, anime, selected, None, progress, state);
         }
     }
@@ -1714,6 +1722,14 @@ fn render_watchlist_slots_widgets(
                         .get(&anime.id)
                         .copied()
                         .or(Some(WatchStatus::Planning));
+                    state.ui_hitboxes.push((
+                        *rect,
+                        crate::state::ContextTarget::HomeAnime {
+                            anime: anime.clone(),
+                            row: CategoryRow::Watchlist,
+                            index: *anime_idx,
+                        },
+                    ));
                     render_card_with_source(
                         frame,
                         *rect,
@@ -1809,6 +1825,14 @@ fn render_single_row(frame: &mut Frame, area: Rect, state: &mut AppState, row: &
             let progress = data.progress_labels.get(&anime.id).map(String::as_str);
             let rank = if ranked { Some(view_start + i + 1) } else { None };
             let selected = is_active && (view_start + i == offset);
+            state.ui_hitboxes.push((
+                rect,
+                crate::state::ContextTarget::HomeAnime {
+                    anime: anime.clone(),
+                    row: row.clone(),
+                    index: view_start + i,
+                },
+            ));
             render_card(frame, rect, anime, selected, rank, progress, state);
         }
     }

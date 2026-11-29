@@ -815,6 +815,13 @@ fn render_netflix_list(frame: &mut Frame, area: Rect, state: &mut AppState, anim
             width: inner.width.saturating_sub(if total_items > visible_cards { 1 } else { 0 }),
             height: card_height,
         };
+        state.ui_hitboxes.push((
+            card_rect,
+            crate::state::ContextTarget::DetailEpisode {
+                anime: anime.clone(),
+                episode: ep,
+            },
+        ));
 
         // Render card frame
         let border_color = if is_selected {
@@ -1098,7 +1105,15 @@ fn render_netflix_split(frame: &mut Frame, area: Rect, state: &mut AppState, ani
 
     let queue_inner_w = q_inner.width as usize;
     let mut q_lines = Vec::new();
-    for &ep in &state.episode_list[state.episode_offset..end_idx] {
+    let visible_eps: Vec<u32> = state.episode_list[state.episode_offset..end_idx].to_vec();
+    for (row_idx, ep) in visible_eps.into_iter().enumerate() {
+        state.ui_hitboxes.push((
+            Rect::new(q_inner.x, q_inner.y + row_idx as u16, q_inner.width, 1),
+            crate::state::ContextTarget::DetailEpisode {
+                anime: anime.clone(),
+                episode: ep,
+            },
+        ));
         let is_selected = ep == selected_ep;
         let is_aired = ep <= max_aired;
         let is_watched = state.watched_episodes.contains(&ep);

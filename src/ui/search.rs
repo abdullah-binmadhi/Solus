@@ -57,7 +57,7 @@ fn render_input(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 /// The results list below the input.
-fn render_results(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_results(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let theme = state.theme();
     let block = Block::default()
         .title(Span::styled(
@@ -124,6 +124,29 @@ fn render_results(frame: &mut Frame, area: Rect, state: &AppState) {
         area,
         &mut list_state,
     );
+
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    let offset = list_state.offset();
+    for (row_i, anime) in state
+        .search_results
+        .iter()
+        .skip(offset)
+        .take(inner.height as usize)
+        .enumerate()
+    {
+        state.ui_hitboxes.push((
+            Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1),
+            crate::state::ContextTarget::SearchAnime {
+                anime: anime.clone(),
+                index: offset + row_i,
+            },
+        ));
+    }
 }
 
 fn render_preview(frame: &mut Frame, area: Rect, state: &mut AppState) {

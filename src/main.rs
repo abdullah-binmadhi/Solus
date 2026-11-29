@@ -2508,12 +2508,16 @@ async fn main() -> anyhow::Result<()> {
             needs_redraw = true;
         }
 
-        if state.screen != last_screen {
+        if state.screen != last_screen || state.needs_terminal_clear {
             let returning_to_detail = state.screen == Screen::Detail;
             let _ = terminal.clear();
             if returning_to_detail {
                 state.invalidate_detail_image_protocols();
             }
+            if state.screen != last_screen {
+                state.context_menu = None;
+            }
+            state.needs_terminal_clear = false;
             last_screen = state.screen.clone();
             needs_redraw = true;
         }
@@ -2524,6 +2528,7 @@ async fn main() -> anyhow::Result<()> {
             let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
             let draw_res = terminal
                 .draw(|frame| {
+                state.ui_hitboxes.clear();
                 let base_screen = state.current_base_screen();
                 match state.screen {
                     Screen::Home => {
@@ -2606,11 +2611,14 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Screen::QueueModal => {
                         render_base_screen(frame, &mut state, &home_data, &base_screen);
-                        ui::queue::render_overlay(frame, &state);
+                        ui::queue::render_overlay(frame, &mut state);
                     }
                 }
                 if state.watchlist_target_prompt.is_some() {
                     ui::home::render_watchlist_target_modal(frame, &state);
+                }
+                if state.context_menu.is_some() {
+                    ui::context_menu::render_overlay(frame, &mut state, &home_data);
                 }
                 if state.exit_confirm_open {
                     ui::home::render_exit_confirm_modal(frame, &state);
@@ -2730,6 +2738,50 @@ async fn handle_key(
     if state.watchlist_target_prompt.is_some() {
         handle_watchlist_target_modal(key, state, home_data, pool, cfg, tx).await;
         return;
+    }
+
+    if let Some(menu) = state.context_menu.clone() {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                state.close_context_menu();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(ref mut m) = state.context_menu {
+                    m.cursor = m.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(ref mut m) = state.context_menu {
+                    if !m.hitboxes.is_empty() && m.cursor + 1 < m.hitboxes.len() {
+                        m.cursor += 1;
+                    }
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let selected = menu.hitboxes.get(menu.cursor).map(|(_, act)| *act);
+                let target = menu.target.clone();
+                state.close_context_menu();
+                if let Some(act) = selected {
+                    execute_context_menu_action(act, target, state, home_data, pool, cfg, tx).await;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Keyboard parity: `.` opens the context menu for the currently focused item
+    if key.code == KeyCode::Char('.')
+        && !state.is_loading
+        && !state.queue_save_mode
+        && state.playlist_transfer_mode.is_none()
+        && !state.is_batch_queue_modal_open
+    {
+        if let Some(target) = focused_context_target(state, home_data) {
+            let (tw, th) = crossterm::terminal::size().unwrap_or((100, 30));
+            state.open_context_menu(target, tw / 3, th / 3);
+            return;
+        }
     }
 
     if state.is_loading && state.screen == Screen::Home {
@@ -2909,6 +2961,260 @@ async fn handle_update_modal(
     }
 }
 
+/// Focus the app cursor/selection on the item referenced by a context menu target.
+fn focus_context_target(
+    target: &state::ContextTarget,
+    state: &mut AppState,
+    home_data: &ui::home::HomeData,
+    pool: &sqlx::SqlitePool,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    match target {
+        state::ContextTarget::HomeAnime { row, index, .. } => {
+            state.active_row = row.clone();
+            let key = match row {
+                state::CategoryRow::ContinueWatching => "continue_watching",
+                state::CategoryRow::Watchlist => "watchlist",
+                state::CategoryRow::Trending => "trending",
+                state::CategoryRow::Popular => "popular",
+                state::CategoryRow::TopRated => "top_rated",
+                state::CategoryRow::Seasonal => "seasonal",
+            };
+            state.row_offsets.insert(key.to_string(), *index);
+            refresh_home_cover(state, home_data, pool, tx);
+        }
+        state::ContextTarget::DetailEpisode { episode, .. } => {
+            state.selected_episode = Some(*episode);
+        }
+        state::ContextTarget::SearchAnime { anime, index } => {
+            state.search_cursor = *index;
+            state.cover_anime_id = Some(anime.id);
+        }
+        state::ContextTarget::QueueItem { index } => {
+            state.queue_focus_pane = 0;
+            state.playlist_focus_items = false;
+            state.queue_cursor = *index;
+        }
+        state::ContextTarget::SavedPlaylist { index } => {
+            state.queue_focus_pane = 1;
+            state.playlist_focus_items = false;
+            state.playlist_cursor = *index;
+            state.playlist_item_cursor = 0;
+        }
+        state::ContextTarget::SavedPlaylistsEmpty => {
+            state.queue_focus_pane = 1;
+            state.playlist_focus_items = false;
+        }
+        state::ContextTarget::CalendarItem { index, .. } => {
+            state.calendar_cursor = *index;
+        }
+    }
+}
+
+/// Build a `ContextTarget` for the currently focused item (used by the `.` keyboard shortcut).
+fn focused_context_target(
+    state: &AppState,
+    home_data: &ui::home::HomeData,
+) -> Option<state::ContextTarget> {
+    match state.screen {
+        Screen::Home => {
+            let row = state.active_row.clone();
+            let key = match row {
+                state::CategoryRow::ContinueWatching => "continue_watching",
+                state::CategoryRow::Watchlist => "watchlist",
+                state::CategoryRow::Trending => "trending",
+                state::CategoryRow::Popular => "popular",
+                state::CategoryRow::TopRated => "top_rated",
+                state::CategoryRow::Seasonal => "seasonal",
+            };
+            let index = state.row_offset(key);
+            let anime = active_anime(state, home_data)?;
+            Some(state::ContextTarget::HomeAnime { anime, row, index })
+        }
+        Screen::Detail => {
+            let anime = state.selected_anime.clone()?;
+            let episode = state.selected_episode.unwrap_or(1);
+            Some(state::ContextTarget::DetailEpisode { anime, episode })
+        }
+        Screen::QueueModal => {
+            if state.queue_focus_pane == 0 {
+                if !state.queue.is_empty() {
+                    Some(state::ContextTarget::QueueItem {
+                        index: state.queue_cursor.min(state.queue.len().saturating_sub(1)),
+                    })
+                } else {
+                    None
+                }
+            } else if !state.saved_playlists.is_empty() {
+                Some(state::ContextTarget::SavedPlaylist {
+                    index: state
+                        .playlist_cursor
+                        .min(state.saved_playlists.len().saturating_sub(1)),
+                })
+            } else {
+                Some(state::ContextTarget::SavedPlaylistsEmpty)
+            }
+        }
+        Screen::Calendar => {
+            let entries = calendar_day_entries(state);
+            let entry = entries.get(state.calendar_cursor)?;
+            Some(state::ContextTarget::CalendarItem {
+                anime: entry.anime().clone(),
+                index: state.calendar_cursor,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Dispatch an action chosen from the unified context menu through Solus's existing handlers.
+async fn execute_context_menu_action(
+    action: state::ContextAction,
+    target: state::ContextTarget,
+    state: &mut AppState,
+    home_data: &mut ui::home::HomeData,
+    pool: &sqlx::SqlitePool,
+    cfg: &mut config::Config,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    use state::ContextAction;
+    focus_context_target(&target, state, home_data, pool, tx);
+
+    match target {
+        state::ContextTarget::HomeAnime { anime, .. } => match action {
+            ContextAction::OpenDetail => {
+                open_detail_from_anime(state, anime, pool, tx).await;
+            }
+            ContextAction::PlayOrResume => {
+                handle_home(event::KeyEvent::from(KeyCode::Char('r')), state, home_data, pool, cfg, tx).await;
+            }
+            ContextAction::PlayWithOptions => {
+                open_detail_from_anime(state, anime, pool, tx).await;
+                handle_detail(event::KeyEvent::from(KeyCode::Char('p')), state, pool, cfg, tx).await;
+            }
+            ContextAction::ToggleWatchlist => {
+                handle_home(event::KeyEvent::from(KeyCode::Char('+')), state, home_data, pool, cfg, tx).await;
+            }
+            ContextAction::EnqueueEpisode => {
+                handle_home(event::KeyEvent::from(KeyCode::Char('e')), state, home_data, pool, cfg, tx).await;
+            }
+            ContextAction::OpenQueueHub => {
+                handle_home(event::KeyEvent::from(KeyCode::Char('Q')), state, home_data, pool, cfg, tx).await;
+            }
+            ContextAction::DownloadEpisode => {
+                open_detail_from_anime(state, anime, pool, tx).await;
+                handle_detail(event::KeyEvent::from(KeyCode::Char('D')), state, pool, cfg, tx).await;
+            }
+            ContextAction::RemoveFromRow => {
+                handle_home(event::KeyEvent::from(KeyCode::Char('x')), state, home_data, pool, cfg, tx).await;
+            }
+            _ => {}
+        },
+        state::ContextTarget::DetailEpisode { episode, .. } => {
+            state.selected_episode = Some(episode);
+            let key = match action {
+                ContextAction::PlayOrResume => Some(KeyCode::Enter),
+                ContextAction::PlayWithOptions => Some(KeyCode::Char('p')),
+                ContextAction::EnqueueEpisode => Some(KeyCode::Char('e')),
+                ContextAction::BatchEnqueue => Some(KeyCode::Char('E')),
+                ContextAction::OpenQueueHub => Some(KeyCode::Char('Q')),
+                ContextAction::DownloadEpisode => Some(KeyCode::Char('D')),
+                ContextAction::ToggleWatched => Some(KeyCode::Char('w')),
+                ContextAction::CastEpisode => Some(KeyCode::Char('c')),
+                _ => None,
+            };
+            if let Some(code) = key {
+                handle_detail(event::KeyEvent::from(code), state, pool, cfg, tx).await;
+            }
+        }
+        state::ContextTarget::SearchAnime { anime, .. } => {
+            state.screen = Screen::Home;
+            match action {
+                ContextAction::OpenDetail => {
+                    open_detail_from_anime(state, anime, pool, tx).await;
+                }
+                ContextAction::PlayOrResume => {
+                    open_detail_from_anime(state, anime, pool, tx).await;
+                    handle_detail(event::KeyEvent::from(KeyCode::Enter), state, pool, cfg, tx).await;
+                }
+                ContextAction::ToggleWatchlist => {
+                    open_detail_from_anime(state, anime, pool, tx).await;
+                    handle_detail(event::KeyEvent::from(KeyCode::Char('+')), state, pool, cfg, tx).await;
+                }
+                ContextAction::EnqueueEpisode => {
+                    open_detail_from_anime(state, anime, pool, tx).await;
+                    handle_detail(event::KeyEvent::from(KeyCode::Char('e')), state, pool, cfg, tx).await;
+                }
+                _ => {}
+            }
+        }
+        state::ContextTarget::CalendarItem { anime, .. } => match action {
+            ContextAction::OpenDetail => {
+                open_detail_from_anime(state, anime, pool, tx).await;
+            }
+            ContextAction::PlayOrResume => {
+                open_detail_from_anime(state, anime, pool, tx).await;
+                handle_detail(event::KeyEvent::from(KeyCode::Enter), state, pool, cfg, tx).await;
+            }
+            ContextAction::ToggleWatchlist => {
+                open_detail_from_anime(state, anime, pool, tx).await;
+                handle_detail(event::KeyEvent::from(KeyCode::Char('+')), state, pool, cfg, tx).await;
+            }
+            ContextAction::EnqueueEpisode => {
+                open_detail_from_anime(state, anime, pool, tx).await;
+                handle_detail(event::KeyEvent::from(KeyCode::Char('e')), state, pool, cfg, tx).await;
+            }
+            _ => {}
+        },
+        state::ContextTarget::QueueItem { index } => {
+            state.queue_focus_pane = 0;
+            state.playlist_focus_items = false;
+            state.queue_cursor = index;
+            let key = match action {
+                ContextAction::QueuePlayNow => Some(KeyCode::Enter),
+                ContextAction::QueueMoveUp => Some(KeyCode::Char('K')),
+                ContextAction::QueueMoveDown => Some(KeyCode::Char('J')),
+                ContextAction::QueueSaveAsPlaylist => Some(KeyCode::Char('s')),
+                ContextAction::QueueRemoveItem => Some(KeyCode::Char('d')),
+                ContextAction::QueueClearAll => Some(KeyCode::Char('C')),
+                _ => None,
+            };
+            if let Some(code) = key {
+                handle_queue_modal(event::KeyEvent::from(code), state, pool, cfg, tx).await;
+            }
+        }
+        state::ContextTarget::SavedPlaylist { index } => {
+            state.queue_focus_pane = 1;
+            state.playlist_focus_items = false;
+            state.playlist_cursor = index;
+            refresh_playlist_preview(state, pool).await;
+            let key = match action {
+                ContextAction::PlaylistLoadReplace => Some(KeyCode::Enter),
+                ContextAction::PlaylistAppendQueue => Some(KeyCode::Char('a')),
+                ContextAction::PlaylistExport => Some(KeyCode::Char('w')),
+                ContextAction::PlaylistImport => Some(KeyCode::Char('i')),
+                ContextAction::PlaylistDelete => Some(KeyCode::Char('x')),
+                _ => None,
+            };
+            if let Some(code) = key {
+                handle_queue_modal(event::KeyEvent::from(code), state, pool, cfg, tx).await;
+            }
+        }
+        state::ContextTarget::SavedPlaylistsEmpty => {
+            state.queue_focus_pane = 1;
+            state.playlist_focus_items = false;
+            let key = match action {
+                ContextAction::QueueSaveAsPlaylist => Some(KeyCode::Char('s')),
+                ContextAction::PlaylistImport => Some(KeyCode::Char('i')),
+                _ => None,
+            };
+            if let Some(code) = key {
+                handle_queue_modal(event::KeyEvent::from(code), state, pool, cfg, tx).await;
+            }
+        }
+    }
+}
+
 async fn handle_mouse(
     mouse:     event::MouseEvent,
     state:     &mut AppState,
@@ -2920,10 +3226,74 @@ async fn handle_mouse(
     let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
     let term_area = ratatui::layout::Rect::new(0, 0, term_w, term_h);
 
-    // Right-click always acts as Back / Esc (or closes exit confirmation modal)
+    // 0. Active Right-Click Context Menu captures mouse events first
+    if let Some(menu) = state.context_menu.clone() {
+        let in_rect = |r: ratatui::layout::Rect| -> bool {
+            r.width > 0
+                && r.height > 0
+                && mouse.column >= r.x
+                && mouse.column < r.x + r.width
+                && mouse.row >= r.y
+                && mouse.row < r.y + r.height
+        };
+        match mouse.kind {
+            event::MouseEventKind::Moved => {
+                if let Some((idx, _)) = menu
+                    .hitboxes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (r, _))| in_rect(*r))
+                {
+                    if let Some(ref mut m) = state.context_menu {
+                        if m.cursor != idx {
+                            m.cursor = idx;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                if let Some((_, act)) = menu.hitboxes.iter().find(|(r, _)| in_rect(*r)).copied() {
+                    let target = menu.target.clone();
+                    state.close_context_menu();
+                    execute_context_menu_action(act, target, state, home_data, pool, cfg, tx).await;
+                    return true;
+                }
+                state.close_context_menu();
+                return true;
+            }
+            event::MouseEventKind::Down(event::MouseButton::Right) => {
+                if !in_rect(menu.rect) {
+                    if let Some(new_target) = state.hit_test_context_target(mouse.column, mouse.row) {
+                        focus_context_target(&new_target, state, home_data, pool, tx);
+                        state.open_context_menu(new_target, mouse.column, mouse.row);
+                        return true;
+                    }
+                }
+                state.close_context_menu();
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    // Right-click on an item opens its context menu; on empty space acts as Back / Esc
     if matches!(mouse.kind, event::MouseEventKind::Down(event::MouseButton::Right)) {
         if state.exit_confirm_open {
             state.close_exit_confirm();
+        } else if !state.is_loading
+            && state.watchlist_target_prompt.is_none()
+            && !state.queue_save_mode
+            && state.playlist_transfer_mode.is_none()
+            && !state.is_batch_queue_modal_open
+        {
+            if let Some(target) = state.hit_test_context_target(mouse.column, mouse.row) {
+                focus_context_target(&target, state, home_data, pool, tx);
+                state.open_context_menu(target, mouse.column, mouse.row);
+                return true;
+            }
+            state.go_back();
         } else {
             state.go_back();
         }

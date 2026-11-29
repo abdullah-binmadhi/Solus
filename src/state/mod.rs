@@ -1,6 +1,7 @@
 //! Application state — the single source of truth for the TUI.
 
 use crate::db::cache::Anime;
+use ratatui::layout::Rect;
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
 use std::collections::{HashMap, HashSet};
 
@@ -244,6 +245,77 @@ struct DetailSnapshot {
 }
 
 /// The full application state passed to every render call.
+/// Target item that the unified right-click (or `.` key) context menu operates on.
+#[derive(Debug, Clone)]
+pub enum ContextTarget {
+    HomeAnime {
+        anime: Anime,
+        row: CategoryRow,
+        index: usize,
+    },
+    DetailEpisode {
+        anime: Anime,
+        episode: u32,
+    },
+    SearchAnime {
+        anime: Anime,
+        index: usize,
+    },
+    QueueItem {
+        index: usize,
+    },
+    SavedPlaylist {
+        index: usize,
+    },
+    SavedPlaylistsEmpty,
+    CalendarItem {
+        anime: Anime,
+        index: usize,
+    },
+}
+
+/// Actions exposed in the unified right-click context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextAction {
+    // Shared / Home / Search / Calendar
+    OpenDetail,
+    PlayOrResume,
+    PlayWithOptions,
+    ToggleWatchlist,
+    EnqueueEpisode,
+    BatchEnqueue,
+    OpenQueueHub,
+    DownloadEpisode,
+    RemoveFromRow,
+    // Detail episode-specific
+    ToggleWatched,
+    CastEpisode,
+    // Session Queue item actions
+    QueuePlayNow,
+    QueueMoveUp,
+    QueueMoveDown,
+    QueueRemoveItem,
+    QueueSaveAsPlaylist,
+    QueueClearAll,
+    // Saved Playlist actions
+    PlaylistLoadReplace,
+    PlaylistAppendQueue,
+    PlaylistExport,
+    PlaylistImport,
+    PlaylistDelete,
+}
+
+/// Active right-click context menu overlay state.
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub target: ContextTarget,
+    pub anchor_x: u16,
+    pub anchor_y: u16,
+    pub cursor: usize,
+    pub rect: Rect,
+    pub hitboxes: Vec<(Rect, ContextAction)>,
+}
+
 pub struct AppState {
     /// Currently active screen
     pub screen:           Screen,
@@ -468,6 +540,13 @@ pub struct AppState {
     /// Exit confirmation popup modal state (guards against accidental `q` / `Esc` presses)
     pub exit_confirm_open:   bool,
     pub exit_confirm_cursor: usize,
+
+    /// Unified right-click (and `.` key) context menu popup state
+    pub context_menu: Option<ContextMenuState>,
+    /// Per-frame rendered item hitboxes used for right-click targeting
+    pub ui_hitboxes: Vec<(Rect, ContextTarget)>,
+    /// Requests a full terminal clear before the next draw (e.g. after closing a context menu over Kitty art)
+    pub needs_terminal_clear: bool,
 
     /// Non-blocking episode/stream switch concurrency & debounce guards
     pub is_switching_episode: bool,
@@ -962,6 +1041,9 @@ impl AppState {
             should_quit:      false,
             exit_confirm_open: false,
             exit_confirm_cursor: 0,
+            context_menu: None,
+            ui_hitboxes: Vec::new(),
+            needs_terminal_clear: false,
             is_switching_episode: false,
             switch_generation: 0,
             last_next_ep_at: None,
@@ -1312,6 +1394,43 @@ impl AppState {
     pub fn close_exit_confirm(&mut self) {
         self.exit_confirm_open = false;
         self.exit_confirm_cursor = 0;
+    }
+
+    /// Open the unified context menu anchored at `(anchor_x, anchor_y)`.
+    pub fn open_context_menu(&mut self, target: ContextTarget, anchor_x: u16, anchor_y: u16) {
+        self.context_menu = Some(ContextMenuState {
+            target,
+            anchor_x,
+            anchor_y,
+            cursor: 0,
+            rect: Rect::default(),
+            hitboxes: Vec::new(),
+        });
+    }
+
+    /// Dismiss the active context menu and request a clean redraw for underlying cover art.
+    pub fn close_context_menu(&mut self) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            self.needs_terminal_clear = true;
+        }
+    }
+
+    /// Find the topmost registered context menu target containing terminal cell `(x, y)`.
+    pub fn hit_test_context_target(&self, x: u16, y: u16) -> Option<ContextTarget> {
+        self.ui_hitboxes.iter().rev().find_map(|(r, target)| {
+            if r.width > 0
+                && r.height > 0
+                && x >= r.x
+                && x < r.x + r.width
+                && y >= r.y
+                && y < r.y + r.height
+            {
+                Some(target.clone())
+            } else {
+                None
+            }
+        })
     }
 
     /// Open the detail screen for a given anime.

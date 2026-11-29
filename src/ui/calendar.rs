@@ -175,6 +175,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
                 safe_cursor,
                 now,
                 &theme,
+                &mut state.ui_hitboxes,
             );
 
             if let Some(selected) = day_entries.get(safe_cursor) {
@@ -470,6 +471,7 @@ fn render_timeline_pane(
     cursor: usize,
     now_unix: i64,
     theme: &crate::ui::theme::ThemePalette,
+    ui_hitboxes: &mut Vec<(Rect, crate::state::ContextTarget)>,
 ) {
     let left_block = Block::default()
         .borders(Borders::RIGHT)
@@ -618,10 +620,12 @@ fn render_timeline_pane(
     let mut selected_end_line = 0usize;
     let mut flat_lines: Vec<Line<'static>> = Vec::new();
 
+    let mut block_ranges: Vec<(Option<usize>, usize, usize)> = Vec::new();
     for b in blocks {
         let start = flat_lines.len();
         flat_lines.extend(b.lines);
         let end = flat_lines.len();
+        block_ranges.push((b.entry_idx, start, end));
         if b.entry_idx == Some(cursor) {
             selected_start_line = start;
             selected_end_line = end;
@@ -635,6 +639,24 @@ fn render_timeline_pane(
     } else {
         selected_start_line
     };
+
+    for (entry_idx_opt, start, end) in block_ranges {
+        let Some(idx) = entry_idx_opt else { continue };
+        let Some(entry) = entries.get(idx) else { continue };
+        let vis_start = start.max(scroll_top);
+        let vis_end = end.min(scroll_top + max_rows);
+        if vis_start < vis_end {
+            let y = inner.y + (vis_start - scroll_top) as u16;
+            let h = (vis_end - vis_start) as u16;
+            ui_hitboxes.push((
+                Rect::new(inner.x, y, inner.width, h),
+                crate::state::ContextTarget::CalendarItem {
+                    anime: entry.anime().clone(),
+                    index: idx,
+                },
+            ));
+        }
+    }
 
     let visible: Vec<Line<'static>> = flat_lines
         .into_iter()
