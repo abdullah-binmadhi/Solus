@@ -1,4 +1,4 @@
-﻿# Solus Windows Installer & Updater (Windows 10 / 11 PowerShell)
+# Solus Windows Installer & Updater (Windows 10 / 11 PowerShell)
 # Usage:
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -Terminal wezterm
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -Terminal rio
@@ -68,14 +68,23 @@ function Resolve-TargetTerminal([string]$Choice) {
 function Ensure-Scoop {
     if ($DryRun) {
         if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
-            Write-Host "▸ [dry-run] Would install Scoop package manager and add 'extras' bucket" -ForegroundColor Magenta
+            Write-Host "▸ [dry-run] Would install Scoop package manager, git, and add 'extras' bucket" -ForegroundColor Magenta
         }
         return
     }
+    $ScoopShims = Join-Path $env:USERPROFILE 'scoop\shims'
     if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
         Write-Host "▸ Installing Scoop package manager..." -ForegroundColor Magenta
         Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
         Invoke-RestMethod -Uri 'https://get.scoop.sh' | Invoke-Expression
+    }
+    if ((Test-Path $ScoopShims) -and (($env:Path.Split(';')) -notcontains $ScoopShims)) {
+        $env:Path = "$ScoopShims;$env:Path"
+    }
+    # Scoop requires git before adding external buckets like 'extras'
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        Write-Host "▸ Installing git (required by Scoop buckets and ani-cli)..." -ForegroundColor Magenta
+        scoop install git
     }
     $Buckets = (scoop bucket list | Out-String)
     if ($Buckets -notmatch 'extras') {
@@ -190,8 +199,17 @@ if ($MissingPlayback.Count -gt 0) {
         Write-Host "▸ [dry-run] Would install playback dependencies ($($MissingPlayback -join ', ')) via Scoop" -ForegroundColor Magenta
     } else {
         Ensure-Scoop
-        Write-Host "▸ Installing playback dependencies ($($MissingPlayback -join ', '))..." -ForegroundColor Magenta
-        scoop install @MissingPlayback
+        $RemainingPlayback = @($MissingPlayback | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
+        if ($RemainingPlayback.Count -gt 0) {
+            Write-Host "▸ Installing playback dependencies ($($RemainingPlayback -join ', '))..." -ForegroundColor Magenta
+            foreach ($Pkg in $RemainingPlayback) {
+                try {
+                    scoop install $Pkg
+                } catch {
+                    Write-Warning "Could not auto-install '$Pkg' via Scoop (continuing Solus installation)."
+                }
+            }
+        }
     }
 } elseif ($Terminal -eq 'none') {
     Write-Host "▸ Playback dependencies already installed; skipping terminal install (-NoTerminal)." -ForegroundColor Magenta

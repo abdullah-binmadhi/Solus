@@ -124,9 +124,7 @@ detect_asset() {
     Darwin:arm64|Darwin:aarch64) echo "solus-macos-aarch64" ;;
     Darwin:x86_64)               echo "solus-macos-x86_64" ;;
     Linux:x86_64|Linux:amd64)    echo "solus-linux-x86_64" ;;
-    Linux:aarch64|Linux:arm64)
-      fail "Linux ARM64 detected (${OS}/${ARCH}). Use the dedicated Raspberry Pi / ARM64 installer: bash scripts/raspberry-pi/install.sh (see docs/raspberry-pi.md)."
-      ;;
+    Linux:aarch64|Linux:arm64)   echo "solus-linux-aarch64" ;;
     *)
       fail "Unsupported platform (${OS}/${ARCH}). Build from source with: cargo install --git https://github.com/${REPO}.git"
       ;;
@@ -323,9 +321,6 @@ install_linux_deps() {
   need_cmd git    || missing_core+=(git)
   need_cmd fzf    || missing_core+=(fzf)
   need_cmd yt-dlp || missing_core+=(yt-dlp)
-  if [[ "${pm}" == "pacman" ]]; then
-    need_cmd ani-cli || missing_core+=(ani-cli)
-  fi
 
   local want_term
   want_term="$(resolve_terminal_to_install)"
@@ -342,7 +337,10 @@ install_linux_deps() {
       warn "Please install ${want_term} manually using your distribution's package manager."
     fi
   else
-    local needed_summary=("${missing_core[@]}")
+    local needed_summary=()
+    if (( ${#missing_core[@]} > 0 )); then
+      needed_summary+=("${missing_core[@]}")
+    fi
     if [[ -n "${want_term}" ]]; then
       needed_summary+=("${want_term}")
     fi
@@ -376,6 +374,13 @@ install_linux_deps() {
             ;;
           dnf)
             info "Installing playback dependencies via dnf (${missing_core[*]})..."
+            local fver
+            fver="$(rpm -E %fedora 2>/dev/null || echo '')"
+            if [[ -n "${fver}" ]]; then
+              ${sudo_cmd} dnf install -y -q \
+                "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${fver}.noarch.rpm" \
+                "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${fver}.noarch.rpm" >/dev/null 2>&1 || true
+            fi
             ${sudo_cmd} dnf install -y -q "${missing_core[@]}" || warn "Some dnf packages could not be installed."
             ;;
           zypper)
@@ -526,7 +531,31 @@ main() {
   local tmp_sums="${TMP_DIR}/SHA256SUMS.txt"
 
   info "Downloading ${asset}..."
-  curl -fsSL "${BASE_URL}/${asset}" -o "${tmp_bin}"
+  if ! curl -fsSL "${BASE_URL}/${asset}" -o "${tmp_bin}"; then
+    if [[ "${OS}:${ARCH}" == "Linux:aarch64" || "${OS}:${ARCH}" == "Linux:arm64" ]]; then
+      warn "Prebuilt ${asset} is not attached to this release — building Solus from source with Cargo..."
+      if [[ -f "${HOME}/.cargo/env" ]]; then
+        # shellcheck disable=SC1091
+        . "${HOME}/.cargo/env"
+      fi
+      if ! need_cmd cargo; then
+        info "Installing Rust toolchain via rustup..."
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
+        # shellcheck disable=SC1091
+        . "${HOME}/.cargo/env"
+      fi
+      cargo install --git "https://github.com/${REPO}.git" --force
+      local cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin/solus"
+      mkdir -p "${install_dir}"
+      cp -f "${cargo_bin}" "${target}"
+      chmod +x "${target}"
+      ensure_path_rc "${install_dir}"
+      ok "Solus built from source and installed to ${target}"
+      print_launch_hint
+      return 0
+    fi
+    fail "Could not download ${BASE_URL}/${asset}. Check your internet connection or build from source with: cargo install --git https://github.com/${REPO}.git"
+  fi
   verify_sha256_if_available "${tmp_bin}" "${asset}" "${tmp_sums}"
 
   chmod +x "${tmp_bin}"

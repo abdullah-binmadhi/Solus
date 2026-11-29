@@ -229,8 +229,17 @@ import re
 import sys
 from pathlib import Path
 
-ps1_text = Path(sys.argv[1]).read_text(encoding="utf-8-sig")
-readme_text = Path(sys.argv[2]).read_text(encoding="utf-8-sig")
+ps1_bytes = Path(sys.argv[1]).read_bytes()
+assert not ps1_bytes.startswith(b"\xef\xbb\xbf"), "install.ps1 must not have a UTF-8 BOM (breaks PowerShell 5.1 scriptblock::Create)"
+ps1_text = ps1_bytes.decode("utf-8")
+readme_text = Path(sys.argv[2]).read_text(encoding="utf-8")
+
+# Ensure Scoop installs git BEFORE adding extras bucket
+git_idx = ps1_text.find("scoop install git")
+extras_idx = ps1_text.find("scoop bucket add extras")
+assert git_idx != -1 and extras_idx != -1 and git_idx < extras_idx, (
+    "install.ps1 must install git before 'scoop bucket add extras'"
+)
 
 # 1. param(...) must be the first non-comment, non-blank statement in install.ps1
 lines = [l.strip() for l in ps1_text.splitlines()]
@@ -336,12 +345,14 @@ assert_contains "${out}" "https://ghostty.org/docs/install/binary" "missing ghos
 assert_eq "solus-binary-solus-linux-x86_64" "$("${sb}/install/solus")" "Solus still installs cleanly when ghostty is unavailable in apt"
 assert_eq "ani-cli" "$("${sb}/install/ani-cli")" "ani-cli fallback installs into install_dir"
 
-# pacman with --terminal=ghostty
-sb="$(setup_sandbox linux_pacman_ghostty Linux x86_64 "pacman,mpv,ffmpeg,git,fzf,yt-dlp,ani-cli")"
+# pacman with --terminal=ghostty (and missing ani-cli must NOT be passed to pacman)
+sb="$(setup_sandbox linux_pacman_ghostty Linux x86_64 "pacman,mpv,ffmpeg,git,fzf,yt-dlp")"
 out="$(run_in_sandbox "${sb}" --terminal=ghostty 2>&1)"
 trace="$(cat "${sb}/trace.log")"
 assert_contains "${trace}" "pacman -Sy --needed --noconfirm ghostty" "pacman installs ghostty when requested"
 assert_not_contains "${trace}" "kitty" "pacman --terminal=ghostty does not install kitty"
+assert_not_contains "${trace}" "pacman -Sy --needed --noconfirm ani-cli" "pacman does not request AUR-only ani-cli"
+assert_eq "ani-cli" "$("${sb}/install/ani-cli")" "Arch installs ani-cli from git fallback"
 
 # dnf with --terminal kitty
 sb="$(setup_sandbox linux_dnf_kitty Linux x86_64 "dnf,mpv,ffmpeg,git,fzf,yt-dlp,ani-cli")"
@@ -431,12 +442,17 @@ rm -f "${sb}/release/SHA256SUMS.txt"
 out="$(run_in_sandbox "${sb}" --no-terminal 2>&1)"
 assert_eq "solus-binary-solus-linux-x86_64" "$("${sb}/install/solus")" "Missing SHA256SUMS.txt falls back cleanly"
 
-# Linux aarch64 points to Raspberry Pi installer
+# Linux aarch64 dry-run succeeds and targets solus-linux-aarch64
 sb="$(setup_sandbox linux_arm64 Linux aarch64 "")"
+out="$(run_in_sandbox "${sb}" --dry-run --no-terminal 2>&1)"
+assert_contains "${out}" "solus-linux-aarch64" "Linux aarch64 dry-run targets solus-linux-aarch64 cleanly"
+
+# Unsupported OS/arch suggests cargo install
+sb="$(setup_sandbox freebsd_x64 FreeBSD x86_64 "")"
 if out="$(run_in_sandbox "${sb}" --no-terminal 2>&1)"; then
-  fail_test "Linux aarch64 unexpectedly succeeded"
+  fail_test "FreeBSD x86_64 unexpectedly succeeded"
 else
-  assert_contains "${out}" "scripts/raspberry-pi/install.sh" "Linux aarch64 directs user to Raspberry Pi installer"
+  assert_contains "${out}" "cargo install" "Unsupported OS/arch suggests cargo install"
 fi
 
 echo ""
