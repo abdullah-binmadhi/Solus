@@ -20,39 +20,85 @@ https://github.com/user-attachments/assets/a7c6c35f-ac28-49ef-bb0f-fbfc72bc4177
 - Release calendar and viewing statistics
 - Multiple user profiles
 
-## Install
+## Installation & Updates
 
-### macOS and Linux
+### macOS & Linux
 
-Open a terminal and run:
+#### First-Time Install — Pick a Terminal *(Important)*
+> **Why this matters:** Standard built-in terminals make anime cover art, banners, and episode stills look blurry or pixelated. Installing **Ghostty** or **Kitty** gives you razor-sharp artwork, smooth scrolling, and clean transparent backgrounds.
 
+Each command below installs your chosen terminal along with Solus and its playback tools (`mpv`, `ani-cli`, `ffmpeg`, `yt-dlp`) automatically.
+
+**Option A — Install with Ghostty:**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --terminal ghostty
 ```
 
-To inspect the installer first:
+**Option B — Install with Kitty:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --terminal kitty
+```
+
+#### Install / Update Solus *(Already Have a Terminal)*
+Installs or updates Solus and its playback tools without installing or touching a terminal:
+```bash
+curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --no-terminal
+```
+
+<details>
+<summary>Inspect the macOS / Linux installer before running</summary>
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh
 less install.sh
-bash install.sh
+bash install.sh --dry-run --no-terminal
+bash install.sh --no-terminal
 ```
+</details>
 
-### Windows
+---
 
-Open PowerShell and run:
+### Windows 10 / 11 (PowerShell)
 
+#### First-Time Install — Pick a Terminal *(Important)*
+> **Why this matters:** The classic Windows Command Prompt cannot display sharp anime cover art, banners, or episode thumbnails. Pick any of these three modern Windows terminals for crisp artwork and smooth performance:
+> - **WezTerm** — Fast, GPU-powered, sharp artwork and rich customization.
+> - **Rio** — Ultra-fast modern terminal with crisp artwork (the closest Windows sibling to Ghostty/Kitty).
+> - **Windows Terminal** — Microsoft's modern terminal with built-in image support and zero setup friction.
+
+**Option A — Install with WezTerm:**
 ```powershell
-irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -Terminal wezterm
 ```
 
-To inspect the installer first:
+**Option B — Install with Rio:**
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -Terminal rio
+```
+
+**Option C — Install with Windows Terminal:**
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -Terminal wt
+```
+
+#### Install / Update Solus *(Already Have a Terminal)*
+Installs or updates Solus and its playback tools without touching your terminal:
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -NoTerminal
+```
+
+<details>
+<summary>Inspect the Windows installer before running</summary>
 
 ```powershell
 irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1 -OutFile install.ps1
 notepad install.ps1
-.\install.ps1
+.\install.ps1 -DryRun -NoTerminal
+.\install.ps1 -NoTerminal
 ```
+</details>
+
+---
 
 ### Raspberry Pi and uConsole
 
@@ -76,7 +122,7 @@ See the [Raspberry Pi guide](docs/raspberry-pi.md) for requirements, USB downloa
 
 ## Run Solus
 
-Open an image-capable terminal such as Kitty, Foot, or WezTerm, then run:
+Open your installed terminal (**Ghostty**, **Kitty**, **WezTerm**, **Rio**, **Windows Terminal**, or **Foot** on Raspberry Pi), then run:
 
 ```bash
 solus

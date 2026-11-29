@@ -596,8 +596,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState, cfg: &config::Con
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_focus))
-        .style(Style::default().bg(Color::Rgb(10, 11, 17)));
+        .border_style(Style::default().fg(theme.border_focus));
 
     let inner = outer_block.inner(area);
     frame.render_widget(outer_block, area);
@@ -752,8 +751,7 @@ fn render_pulse_banner(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_idle))
-        .style(Style::default().bg(Color::Rgb(14, 16, 25)));
+        .border_style(Style::default().fg(theme.border_idle));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -807,8 +805,7 @@ fn render_ribbon_and_search(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if active_search { theme.primary } else { theme.border_idle }))
-        .style(Style::default().bg(Color::Rgb(13, 15, 23)));
+        .border_style(Style::default().fg(if active_search { theme.primary } else { theme.border_idle }));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1120,8 +1117,7 @@ fn render_inspector_card(
         .title(" ◈ CONTEXTUAL INSPECTOR ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_focus))
-        .style(Style::default().bg(Color::Rgb(13, 15, 22)));
+        .border_style(Style::default().fg(theme.border_focus));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1410,8 +1406,7 @@ fn render_live_telemetry_panel(
             Color::Rgb(245, 185, 66)
         } else {
             theme.border_idle
-        }))
-        .style(Style::default().bg(Color::Rgb(11, 13, 20)));
+        }));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
