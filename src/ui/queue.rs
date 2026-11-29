@@ -96,7 +96,9 @@ pub fn truncate_middle_path(path: &str, max_chars: usize) -> String {
 /// Map a subtitle language name/keyword to a crisp uppercase 3-letter badge (never mid-word clipped).
 fn short_lang_code(lang: &str) -> String {
     let lower = lang.trim().to_lowercase();
-    if lower.starts_with("eng") || lower == "en" {
+    if matches!(lower.as_str(), "none" | "off" | "no" | "no subtitles") {
+        "OFF".to_string()
+    } else if lower.starts_with("eng") || lower == "en" {
         "ENG".to_string()
     } else if lower.starts_with("ara") || lower == "ar" {
         "ARA".to_string()
@@ -1157,13 +1159,20 @@ pub fn render_batch_queue_modal(frame: &mut Frame, state: &AppState, cfg: &Confi
         Some(false) => "Sub only",
         None => "Auto-detect",
     };
+    let sub_is_off = matches!(
+        state.batch_queue_sub_lang.trim().to_ascii_lowercase().as_str(),
+        "none" | "off" | "no" | "no subtitles"
+    );
     let settings_line = Line::from(vec![
         Span::styled(" Settings: ", Style::default().fg(FG_MUTED)),
         Span::styled(format!("[{}]", audio_tag), Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)),
         Span::styled(" · ", Style::default().fg(theme.divider)),
         Span::styled(format!("[{}]", state.batch_queue_quality), Style::default().fg(CYAN)),
         Span::styled(" · ", Style::default().fg(theme.divider)),
-        Span::styled(format!("[{}]", state.batch_queue_sub_lang), Style::default().fg(theme.accent)),
+        Span::styled(
+            format!("[{}]", state.batch_queue_sub_lang),
+            Style::default().fg(if sub_is_off { FG_MUTED } else { theme.accent }),
+        ),
         Span::styled(format!("   ({})", dub_note), Style::default().fg(FG_MUTED)),
     ]);
     frame.render_widget(Paragraph::new(settings_line), chunks[5]);

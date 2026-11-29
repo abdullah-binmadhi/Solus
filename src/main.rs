@@ -3214,6 +3214,7 @@ async fn execute_context_menu_action(
                 ContextAction::QueuePlayNow => Some(KeyCode::Enter),
                 ContextAction::QueueMoveUp => Some(KeyCode::Char('K')),
                 ContextAction::QueueMoveDown => Some(KeyCode::Char('J')),
+                ContextAction::QueueToggleAllSubs => Some(KeyCode::Char('N')),
                 ContextAction::QueueSaveAsPlaylist => Some(KeyCode::Char('s')),
                 ContextAction::QueueRemoveItem => Some(KeyCode::Char('d')),
                 ContextAction::QueueClearAll => Some(KeyCode::Char('C')),
@@ -8415,9 +8416,17 @@ fn cycle_quality_str(cur: &str) -> String {
     QUALS[idx].to_string()
 }
 
+fn is_sub_lang_disabled(lang: &str) -> bool {
+    matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "none" | "off" | "no" | "no subtitles"
+    )
+}
+
 fn cycle_sub_lang_str(cur: &str) -> String {
-    const SUBS: [&str; 7] = [
+    const SUBS: [&str; 8] = [
         "English",
+        "No Subtitles",
         "Arabic",
         "Spanish",
         "French",
@@ -8425,11 +8434,14 @@ fn cycle_sub_lang_str(cur: &str) -> String {
         "Portuguese",
         "Indonesian",
     ];
-    let idx = SUBS
-        .iter()
-        .position(|s| cur.to_lowercase().contains(&s.to_lowercase()))
-        .map(|i| (i + 1) % SUBS.len())
-        .unwrap_or(0);
+    let idx = if is_sub_lang_disabled(cur) {
+        2 // Next after "No Subtitles"
+    } else {
+        SUBS.iter()
+            .position(|s| cur.to_lowercase().contains(&s.to_lowercase()))
+            .map(|i| (i + 1) % SUBS.len())
+            .unwrap_or(0)
+    };
     SUBS[idx].to_string()
 }
 
@@ -8731,6 +8743,12 @@ fn toggle_batch_dub(state: &mut AppState) {
         return;
     }
     state.batch_queue_dub = !state.batch_queue_dub;
+    // Smart default: switching to DUB defaults to No Subtitles; switching back to SUB restores English
+    if state.batch_queue_dub {
+        state.batch_queue_sub_lang = "No Subtitles".to_string();
+    } else if is_sub_lang_disabled(&state.batch_queue_sub_lang) {
+        state.batch_queue_sub_lang = "English".to_string();
+    }
 }
 
 async fn handle_batch_queue_modal(
@@ -9373,6 +9391,29 @@ async fn handle_queue_modal(
                     state.show_toast(format!("◆ Playlist item quality -> {}", q), unix_now());
                 }
             }
+        }
+        KeyCode::Char('n') | KeyCode::Char('N') if state.queue_focus_pane == 0 && !state.queue.is_empty() => {
+            let all_off = state
+                .queue
+                .items
+                .iter()
+                .all(|item| is_sub_lang_disabled(&item.sub_lang));
+            let target_lang = if all_off { "English" } else { "No Subtitles" };
+            let uids: Vec<u64> = state.queue.items.iter().map(|i| i.uid).collect();
+            for uid in uids {
+                state.queue.update_item_by_uid(uid, |item| {
+                    item.sub_lang = target_lang.to_string();
+                });
+            }
+            persist_and_warm_queue(state, cfg, tx);
+            state.show_toast(
+                format!(
+                    "◆ Set subtitles for all {} queued item(s) -> {}",
+                    state.queue.len(),
+                    target_lang
+                ),
+                unix_now(),
+            );
         }
         KeyCode::Char('l') if state.queue_focus_pane == 0 || state.playlist_focus_items => {
             if state.queue_focus_pane == 0 {

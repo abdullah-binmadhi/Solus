@@ -1,12 +1,12 @@
 class Solus < Formula
   desc "High-definition terminal anime theatre, discovery crucible, and AniList/MAL companion"
   homepage "https://github.com/abdullah-binmadhi/Solus"
-  version "1.0.8-rolling"
+  version "1.0.9-rolling"
 
   if Hardware::CPU.arm?
-    url "https://github.com/abdullah-binmadhi/Solus/releases/download/v1.0.8-rolling/solus-macos-aarch64"
+    url "https://github.com/abdullah-binmadhi/Solus/releases/download/v1.0.9-rolling/solus-macos-aarch64"
   else
-    url "https://github.com/abdullah-binmadhi/Solus/releases/download/v1.0.8-rolling/solus-macos-x86_64"
+    url "https://github.com/abdullah-binmadhi/Solus/releases/download/v1.0.9-rolling/solus-macos-x86_64"
   end
 
   depends_on "ani-cli"

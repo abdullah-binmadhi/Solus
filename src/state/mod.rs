@@ -294,6 +294,7 @@ pub enum ContextAction {
     QueuePlayNow,
     QueueMoveUp,
     QueueMoveDown,
+    QueueToggleAllSubs,
     QueueRemoveItem,
     QueueSaveAsPlaylist,
     QueueClearAll,
@@ -1574,7 +1575,12 @@ impl AppState {
         } else {
             quality.to_string()
         };
-        self.batch_queue_sub_lang = if sub_lang.trim().is_empty() {
+        let sub_lower = sub_lang.trim().to_ascii_lowercase();
+        self.batch_queue_sub_lang = if default_dub
+            || matches!(sub_lower.as_str(), "none" | "off" | "no" | "no subtitles")
+        {
+            "No Subtitles".to_string()
+        } else if sub_lang.trim().is_empty() {
             "English".to_string()
         } else {
             sub_lang.to_string()

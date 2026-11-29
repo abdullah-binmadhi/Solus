@@ -264,6 +264,18 @@ pub fn build_entries(
             ]
         }
         ContextTarget::QueueItem { .. } => {
+            let all_subs_off = !state.queue.items.is_empty()
+                && state.queue.items.iter().all(|q| {
+                    matches!(
+                        q.sub_lang.trim().to_ascii_lowercase().as_str(),
+                        "none" | "off" | "no" | "no subtitles"
+                    )
+                });
+            let bulk_sub_label = if all_subs_off {
+                "Set All Queue Subs -> English"
+            } else {
+                "Set All Queue Subs -> No Subtitles"
+            };
             vec![
                 ContextMenuEntry::item(
                     ContextAction::QueuePlayNow,
@@ -284,6 +296,12 @@ pub fn build_entries(
                     EntryTone::Normal,
                 ),
                 ContextMenuEntry::divider(),
+                ContextMenuEntry::item(
+                    ContextAction::QueueToggleAllSubs,
+                    bulk_sub_label,
+                    Some("N"),
+                    EntryTone::Secondary,
+                ),
                 ContextMenuEntry::item(
                     ContextAction::QueueSaveAsPlaylist,
                     "Save Queue as Playlist...",

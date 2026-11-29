@@ -29,7 +29,7 @@ fn embed_windows_resources() {
         return;
     };
     let out_dir = PathBuf::from(out_dir_str);
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.8".to_string());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.9".to_string());
     let mut ver_parts: Vec<u16> = pkg_ver
         .split('.')
         .filter_map(|p| {

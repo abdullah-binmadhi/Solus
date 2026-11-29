@@ -62,10 +62,10 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] Batch Queue 'No Subtitles' Option & Bulk Queue Toggle (Special thanks to Yawnos for suggesting this!): You can now batch-add episodes with subtitles turned off—no more editing queued episodes one by one. How to use: Press 'E' on any anime's Detail screen to open the Batch Queue menu, press 'l' to select [No Subtitles] (or press 'Tab' to switch to DUB, which now auto-defaults to No Subtitles), then press 'Enter' to queue. Already queued episodes? Open Watch Queue ('Q') and press 'N' (or right-click any queued item) to toggle subtitles Off/English for the entire queue at once.",
     "[NEW] Right-Click Context Menus with Keybind Parity: Right-click any anime card on Home, episode on Detail, item in Watch Queue or Saved Playlists, Search result, or Release Calendar entry to play, enqueue, manage playlists, download, or toggle watchlist. How to use: Right-click any item (or press '.' to open via keyboard); every option shows its matching shortcut inline.",
     "[IMPROVED] Transparent Settings & Update Overlays: Removed the solid dark backgrounds from Control Hub v2 ('s') and Update/What's New modals so your terminal transparency and wallpaper shine cleanly through every panel. How to use: Press 's' anywhere in Solus to open the transparent Control Hub.",
-    "[IMPROVED] Rate-Limit-Free Auto-Updater & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first to avoid API rate limits, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.",
-    "[IMPROVED] Separated Terminal & Solus Installers: First-time installs let you pick Ghostty or Kitty (macOS/Linux) and WezTerm, Rio, or Windows Terminal (Windows), while existing users can update cleanly with '--no-terminal' / '-NoTerminal'. How to use: Run the installer with '--no-terminal' anytime to update without touching your terminal.",
+    "[IMPROVED] Rate-Limit-Free Auto-Updater, Linux ARM64 Builds & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first, now includes prebuilt Linux ARM64 binaries, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.",
     "[FIXED] Orphan-Free Process Cleanup & Instant-EOF Circuit Breaker: Bounded background yt-dlp/ffmpeg workers with concurrency limits and kill-on-drop, isolated mpv/ani-cli in Unix process groups with full tree-kill on stop, and added a 3-strike instant-EOF circuit breaker so broken streams never spin through your Watch Queue. How to use: Works automatically in the background for cleaner CPU/RAM usage and safer auto-advance.",
 ];
 
@@ -1114,10 +1114,10 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
         assert_eq!(notes.len(), 5);
+        assert!(notes.iter().any(|n| n.contains("Yawnos") && n.contains("No Subtitles") && n.contains("How to use:")));
         assert!(notes.iter().any(|n| n.contains("Right-Click Context Menus") && n.contains("How to use:")));
         assert!(notes.iter().any(|n| n.contains("Transparent Settings & Update Overlays") && n.contains("How to use:")));
         assert!(notes.iter().any(|n| n.contains("Rate-Limit-Free Auto-Updater") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Separated Terminal & Solus Installers") && n.contains("How to use:")));
         assert!(notes.iter().any(|n| n.contains("Orphan-Free Process Cleanup") && n.contains("How to use:")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
