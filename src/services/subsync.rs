@@ -468,6 +468,12 @@ pub fn parse_silencedetect_speech_intervals(
 }
 
 /// Extract speech-band (240 Hz - 3200 Hz) vocal activity intervals from a media URL or file using `ffmpeg`.
+/// Global concurrency cap for background SubSync `ffmpeg` audio extraction workers.
+fn subsync_ffmpeg_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
 pub async fn extract_speech_intervals_ffmpeg(
     stream_url: &str,
     referer: Option<&str>,
@@ -494,7 +500,11 @@ pub async fn extract_speech_intervals_ffmpeg(
         "highpass=f=240,lowpass=f=3200,afftdn=nf=-25,silencedetect=noise=-28dB:d=0.35",
         "highpass=f=240,lowpass=f=3200,silencedetect=noise=-28dB:d=0.35",
     ] {
+        let Ok(_permit) = subsync_ffmpeg_semaphore().acquire().await else {
+            return Vec::new();
+        };
         let mut cmd = tokio::process::Command::new(ffmpeg_cmd);
+        cmd.kill_on_drop(true);
         cmd.arg("-hide_banner").arg("-nostats").arg("-vn");
         if is_http {
             if let Some(ref hdrs) = headers_val {
@@ -871,7 +881,11 @@ pub async fn extract_vocal_envelope_ffmpeg_for_lang(
                 continue;
             }
             for accurate_copyts in [true, false] {
+                let Ok(_permit) = subsync_ffmpeg_semaphore().acquire().await else {
+                    return Err("SubSync ffmpeg semaphore closed".to_string());
+                };
                 let mut cmd = tokio::process::Command::new(ffmpeg_cmd);
+                cmd.kill_on_drop(true);
                 cmd.arg("-hide_banner").arg("-nostats").arg("-loglevel").arg("error");
                 if is_http {
                     cmd.args([
@@ -1780,7 +1794,11 @@ pub async fn extract_webrtc_vad_with_fine_ffmpeg_for_lang(
                 continue;
             }
             for accurate_copyts in [true, false] {
+                let Ok(_permit) = subsync_ffmpeg_semaphore().acquire().await else {
+                    return Err("SubSync ffmpeg semaphore closed".to_string());
+                };
                 let mut cmd = tokio::process::Command::new(ffmpeg_cmd);
+                cmd.kill_on_drop(true);
                 cmd.arg("-hide_banner").arg("-nostats").arg("-loglevel").arg("error");
                 if is_http {
                     cmd.args([
@@ -2498,9 +2516,11 @@ pub async fn estimate_audio_lead_time(stream_url: &str) -> Option<f64> {
         return None;
     }
 
+    let _permit = subsync_ffmpeg_semaphore().acquire().await.ok()?;
     let output = tokio::time::timeout(
         Duration::from_millis(2500),
         tokio::process::Command::new("ffmpeg")
+            .kill_on_drop(true)
             .args([
                 "-hide_banner",
                 "-ss", "0",

@@ -4,11 +4,49 @@
 use crate::db;
 use crate::AppMessage;
 use sqlx::SqlitePool;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc::Sender;
+use tokio::sync::{mpsc::Sender, Semaphore};
+
+/// Global concurrency cap for background `yt-dlp` / `ffmpeg` episode downloads.
+fn download_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(2))
+}
+
+/// Global in-flight `(anime_id, episode)` set to deduplicate concurrent download requests.
+fn in_flight_downloads() -> &'static Mutex<HashSet<(i64, u32)>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<(i64, u32)>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightDownloadGuard {
+    key: (i64, u32),
+}
+
+impl InFlightDownloadGuard {
+    fn try_acquire(anime_id: i64, episode: u32) -> Option<Self> {
+        let mut set = in_flight_downloads().lock().ok()?;
+        let key = (anime_id, episode);
+        if set.insert(key) {
+            Some(Self { key })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InFlightDownloadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = in_flight_downloads().lock() {
+            set.remove(&self.key);
+        }
+    }
+}
 
 /// Task describing an episode to download offline.
 #[derive(Debug, Clone)]
@@ -124,6 +162,15 @@ async fn download_single_episode(
     pool: SqlitePool,
     tx:   Sender<AppMessage>,
 ) {
+    // Deduplicate concurrent download requests for the same (anime_id, episode)
+    let Some(_in_flight_guard) = InFlightDownloadGuard::try_acquire(task.anime_id, task.episode) else {
+        return;
+    };
+    // Bound concurrent yt-dlp / ffmpeg subprocesses globally
+    let Ok(_permit) = download_semaphore().acquire().await else {
+        return;
+    };
+
     let vault = get_vault_dir(&task.anime_title);
     if let Err(e) = tokio::fs::create_dir_all(&vault).await {
         let _ = tx
@@ -170,6 +217,7 @@ async fn download_single_episode(
 
     let success = if has_ytdlp {
         let mut yt = Command::new(yt_cmd);
+        yt.kill_on_drop(true);
         yt.arg("--hls-prefer-native")
             .arg("--no-part")
             .arg("--newline")
@@ -227,6 +275,7 @@ async fn download_single_episode(
         };
 
         let mut child = match Command::new(ffmpeg_cmd)
+            .kill_on_drop(true)
             .arg("-y")
             .arg("-allowed_extensions")
             .arg("ALL")
@@ -339,5 +388,15 @@ mod tests {
         assert_eq!(parse_episode_range("all", 4, &[]), vec![1, 2, 3, 4]);
         assert_eq!(parse_episode_range("unwatched", 12, &[3, 1, 5]), vec![1, 3, 5]);
         assert_eq!(parse_episode_range("invalid", 12, &[]), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn test_in_flight_download_dedup_guard() {
+        let g1 = InFlightDownloadGuard::try_acquire(999_001, 4);
+        assert!(g1.is_some());
+        assert!(InFlightDownloadGuard::try_acquire(999_001, 4).is_none());
+        assert!(InFlightDownloadGuard::try_acquire(999_001, 5).is_some());
+        drop(g1);
+        assert!(InFlightDownloadGuard::try_acquire(999_001, 4).is_some());
     }
 }

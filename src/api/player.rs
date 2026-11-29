@@ -1537,6 +1537,74 @@ pub fn build_celluloid_direct_args(
     args
 }
 
+/// Place spawned player processes into their own process group on Unix and enable `kill_on_drop`
+/// so stopping playback or dropping the task never orphans `mpv`, `ani-cli`, or child `yt-dlp`/`ffmpeg` processes.
+fn configure_player_process_group(cmd: &mut Command) {
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+}
+
+/// Terminate a player process and its entire child process tree (`-pgid` on Unix, `taskkill /T /F` on Windows).
+pub async fn terminate_player_tree(child: &mut Child) -> std::io::Result<()> {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            let pgid_arg = format!("-{}", pid);
+            let _ = Command::new("kill")
+                .args(["-TERM", &pgid_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            if tokio::time::timeout(std::time::Duration::from_millis(150), child.wait())
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let _ = Command::new("kill")
+                .args(["-KILL", &pgid_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    child.kill().await
+}
+
+/// Clean up any lingering helper processes in the player's Unix process group after exit.
+pub async fn cleanup_player_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let pgid_arg = format!("-{}", pid);
+        let _ = Command::new("kill")
+            .args(["-TERM", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// Spawn unified `libmpv` playback (`Auto-Best`, `mpv`, `mpv.net`, `Celluloid`) or `ani-cli` fallback.
 pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
     let (effective_player, player_bin) = resolve_engine_executable(&opts.player);
@@ -1603,6 +1671,7 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
                 cmd.env("PATH", new_path);
             }
 
+            configure_player_process_group(&mut cmd);
             return cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1708,6 +1777,7 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
     }
     cmd.env("ANI_CLI_PLAYER_FLAGS", player_flags.join(" "));
 
+    configure_player_process_group(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

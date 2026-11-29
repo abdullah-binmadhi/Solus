@@ -66,7 +66,7 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
     "[IMPROVED] Transparent Settings & Update Overlays: Removed the solid dark backgrounds from Control Hub v2 ('s') and Update/What's New modals so your terminal transparency and wallpaper shine cleanly through every panel. How to use: Press 's' anywhere in Solus to open the transparent Control Hub.",
     "[IMPROVED] Rate-Limit-Free Auto-Updater & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first to avoid API rate limits, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.",
     "[IMPROVED] Separated Terminal & Solus Installers: First-time installs let you pick Ghostty or Kitty (macOS/Linux) and WezTerm, Rio, or Windows Terminal (Windows), while existing users can update cleanly with '--no-terminal' / '-NoTerminal'. How to use: Run the installer with '--no-terminal' anytime to update without touching your terminal.",
-    "[FIXED] Mid-Stream Crash Recovery & Wayland PiP: Prevented false auto-advance when a stream drops early, added automatic mid-stream recovery, Wayland PiP support for Hyprland/Sway, and OpenGL fallback on Linux GPU init errors. How to use: Playback automatically recovers mid-stream without losing your episode position.",
+    "[FIXED] Orphan-Free Process Cleanup & Instant-EOF Circuit Breaker: Bounded background yt-dlp/ffmpeg workers with concurrency limits and kill-on-drop, isolated mpv/ani-cli in Unix process groups with full tree-kill on stop, and added a 3-strike instant-EOF circuit breaker so broken streams never spin through your Watch Queue. How to use: Works automatically in the background for cleaner CPU/RAM usage and safer auto-advance.",
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -1118,7 +1118,7 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
         assert!(notes.iter().any(|n| n.contains("Transparent Settings & Update Overlays") && n.contains("How to use:")));
         assert!(notes.iter().any(|n| n.contains("Rate-Limit-Free Auto-Updater") && n.contains("How to use:")));
         assert!(notes.iter().any(|n| n.contains("Separated Terminal & Solus Installers") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Mid-Stream Crash Recovery") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Orphan-Free Process Cleanup") && n.contains("How to use:")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
             assert!(!lower.contains("plain english"), "should not mention plain english: {n}");

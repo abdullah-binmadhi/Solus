@@ -1378,18 +1378,38 @@ async fn main() -> anyhow::Result<()> {
                     let pos_near_end = if had_ipc_duration {
                         (effective_pos / effective_dur) >= 0.85
                     } else {
-                        true
+                        elapsed_secs >= 10
                     };
 
-                    let natural_finish = (natural_eof && pos_near_end)
-                        || (active_completion_reached && pos_near_end && !user_quit)
-                        || (!had_ipc_duration && exited_ok && !user_quit && elapsed_secs >= 900);
+                    // Consecutive instant-EOF circuit breaker: prevent broken/0-duration streams
+                    // from spinning through the Watch Queue (especially when Loop Mode is enabled).
+                    let is_instant_exit = !user_quit && elapsed_secs < 10 && effective_pos < 10.0;
+                    if is_instant_exit {
+                        state.consecutive_instant_eofs = state.consecutive_instant_eofs.saturating_add(1);
+                    } else {
+                        state.consecutive_instant_eofs = 0;
+                    }
+                    let circuit_breaker_tripped = state.consecutive_instant_eofs >= 3;
+                    if circuit_breaker_tripped {
+                        state.queue.auto_advance = false;
+                        state.consecutive_instant_eofs = 0;
+                        state.show_toast(
+                            "⚠ Auto-advance paused after 3 consecutive instant stream exits — switch server or check network",
+                            unix_now(),
+                        );
+                    }
+
+                    let natural_finish = !circuit_breaker_tripped
+                        && ((natural_eof && pos_near_end)
+                            || (active_completion_reached && pos_near_end && !user_quit)
+                            || (!had_ipc_duration && exited_ok && !user_quit && elapsed_secs >= 900));
 
                     // Mid-episode crash / premature stream drop recovery:
                     // If the player exited before finishing and the user didn't quit, automatically
                     // re-resolve the stream and resume near the last known position (up to 2 tries).
                     if !user_quit
                         && !natural_finish
+                        && !circuit_breaker_tripped
                         && (elapsed_secs >= 3 || effective_pos >= 3.0)
                         && !services::platform::has_gpu_context_init_error(&state.playback_logs)
                     {
@@ -11477,10 +11497,12 @@ async fn start_playback(
         });
     }
 
+    let player_pid = child.id();
     let tx4 = tx.clone();
     tokio::spawn(async move {
         tokio::select! {
             status = child.wait() => {
+                api::player::cleanup_player_process_group(player_pid).await;
                 if has_mpv_ipc
                     && playback_exit_kind.load(std::sync::atomic::Ordering::Relaxed)
                         == services::ipc::PLAYBACK_EXIT_UNKNOWN
@@ -11513,8 +11535,8 @@ async fn start_playback(
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 let elapsed_secs = launch_started.elapsed().as_secs();
-                let kill_res = child.kill().await;
-                let msg = format!("manual stop — kill result: {:?}", kill_res);
+                let kill_res = api::player::terminate_player_tree(&mut child).await;
+                let msg = format!("manual stop — tree-kill result: {:?}", kill_res);
                 let _ = tx4.send(AppMessage::PlaybackLog(msg)).await;
                 let _ = tx4
                     .send(AppMessage::PlaybackDone {

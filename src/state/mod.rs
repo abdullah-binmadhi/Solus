@@ -554,6 +554,8 @@ pub struct AppState {
     pub is_switching_episode: bool,
     pub switch_generation:    u64,
     pub last_next_ep_at:      Option<std::time::Instant>,
+    /// Consecutive instant-EOF / sub-10s stream exit counter (circuit breaker for auto-advance loops)
+    pub consecutive_instant_eofs: u8,
 
     /// Detail screen: set of watched episode numbers for the current anime
     pub watched_episodes: HashSet<u32>,
@@ -1050,6 +1052,7 @@ impl AppState {
             is_switching_episode: false,
             switch_generation: 0,
             last_next_ep_at: None,
+            consecutive_instant_eofs: 0,
             watched_episodes: HashSet::new(),
             last_played:      None,
             last_played_anime_id: None,
