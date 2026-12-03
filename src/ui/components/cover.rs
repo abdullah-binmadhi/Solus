@@ -33,7 +33,9 @@ pub fn scale_to_frame_cover(
     let base_pw = target_cols as u32 * font_w;
     let base_ph = target_rows as u32 * font_h;
 
-    let multiplier = (1280 / base_pw).clamp(2, 16);
+    // Keep exact integer multiple of (base_pw, base_ph) for zero deadspace while capping
+    // at 2x HiDPI (~480px wide) instead of 1280px+, cutting per-card RAM by ~16x.
+    let multiplier = (480 / base_pw.max(1)).clamp(1, 2);
     let target_w = base_pw * multiplier;
     let target_h = base_ph * multiplier;
     let target_aspect = target_w as f32 / target_h as f32;
@@ -42,7 +44,7 @@ pub fn scale_to_frame_cover(
     if current_aspect < target_aspect {
         let scale = target_w as f32 / w as f32;
         let scaled_h = ((h as f32 * scale).round() as u32).max(target_h);
-        let scaled = img.resize(target_w, scaled_h, image::imageops::FilterType::CatmullRom);
+        let scaled = img.resize(target_w, scaled_h, image::imageops::FilterType::Lanczos3);
 
         let excess_h = scaled.height().saturating_sub(target_h);
         let top = ((excess_h as f32) * upper_bias).round() as u32;
@@ -50,7 +52,7 @@ pub fn scale_to_frame_cover(
     } else {
         let scale = target_h as f32 / h as f32;
         let scaled_w = ((w as f32 * scale).round() as u32).max(target_w);
-        let scaled = img.resize(scaled_w, target_h, image::imageops::FilterType::CatmullRom);
+        let scaled = img.resize(scaled_w, target_h, image::imageops::FilterType::Lanczos3);
 
         let excess_w = scaled.width().saturating_sub(target_w);
         let left = excess_w / 2;
@@ -78,17 +80,17 @@ pub fn scale_to_frame_contain(
     let base_pw = target_cols as u32 * font_w;
     let base_ph = target_rows as u32 * font_h;
 
-    let multiplier = (1280 / base_pw).clamp(2, 16);
+    let multiplier = (480 / base_pw.max(1)).clamp(1, 2);
     let target_w = base_pw * multiplier;
     let target_h = base_ph * multiplier;
 
     // 1. Build a fast darkened, blurred ambient backdrop filling 100% of target_w x target_h
-    let small_w = 160u32;
-    let small_h = ((160u64 * target_h as u64) / target_w.max(1) as u64).max(1) as u32;
+    let small_w = 120u32;
+    let small_h = ((120u64 * target_h as u64) / target_w.max(1) as u64).max(1) as u32;
     let mut small_bg = img
         .resize_to_fill(small_w, small_h, image::imageops::FilterType::Triangle)
         .to_rgba8();
-    small_bg = image::imageops::blur(&small_bg, 8.0);
+    small_bg = image::imageops::blur(&small_bg, 6.0);
     for px in small_bg.pixels_mut() {
         px[0] = ((px[0] as u16 * 26) / 100) as u8;
         px[1] = ((px[1] as u16 * 26) / 100) as u8;
@@ -103,7 +105,7 @@ pub fn scale_to_frame_contain(
     );
 
     // 2. Scale the entire original image to fit inside (target_w, target_h) with zero cropping
-    let fg = img.resize(target_w, target_h, image::imageops::FilterType::CatmullRom);
+    let fg = img.resize(target_w, target_h, image::imageops::FilterType::Lanczos3);
     let fg_rgba = fg.to_rgba8();
     let x_off = target_w.saturating_sub(fg_rgba.width()) / 2;
     let y_off = target_h.saturating_sub(fg_rgba.height()) / 2;
@@ -112,9 +114,9 @@ pub fn scale_to_frame_contain(
     image::DynamicImage::ImageRgba8(canvas)
 }
 
-/// Shared `Resize` mode using CatmullRom instead of ratatui-image's default `FilterType::Nearest`.
+/// Shared `Resize` mode using Lanczos3 instead of ratatui-image's default `FilterType::Nearest`.
 pub fn hd_resize_mode() -> ratatui_image::Resize {
-    ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::CatmullRom))
+    ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::Lanczos3))
 }
 
 /// Shared `StatefulImage` widget configured with high-quality CatmullRom downsampling.

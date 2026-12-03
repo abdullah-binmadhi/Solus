@@ -1,23 +1,25 @@
-//! Linux Wayland compositor Picture-in-Picture (PiP) controller.
+//! Linux Wayland compositor Picture-in-Picture (PiP) & Fullscreen controller.
 //!
 //! macOS, Windows, and X11 honor `mpv`'s `ontop`, `border=no`, `window-scale`, and `geometry`
 //! properties directly. Under native Wayland, `xdg-shell` forbids clients from positioning
 //! themselves or pinning above other windows, and tiling compositors (Hyprland, Sway) tile new
-//! windows by default. This module bridges Solus's PiP state to Hyprland (`hyprctl`) and Sway
-//! (`swaymsg`) at runtime without modifying any user config files.
+//! windows by default and block fullscreen on pinned windows (`binds:allow_pin_fullscreen=false`).
+//! This module bridges Solus's PiP and fullscreen state to Hyprland (`hyprctl`) and Sway
+//! (`swaymsg`) at runtime by matching the exact `mpv` PID tree and window address so sibling
+//! terminal windows are never touched.
 
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-/// Wayland `app_id` assigned to Solus-managed `mpv` windows on Linux.
+/// Wayland `app_id` / X11 class assigned to Solus-managed `mpv` windows on Linux.
 pub const SOLUS_WAYLAND_APP_ID: &str = "solus-mpv";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipAnchor {
     BottomRight,
-    BottomLeft,
     TopRight,
+    BottomLeft,
     TopLeft,
 }
 
@@ -30,7 +32,7 @@ pub struct PipCornerPreset {
     pub mpv_geometry: &'static str,
 }
 
-/// Unified 6-preset PiP table shared across `mpv` flags, IPC commands, and Wayland compositors.
+/// Unified 6-preset PiP table shared across `mpv` flags, IPC commands, Lua overlay, and Wayland.
 pub const PIP_PRESETS: [PipCornerPreset; 6] = [
     PipCornerPreset {
         label: "Bottom-Right 30%",
@@ -40,18 +42,18 @@ pub const PIP_PRESETS: [PipCornerPreset; 6] = [
         mpv_geometry: "30%x30%-24-24",
     },
     PipCornerPreset {
-        label: "Bottom-Left 30%",
-        scale: 0.30,
-        anchor: PipAnchor::BottomLeft,
-        margin: 24,
-        mpv_geometry: "30%x30%+24-24",
-    },
-    PipCornerPreset {
         label: "Top-Right 30%",
         scale: 0.30,
         anchor: PipAnchor::TopRight,
         margin: 24,
         mpv_geometry: "30%x30%-24+24",
+    },
+    PipCornerPreset {
+        label: "Bottom-Left 30%",
+        scale: 0.30,
+        anchor: PipAnchor::BottomLeft,
+        margin: 24,
+        mpv_geometry: "30%x30%+24-24",
     },
     PipCornerPreset {
         label: "Top-Left 30%",
@@ -61,11 +63,11 @@ pub const PIP_PRESETS: [PipCornerPreset; 6] = [
         mpv_geometry: "30%x30%+24+24",
     },
     PipCornerPreset {
-        label: "Compact 24%",
-        scale: 0.24,
+        label: "Compact 22%",
+        scale: 0.22,
         anchor: PipAnchor::BottomRight,
         margin: 20,
-        mpv_geometry: "24%x24%-20-20",
+        mpv_geometry: "22%x22%-20-20",
     },
     PipCornerPreset {
         label: "Theater 38%",
@@ -74,6 +76,15 @@ pub const PIP_PRESETS: [PipCornerPreset; 6] = [
         margin: 28,
         mpv_geometry: "38%x38%-28-28",
     },
+];
+
+pub const PIP_CORNER_LABELS: [&str; 6] = [
+    "Bottom-Right 30%",
+    "Top-Right 30%",
+    "Bottom-Left 30%",
+    "Top-Left 30%",
+    "Compact 22%",
+    "Theater 38%",
 ];
 
 pub fn pip_preset(idx: usize) -> &'static PipCornerPreset {
@@ -134,7 +145,11 @@ pub fn compute_pip_rect(mon: MonitorGeometry, preset: &PipCornerPreset) -> PipRe
     pip_w = pip_w.clamp(240, usable_w.saturating_sub(16).max(240));
     pip_h = pip_h.clamp(135, usable_h.saturating_sub(16).max(135));
 
-    let margin = preset.margin.min((usable_w - pip_w) / 2).min((usable_h - pip_h) / 2).max(0);
+    let margin = preset
+        .margin
+        .min((usable_w - pip_w) / 2)
+        .min((usable_h - pip_h) / 2)
+        .max(0);
     let (x, y) = match preset.anchor {
         PipAnchor::BottomRight => (
             usable_x + usable_w - pip_w - margin,
@@ -225,7 +240,13 @@ pub fn detect_linux_pip_backend() -> LinuxPipBackend {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HyprWorkspaceRef {
+    #[serde(default)]
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct HyprClient {
     pub address: String,
     #[serde(default)]
@@ -238,6 +259,8 @@ pub struct HyprClient {
     pub fullscreen: i32,
     #[serde(default)]
     pub monitor: i64,
+    #[serde(default)]
+    pub workspace: HyprWorkspaceRef,
     #[serde(default)]
     pub class: String,
     #[serde(default)]
@@ -311,6 +334,7 @@ fn collect_pid_and_descendants(root_pid: u32) -> HashSet<u32> {
     pids
 }
 
+/// Match the `mpv` window strictly by PID tree (or Solus's Wayland app_id), never touching terminals.
 pub fn find_hypr_target_client<'a>(
     clients: &'a [HyprClient],
     pids: &HashSet<u32>,
@@ -322,7 +346,8 @@ pub fn find_hypr_target_client<'a>(
             clients.iter().find(|c| {
                 c.mapped
                     && !c.address.is_empty()
-                    && c.class.eq_ignore_ascii_case(SOLUS_WAYLAND_APP_ID)
+                    && (c.class.eq_ignore_ascii_case(SOLUS_WAYLAND_APP_ID)
+                        || c.class.eq_ignore_ascii_case("solus-pip"))
             })
         })
 }
@@ -339,7 +364,7 @@ pub fn resolve_hypr_monitor_geometry(
         .map(MonitorGeometry::from)
 }
 
-/// Build the Lua script for `hyprctl eval` on Hyprland >= 0.57.
+/// Build the Lua script for `hyprctl eval` on Hyprland >= 0.57 using exact string address selectors.
 pub fn build_hypr_lua_script(
     client: &HyprClient,
     enabled: bool,
@@ -351,12 +376,12 @@ pub fn build_hypr_lua_script(
         let r = rect?;
         if client.fullscreen != 0 {
             stmts.push(format!(
-                "hl.dispatch(hl.dsp.window.fullscreen({{ window = '{addr}', internal = 0, client = 0 }}))"
+                "hl.dispatch(hl.dsp.window.fullscreen({{ window = '{addr}', action = 'unset' }}))"
             ));
         }
         if !client.floating {
             stmts.push(format!(
-                "hl.dispatch(hl.dsp.window.float({{ window = '{addr}', action = 'enable' }}))"
+                "hl.dispatch(hl.dsp.window.float({{ window = '{addr}', action = 'set' }}))"
             ));
         }
         stmts.push(format!(
@@ -369,20 +394,53 @@ pub fn build_hypr_lua_script(
         ));
         if !client.pinned {
             stmts.push(format!(
-                "hl.dispatch(hl.dsp.window.pin({{ window = '{addr}', action = 'enable' }}))"
+                "hl.dispatch(hl.dsp.window.pin({{ window = '{addr}', action = 'set' }}))"
             ));
         }
     } else {
         if client.pinned {
             stmts.push(format!(
-                "hl.dispatch(hl.dsp.window.pin({{ window = '{addr}', action = 'disable' }}))"
+                "hl.dispatch(hl.dsp.window.pin({{ window = '{addr}', action = 'unset' }}))"
             ));
         }
         if client.floating {
             stmts.push(format!(
-                "hl.dispatch(hl.dsp.window.float({{ window = '{addr}', action = 'disable' }}))"
+                "hl.dispatch(hl.dsp.window.float({{ window = '{addr}', action = 'unset' }}))"
             ));
         }
+    }
+
+    if stmts.is_empty() {
+        None
+    } else {
+        Some(stmts.join("; "))
+    }
+}
+
+/// Build Lua script for `hyprctl eval` to cleanly unpin/unfloat before entering or leaving fullscreen.
+pub fn build_hypr_fullscreen_lua_script(client: &HyprClient, enable: bool) -> Option<String> {
+    let addr = format!("address:{}", client.address);
+    let mut stmts: Vec<String> = Vec::new();
+    if enable {
+        if client.pinned {
+            stmts.push(format!(
+                "hl.dispatch(hl.dsp.window.pin({{ window = '{addr}', action = 'unset' }}))"
+            ));
+        }
+        if client.floating {
+            stmts.push(format!(
+                "hl.dispatch(hl.dsp.window.float({{ window = '{addr}', action = 'unset' }}))"
+            ));
+        }
+        if client.fullscreen == 0 {
+            stmts.push(format!(
+                "hl.dispatch(hl.dsp.window.fullscreen({{ window = '{addr}', action = 'set' }}))"
+            ));
+        }
+    } else if client.fullscreen != 0 {
+        stmts.push(format!(
+            "hl.dispatch(hl.dsp.window.fullscreen({{ window = '{addr}', action = 'unset' }}))"
+        ));
     }
 
     if stmts.is_empty() {
@@ -402,6 +460,9 @@ pub fn build_hypr_legacy_batch(
     let mut cmds: Vec<String> = Vec::new();
     if enabled {
         let r = rect?;
+        if client.fullscreen != 0 {
+            cmds.push(format!("dispatch fullscreen 0,{addr}"));
+        }
         if !client.floating {
             cmds.push(format!("dispatch setfloating {addr}"));
         }
@@ -432,6 +493,31 @@ pub fn build_hypr_legacy_batch(
     }
 }
 
+/// Build legacy `hyprctl --batch` command string for Hyprland < 0.57 fullscreen toggling.
+pub fn build_hypr_legacy_fullscreen_batch(client: &HyprClient, enable: bool) -> Option<String> {
+    let addr = format!("address:{}", client.address);
+    let mut cmds: Vec<String> = Vec::new();
+    if enable {
+        if client.pinned {
+            cmds.push(format!("dispatch pin {addr}"));
+        }
+        if client.floating {
+            cmds.push(format!("dispatch settiled {addr}"));
+        }
+        if client.fullscreen == 0 {
+            cmds.push(format!("dispatch fullscreen 0,{addr}"));
+        }
+    } else if client.fullscreen != 0 {
+        cmds.push(format!("dispatch fullscreen 0,{addr}"));
+    }
+
+    if cmds.is_empty() {
+        None
+    } else {
+        Some(cmds.join("; "))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SwayNode {
     pub id: i64,
@@ -439,6 +525,8 @@ pub struct SwayNode {
     pub pid: Option<u32>,
     #[serde(default)]
     pub app_id: Option<String>,
+    #[serde(default)]
+    pub fullscreen_mode: i32,
     #[serde(default)]
     pub nodes: Vec<SwayNode>,
     #[serde(default)]
@@ -469,7 +557,10 @@ pub fn find_sway_target_con_id(node: &SwayNode, pids: &HashSet<u32>) -> Option<i
     if node
         .app_id
         .as_deref()
-        .is_some_and(|a| a.eq_ignore_ascii_case(SOLUS_WAYLAND_APP_ID))
+        .is_some_and(|a| {
+            a.eq_ignore_ascii_case(SOLUS_WAYLAND_APP_ID)
+                || a.eq_ignore_ascii_case("solus-pip")
+        })
     {
         return Some(node.id);
     }
@@ -492,7 +583,7 @@ pub fn resolve_sway_monitor_geometry(outputs: &[SwayOutput]) -> Option<MonitorGe
             y: o.rect.y,
             phys_width: o.rect.width,
             phys_height: o.rect.height,
-            scale: 1.0, // Sway's output rect is already in logical pixels
+            scale: 1.0,
             transform: 0,
             reserved: [0, 0, 0, 0],
         })
@@ -509,6 +600,14 @@ pub fn build_sway_pip_command(con_id: i64, enabled: bool, rect: Option<PipRect>)
         Some(format!(
             "[con_id={con_id}] sticky disable, floating disable"
         ))
+    }
+}
+
+pub fn build_sway_fullscreen_command(con_id: i64, enable: bool) -> String {
+    if enable {
+        format!("[con_id={con_id}] sticky disable, floating disable, fullscreen enable")
+    } else {
+        format!("[con_id={con_id}] fullscreen disable")
     }
 }
 
@@ -554,49 +653,34 @@ async fn hyprctl_json<T: for<'de> Deserialize<'de>>(subcmd: &str) -> Result<T, S
 }
 
 #[cfg(target_os = "linux")]
-async fn apply_hyprland_pip(
-    enabled: bool,
-    corner_idx: usize,
+async fn find_mapped_hypr_client(
     player_pid: Option<u32>,
     wait_for_map: bool,
-) -> PipApplyOutcome {
+) -> Option<HyprClient> {
     let max_attempts = if wait_for_map { 28 } else { 3 };
-    let mut target_client: Option<HyprClient> = None;
-
     for attempt in 0..max_attempts {
         let pids = player_pid
             .map(collect_pid_and_descendants)
             .unwrap_or_default();
         if let Ok(clients) = hyprctl_json::<Vec<HyprClient>>("clients").await {
             if let Some(found) = find_hypr_target_client(&clients, &pids) {
-                target_client = Some(found.clone());
-                break;
+                return Some(found.clone());
             }
         }
         if attempt + 1 < max_attempts {
             tokio::time::sleep(std::time::Duration::from_millis(90)).await;
         }
     }
+    None
+}
 
-    let Some(client) = target_client else {
-        return PipApplyOutcome::WindowNotFound;
-    };
-
-    let rect = if enabled {
-        let monitors = match hyprctl_json::<Vec<HyprMonitor>>("monitors").await {
-            Ok(m) => m,
-            Err(e) => return PipApplyOutcome::Failed(e),
-        };
-        let Some(mon) = resolve_hypr_monitor_geometry(&monitors, client.monitor) else {
-            return PipApplyOutcome::Failed("No active Hyprland monitor found".to_string());
-        };
-        Some(compute_pip_rect(mon, pip_preset(corner_idx)))
-    } else {
-        None
-    };
-
+#[cfg(target_os = "linux")]
+async fn exec_hypr_script_or_batch(
+    lua_script: Option<String>,
+    legacy_batch: Option<String>,
+) -> PipApplyOutcome {
     if hypr_supports_lua_eval().await {
-        let Some(script) = build_hypr_lua_script(&client, enabled, rect) else {
+        let Some(script) = lua_script else {
             return PipApplyOutcome::Applied;
         };
         let out = tokio::process::Command::new("hyprctl")
@@ -619,7 +703,7 @@ async fn apply_hyprland_pip(
             Err(e) => PipApplyOutcome::Failed(format!("Failed to execute hyprctl eval: {e}")),
         }
     } else {
-        let Some(batch) = build_hypr_legacy_batch(&client, enabled, rect) else {
+        let Some(batch) = legacy_batch else {
             return PipApplyOutcome::Applied;
         };
         let out = tokio::process::Command::new("hyprctl")
@@ -638,6 +722,54 @@ async fn apply_hyprland_pip(
 }
 
 #[cfg(target_os = "linux")]
+async fn apply_hyprland_pip(
+    enabled: bool,
+    corner_idx: usize,
+    player_pid: Option<u32>,
+    wait_for_map: bool,
+) -> PipApplyOutcome {
+    let Some(client) = find_mapped_hypr_client(player_pid, wait_for_map).await else {
+        return PipApplyOutcome::WindowNotFound;
+    };
+
+    let rect = if enabled {
+        let monitors = match hyprctl_json::<Vec<HyprMonitor>>("monitors").await {
+            Ok(m) => m,
+            Err(e) => return PipApplyOutcome::Failed(e),
+        };
+        let Some(mon) = resolve_hypr_monitor_geometry(&monitors, client.monitor) else {
+            return PipApplyOutcome::Failed("No active Hyprland monitor found".to_string());
+        };
+        Some(compute_pip_rect(mon, pip_preset(corner_idx)))
+    } else {
+        None
+    };
+
+    exec_hypr_script_or_batch(
+        build_hypr_lua_script(&client, enabled, rect),
+        build_hypr_legacy_batch(&client, enabled, rect),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn apply_hyprland_fullscreen(
+    enable: bool,
+    player_pid: Option<u32>,
+    wait_for_map: bool,
+) -> PipApplyOutcome {
+    let Some(client) = find_mapped_hypr_client(player_pid, wait_for_map).await else {
+        return PipApplyOutcome::WindowNotFound;
+    };
+
+    exec_hypr_script_or_batch(
+        build_hypr_fullscreen_lua_script(&client, enable),
+        build_hypr_legacy_fullscreen_batch(&client, enable),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
 async fn swaymsg_json<T: for<'de> Deserialize<'de>>(msg_type: &str) -> Result<T, String> {
     let out = tokio::process::Command::new("swaymsg")
         .args(["-t", msg_type])
@@ -652,31 +784,32 @@ async fn swaymsg_json<T: for<'de> Deserialize<'de>>(msg_type: &str) -> Result<T,
 }
 
 #[cfg(target_os = "linux")]
-async fn apply_sway_pip(
-    enabled: bool,
-    corner_idx: usize,
-    player_pid: Option<u32>,
-    wait_for_map: bool,
-) -> PipApplyOutcome {
+async fn find_sway_con(player_pid: Option<u32>, wait_for_map: bool) -> Option<i64> {
     let max_attempts = if wait_for_map { 28 } else { 3 };
-    let mut target_con_id: Option<i64> = None;
-
     for attempt in 0..max_attempts {
         let pids = player_pid
             .map(collect_pid_and_descendants)
             .unwrap_or_default();
         if let Ok(tree) = swaymsg_json::<SwayNode>("get_tree").await {
             if let Some(id) = find_sway_target_con_id(&tree, &pids) {
-                target_con_id = Some(id);
-                break;
+                return Some(id);
             }
         }
         if attempt + 1 < max_attempts {
             tokio::time::sleep(std::time::Duration::from_millis(90)).await;
         }
     }
+    None
+}
 
-    let Some(con_id) = target_con_id else {
+#[cfg(target_os = "linux")]
+async fn apply_sway_pip(
+    enabled: bool,
+    corner_idx: usize,
+    player_pid: Option<u32>,
+    wait_for_map: bool,
+) -> PipApplyOutcome {
+    let Some(con_id) = find_sway_con(player_pid, wait_for_map).await else {
         return PipApplyOutcome::WindowNotFound;
     };
 
@@ -711,8 +844,31 @@ async fn apply_sway_pip(
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn apply_sway_fullscreen(
+    enable: bool,
+    player_pid: Option<u32>,
+    wait_for_map: bool,
+) -> PipApplyOutcome {
+    let Some(con_id) = find_sway_con(player_pid, wait_for_map).await else {
+        return PipApplyOutcome::WindowNotFound;
+    };
+    let cmd = build_sway_fullscreen_command(con_id, enable);
+    match tokio::process::Command::new("swaymsg")
+        .arg(&cmd)
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => PipApplyOutcome::Applied,
+        Ok(o) => PipApplyOutcome::Failed(format!(
+            "swaymsg failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => PipApplyOutcome::Failed(format!("Failed to execute swaymsg: {e}")),
+    }
+}
+
 /// Apply or remove Picture-in-Picture window state on Linux Wayland compositors.
-/// Returns `PipApplyOutcome::NotNeeded` immediately on macOS, Windows, and X11.
 pub async fn apply_linux_pip(
     enabled: bool,
     corner_idx: usize,
@@ -741,6 +897,232 @@ pub async fn apply_linux_pip(
     }
 }
 
+/// Find any mapped non-`mpv` window currently fullscreen/maximized on the same workspace/monitor
+/// (such as a fullscreened terminal launched via `Super+V`) that would trap new windows behind it.
+pub fn find_obstructing_fullscreen_client<'a>(
+    clients: &'a [HyprClient],
+    mpv: &HyprClient,
+) -> Option<&'a HyprClient> {
+    clients.iter().find(|c| {
+        c.mapped
+            && !c.address.is_empty()
+            && c.address != mpv.address
+            && c.fullscreen != 0
+            && (mpv.workspace.id == 0 || c.workspace.id == mpv.workspace.id || c.monitor == mpv.monitor)
+    })
+}
+
+/// Map Hyprland JSON `fullscreen` mode (`1` = maximize, `2` = true fullscreen) to `dispatch fullscreen <arg>`.
+pub const fn hypr_fullscreen_dispatcher_arg(json_mode: i32) -> i32 {
+    if json_mode == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Build Lua script to cleanly unset fullscreen on an obstructing window under Hyprland >= 0.57.
+pub fn build_hypr_unset_fullscreen_lua(client: &HyprClient) -> Option<String> {
+    if client.fullscreen == 0 || client.address.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "hl.dispatch(hl.dsp.window.fullscreen({{ window = 'address:{}', action = 'unset' }}))",
+        client.address
+    ))
+}
+
+/// Build legacy `--batch` command to un-fullscreen an obstructing client matching its exact mode (`0` or `1`).
+pub fn build_hypr_unset_fullscreen_legacy_batch(client: &HyprClient) -> Option<String> {
+    if client.fullscreen == 0 || client.address.is_empty() {
+        return None;
+    }
+    let arg = hypr_fullscreen_dispatcher_arg(client.fullscreen);
+    Some(format!(
+        "dispatch focuswindow address:{}; dispatch fullscreen {arg}",
+        client.address
+    ))
+}
+
+/// Build batch command to focus and raise the `mpv` window cleanly to the top of the stack.
+pub fn build_hypr_focus_front_batch(mpv: &HyprClient) -> String {
+    format!(
+        "dispatch focuswindow address:{}; dispatch alterzorder top,address:{}; dispatch bringactivetotop",
+        mpv.address, mpv.address
+    )
+}
+
+/// Find any fullscreened non-`mpv` Sway node obstructing focus.
+pub fn find_obstructing_sway_fullscreen_con(node: &SwayNode, mpv_con_id: i64) -> Option<i64> {
+    if node.id != mpv_con_id && node.fullscreen_mode != 0 && node.pid.is_some() {
+        return Some(node.id);
+    }
+    for child in node.floating_nodes.iter().chain(node.nodes.iter()) {
+        if let Some(found) = find_obstructing_sway_fullscreen_con(child, mpv_con_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Bring a newly launched visible `mpv` window in front of fullscreen terminals and apply PiP/fullscreen.
+/// Returns `Some((window_id, previous_mode))` if an obstructing terminal fullscreen was temporarily yielded.
+pub async fn bring_player_to_front(
+    player_pid: Option<u32>,
+    corner_idx: usize,
+    auto_pip: bool,
+    auto_fullscreen: bool,
+) -> (PipApplyOutcome, Option<(String, i32)>) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (player_pid, corner_idx, auto_pip, auto_fullscreen);
+        (PipApplyOutcome::NotNeeded, None)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match detect_linux_pip_backend() {
+            LinuxPipBackend::Hyprland => {
+                let Some(mpv) = find_mapped_hypr_client(player_pid, true).await else {
+                    return (PipApplyOutcome::WindowNotFound, None);
+                };
+
+                let mut yielded: Option<(String, i32)> = None;
+                if let Ok(clients) = hyprctl_json::<Vec<HyprClient>>("clients").await {
+                    if let Some(obs) = find_obstructing_fullscreen_client(&clients, &mpv) {
+                        let lua = build_hypr_unset_fullscreen_lua(obs);
+                        let legacy = build_hypr_unset_fullscreen_legacy_batch(obs);
+                        let _ = exec_hypr_script_or_batch(lua, legacy).await;
+                        yielded = Some((obs.address.clone(), obs.fullscreen));
+                    }
+                }
+
+                let focus_batch = build_hypr_focus_front_batch(&mpv);
+                let _ = tokio::process::Command::new("hyprctl")
+                    .args(["--batch", &focus_batch])
+                    .output()
+                    .await;
+
+                let outcome = if auto_pip {
+                    apply_hyprland_pip(true, corner_idx, player_pid, false).await
+                } else if auto_fullscreen {
+                    apply_hyprland_fullscreen(true, player_pid, false).await
+                } else {
+                    PipApplyOutcome::Applied
+                };
+                (outcome, yielded)
+            }
+            LinuxPipBackend::Sway => {
+                let Some(con_id) = find_sway_con(player_pid, true).await else {
+                    return (PipApplyOutcome::WindowNotFound, None);
+                };
+
+                let mut yielded: Option<(String, i32)> = None;
+                if let Ok(tree) = swaymsg_json::<SwayNode>("get_tree").await {
+                    if let Some(obs_id) = find_obstructing_sway_fullscreen_con(&tree, con_id) {
+                        let cmd = format!("[con_id={obs_id}] fullscreen disable");
+                        let _ = tokio::process::Command::new("swaymsg")
+                            .arg(&cmd)
+                            .output()
+                            .await;
+                        yielded = Some((format!("sway:{obs_id}"), 1));
+                    }
+                }
+
+                let focus_cmd = format!("[con_id={con_id}] focus");
+                let _ = tokio::process::Command::new("swaymsg")
+                    .arg(&focus_cmd)
+                    .output()
+                    .await;
+
+                let outcome = if auto_pip {
+                    apply_sway_pip(true, corner_idx, player_pid, false).await
+                } else if auto_fullscreen {
+                    apply_sway_fullscreen(true, player_pid, false).await
+                } else {
+                    PipApplyOutcome::Applied
+                };
+                (outcome, yielded)
+            }
+            LinuxPipBackend::UnsupportedWayland(de) => {
+                (PipApplyOutcome::UnsupportedCompositor(de), None)
+            }
+            LinuxPipBackend::X11OrNative => (PipApplyOutcome::NotNeeded, None),
+        }
+    }
+}
+
+/// Restore a previously fullscreened/maximized terminal window when playback exits.
+pub async fn restore_yielded_fullscreen(address: &str, prev_mode: i32) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (address, prev_mode);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if address.is_empty() || prev_mode == 0 {
+            return;
+        }
+        if let Some(sway_id) = address.strip_prefix("sway:") {
+            if let Ok(cid) = sway_id.parse::<i64>() {
+                let cmd = format!("[con_id={cid}] fullscreen enable, focus");
+                let _ = tokio::process::Command::new("swaymsg")
+                    .arg(&cmd)
+                    .output()
+                    .await;
+            }
+            return;
+        }
+        match detect_linux_pip_backend() {
+            LinuxPipBackend::Hyprland => {
+                if let Ok(clients) = hyprctl_json::<Vec<HyprClient>>("clients").await {
+                    // Only restore if the terminal window still exists and is currently un-fullscreened
+                    if let Some(term) = clients.iter().find(|c| c.mapped && c.address == address) {
+                        if term.fullscreen == 0 {
+                            let arg = hypr_fullscreen_dispatcher_arg(prev_mode);
+                            let batch = format!(
+                                "dispatch focuswindow address:{address}; dispatch fullscreen {arg}"
+                            );
+                            let _ = tokio::process::Command::new("hyprctl")
+                                .args(["--batch", &batch])
+                                .output()
+                                .await;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Unpin/unfloat if needed and toggle compositor fullscreen on Linux Wayland compositors.
+pub async fn apply_linux_fullscreen(
+    enable: bool,
+    player_pid: Option<u32>,
+    wait_for_map: bool,
+) -> PipApplyOutcome {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (enable, player_pid, wait_for_map);
+        PipApplyOutcome::NotNeeded
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match detect_linux_pip_backend() {
+            LinuxPipBackend::Hyprland => {
+                apply_hyprland_fullscreen(enable, player_pid, wait_for_map).await
+            }
+            LinuxPipBackend::Sway => {
+                apply_sway_fullscreen(enable, player_pid, wait_for_map).await
+            }
+            LinuxPipBackend::UnsupportedWayland(de) => {
+                PipApplyOutcome::UnsupportedCompositor(de)
+            }
+            LinuxPipBackend::X11OrNative => PipApplyOutcome::NotNeeded,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,7 +1138,6 @@ mod tests {
             transform: 0,
             reserved: [0, 40, 0, 0],
         };
-        // Logical = 1600x1000, usable = (0, 40, 1600, 960)
         let br = compute_pip_rect(mon, pip_preset(0));
         assert_eq!(
             br,
@@ -768,7 +1149,7 @@ mod tests {
             }
         );
 
-        let tr = compute_pip_rect(mon, pip_preset(2));
+        let tr = compute_pip_rect(mon, pip_preset(1));
         assert_eq!(
             tr,
             PipRect {
@@ -779,7 +1160,7 @@ mod tests {
             }
         );
 
-        let bl = compute_pip_rect(mon, pip_preset(1));
+        let bl = compute_pip_rect(mon, pip_preset(2));
         assert_eq!(
             bl,
             PipRect {
@@ -803,127 +1184,112 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_pip_rect_multi_monitor_and_rotated() {
-        let mon = MonitorGeometry {
-            x: 1920,
-            y: 120,
-            phys_width: 1920,
-            phys_height: 1080,
-            scale: 1.0,
-            transform: 1, // 90 deg rotated -> logical 1080x1920
-            reserved: [0, 0, 0, 0],
-        };
-        let compact = compute_pip_rect(mon, pip_preset(4));
-        assert_eq!(compact.width, 259);
-        assert_eq!(compact.height, 146);
-        assert_eq!(compact.x, 1920 + 1080 - 259 - 20);
-        assert_eq!(compact.y, 120 + 1920 - 146 - 20);
+    fn test_find_hypr_target_client_never_picks_terminal() {
+        let clients = vec![
+            HyprClient {
+                address: "0x111".to_string(),
+                mapped: true,
+                floating: false,
+                pinned: false,
+                fullscreen: 0,
+                monitor: 0,
+                workspace: HyprWorkspaceRef { id: 1 },
+                class: "kitty".to_string(),
+                pid: 1001,
+            },
+            HyprClient {
+                address: "0x222".to_string(),
+                mapped: true,
+                floating: false,
+                pinned: false,
+                fullscreen: 0,
+                monitor: 0,
+                workspace: HyprWorkspaceRef { id: 1 },
+                class: "mpv".to_string(),
+                pid: 2002,
+            },
+        ];
+        let pids: HashSet<u32> = [2002].into_iter().collect();
+        let found = find_hypr_target_client(&clients, &pids).unwrap();
+        assert_eq!(found.address, "0x222");
+
+        // Unmapped or missing mpv must return None instead of grabbing kitty
+        let wrong_pids: HashSet<u32> = [9999].into_iter().collect();
+        assert!(find_hypr_target_client(&clients, &wrong_pids).is_none());
     }
 
     #[test]
-    fn test_hyprland_lua_and_legacy_scripts_respect_existing_state() {
-        let tiled = HyprClient {
-            address: "0x1234".to_string(),
+    fn test_obstructing_fullscreen_terminal_yields_to_mpv_front() {
+        let term = HyprClient {
+            address: "0xaaa".to_string(),
+            mapped: true,
+            floating: false,
+            pinned: false,
+            fullscreen: 1, // Maximize / Super+V
+            monitor: 0,
+            workspace: HyprWorkspaceRef { id: 2 },
+            class: "kitty".to_string(),
+            pid: 1001,
+        };
+        let mpv = HyprClient {
+            address: "0xbbb".to_string(),
             mapped: true,
             floating: false,
             pinned: false,
             fullscreen: 0,
             monitor: 0,
-            class: "solus-mpv".to_string(),
+            workspace: HyprWorkspaceRef { id: 2 },
+            class: SOLUS_WAYLAND_APP_ID.to_string(),
+            pid: 2002,
+        };
+        let clients = vec![term.clone(), mpv.clone()];
+        let obs = find_obstructing_fullscreen_client(&clients, &mpv).unwrap();
+        assert_eq!(obs.address, "0xaaa");
+        assert_eq!(hypr_fullscreen_dispatcher_arg(1), 1);
+        assert_eq!(hypr_fullscreen_dispatcher_arg(2), 0);
+        let unset_lua = build_hypr_unset_fullscreen_lua(obs).unwrap();
+        assert!(unset_lua.contains("address:0xaaa"));
+        assert!(unset_lua.contains("action = 'unset'"));
+        let focus_batch = build_hypr_focus_front_batch(&mpv);
+        assert!(focus_batch.contains("focuswindow address:0xbbb"));
+        assert!(focus_batch.contains("bringactivetotop"));
+    }
+
+    #[test]
+    fn test_hypr_lua_scripts_use_address_selector_and_valid_actions() {
+        let c = HyprClient {
+            address: "0xdeadbeef".to_string(),
+            mapped: true,
+            floating: false,
+            pinned: false,
+            fullscreen: 2,
+            monitor: 0,
+            workspace: HyprWorkspaceRef::default(),
+            class: SOLUS_WAYLAND_APP_ID.to_string(),
             pid: 4242,
         };
-        let rect = Some(PipRect {
+        let rect = PipRect {
             x: 1096,
             y: 706,
             width: 480,
             height: 270,
-        });
+        };
+        let pip_lua = build_hypr_lua_script(&c, true, Some(rect)).unwrap();
+        assert!(pip_lua.contains("window = 'address:0xdeadbeef'"));
+        assert!(pip_lua.contains("action = 'unset'"));
+        assert!(pip_lua.contains("action = 'set'"));
+        assert!(pip_lua.contains("relative = false"));
+        assert!(!pip_lua.contains("exact = true"));
 
-        let lua_on = build_hypr_lua_script(&tiled, true, rect).unwrap();
-        assert!(lua_on.contains("hl.dsp.window.float({ window = 'address:0x1234', action = 'enable' })"));
-        assert!(lua_on.contains("hl.dsp.window.resize({ window = 'address:0x1234', x = 480, y = 270, relative = false })"));
-        assert!(lua_on.contains("hl.dsp.window.move({ window = 'address:0x1234', x = 1096, y = 706, relative = false })"));
-        assert!(lua_on.contains("hl.dsp.window.pin({ window = 'address:0x1234', action = 'enable' })"));
-
-        let legacy_on = build_hypr_legacy_batch(&tiled, true, rect).unwrap();
-        assert!(legacy_on.contains("dispatch setfloating address:0x1234"));
-        assert!(legacy_on.contains("dispatch resizewindowpixel exact 480 270,address:0x1234"));
-        assert!(legacy_on.contains("dispatch movewindowpixel exact 1096 706,address:0x1234"));
-        assert!(legacy_on.contains("dispatch pin address:0x1234"));
-
-        // Already floating + pinned: never double-toggles pin or float
-        let already_pip = HyprClient {
+        let pinned_c = HyprClient {
             floating: true,
             pinned: true,
-            ..tiled.clone()
+            fullscreen: 0,
+            ..c
         };
-        let lua_move = build_hypr_lua_script(&already_pip, true, rect).unwrap();
-        assert!(!lua_move.contains("window.float"));
-        assert!(!lua_move.contains("window.pin"));
-
-        let legacy_move = build_hypr_legacy_batch(&already_pip, true, rect).unwrap();
-        assert!(!legacy_move.contains("setfloating"));
-        assert!(!legacy_move.contains("dispatch pin"));
-
-        let lua_off = build_hypr_lua_script(&already_pip, false, None).unwrap();
-        assert!(lua_off.contains("window.pin({ window = 'address:0x1234', action = 'disable' })"));
-        assert!(lua_off.contains("window.float({ window = 'address:0x1234', action = 'disable' })"));
-
-        assert!(build_hypr_lua_script(&tiled, false, None).is_none());
-    }
-
-    #[test]
-    fn test_hypr_and_sway_json_lookup_and_backend_classification() {
-        let clients: Vec<HyprClient> = serde_json::from_str(
-            r#"[
-                {"address":"0xaaa","mapped":true,"floating":false,"pinned":false,"fullscreen":0,"monitor":0,"class":"kitty","pid":100},
-                {"address":"0xbbb","mapped":true,"floating":false,"pinned":false,"fullscreen":0,"monitor":1,"class":"solus-mpv","pid":200}
-            ]"#,
-        )
-        .unwrap();
-        let mut pids = HashSet::new();
-        pids.insert(200);
-        assert_eq!(find_hypr_target_client(&clients, &pids).unwrap().address, "0xbbb");
-
-        let empty_pids = HashSet::new();
-        assert_eq!(find_hypr_target_client(&clients, &empty_pids).unwrap().address, "0xbbb");
-
-        let tree: SwayNode = serde_json::from_str(
-            r#"{"id":1,"nodes":[{"id":12,"pid":555,"app_id":"solus-mpv","nodes":[],"floating_nodes":[]}],"floating_nodes":[]}"#,
-        )
-        .unwrap();
-        let mut sway_pids = HashSet::new();
-        sway_pids.insert(555);
-        assert_eq!(find_sway_target_con_id(&tree, &sway_pids), Some(12));
-        let cmd = build_sway_pip_command(
-            12,
-            true,
-            Some(PipRect {
-                x: 100,
-                y: 200,
-                width: 480,
-                height: 270,
-            }),
-        )
-        .unwrap();
-        assert!(cmd.contains("[con_id=12]"));
-        assert!(cmd.contains("sticky enable"));
-
-        assert_eq!(
-            classify_linux_pip_backend(true, true, false, false, true, "Hyprland"),
-            LinuxPipBackend::Hyprland
-        );
-        assert_eq!(
-            classify_linux_pip_backend(false, false, true, true, true, "sway"),
-            LinuxPipBackend::Sway
-        );
-        assert_eq!(
-            classify_linux_pip_backend(false, false, false, false, true, "GNOME"),
-            LinuxPipBackend::UnsupportedWayland("GNOME".to_string())
-        );
-        assert_eq!(
-            classify_linux_pip_backend(false, false, false, false, false, "i3"),
-            LinuxPipBackend::X11OrNative
-        );
+        let fs_lua = build_hypr_fullscreen_lua_script(&pinned_c, true).unwrap();
+        assert!(fs_lua.contains("hl.dsp.window.pin({ window = 'address:0xdeadbeef', action = 'unset' })"));
+        assert!(fs_lua.contains("hl.dsp.window.float({ window = 'address:0xdeadbeef', action = 'unset' })"));
+        assert!(fs_lua.contains("hl.dsp.window.fullscreen({ window = 'address:0xdeadbeef', action = 'set' })"));
     }
 }

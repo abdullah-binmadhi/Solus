@@ -3,7 +3,7 @@
 use crate::db::cache::Anime;
 use ratatui::layout::Rect;
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Which screen is currently active.
 #[derive(Debug, Clone, PartialEq)]
@@ -317,6 +317,452 @@ pub struct ContextMenuState {
     pub hitboxes: Vec<(Rect, ContextAction)>,
 }
 
+/// Clickable target inside Settings (`[s]`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsHit {
+    CategoryTab(usize),
+    Row(usize),
+    DropdownOption(usize),
+    Close,
+}
+
+/// Inline dropdown popover for multi-choice settings
+#[derive(Debug, Clone)]
+pub struct SettingsDropdownState {
+    pub action_id: crate::ui::settings::HubActionId,
+    pub title: String,
+    pub options: Vec<&'static str>,
+    pub current: usize,
+    pub cursor: usize,
+    pub scroll_offset: usize,
+    pub anchor_rect: Rect,
+}
+
+/// Clickable target inside Release Calendar (`[c]`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarHit {
+    DayTab(usize),
+    PrevWeek,
+    NextWeek,
+    ToggleTrackedOnly,
+    Entry(usize),
+    OpenDetail,
+    PlayEpisode,
+    ToggleWatchlist,
+    Close,
+}
+
+/// Clickable target inside Anime Detail screen
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailHit {
+    CoverPlay,
+    PlayBtn,
+    WatchlistBtn,
+    OptionsBtn,
+    DownloadBtn,
+    QueueBtn,
+    BatchBtn,
+    CastBtn,
+    SynopsisBtn,
+    MarkWatchedBtn,
+    ToggleEpisodeView,
+    Episode(u32),
+    Related(usize),
+    HelpBtn,
+    Back,
+}
+
+/// Clickable target inside Trackers / Login Hub (`[L]`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginHit {
+    Tab(usize),
+    AniListOAuth,
+    AniListUsername,
+    AniListDisconnect,
+    MalOAuth,
+    MalUsername,
+    MalDisconnect,
+    SyncAll,
+    Close,
+}
+
+/// Shortcut Guide (`?`) category filter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelpCategory {
+    #[default]
+    All,
+    Browsing,
+    Detail,
+    Playback,
+    QueueDownloads,
+    TrackersTools,
+}
+
+impl HelpCategory {
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::Browsing,
+        Self::Detail,
+        Self::Playback,
+        Self::QueueDownloads,
+        Self::TrackersTools,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Browsing => "Browsing",
+            Self::Detail => "Detail & Eps",
+            Self::Playback => "Playback",
+            Self::QueueDownloads => "Queue & DL",
+            Self::TrackersTools => "Trackers & Tools",
+        }
+    }
+}
+
+/// Priority tier for viewport-driven cover artwork fetching (lower value = higher priority).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CoverPriority {
+    Focused = 0,
+    Visible = 1,
+    Prefetch = 2,
+}
+
+/// Queued cover artwork fetch request emitted during UI render passes and drained by `main.rs`.
+#[derive(Debug, Clone)]
+pub struct CoverRequest {
+    pub anime: Anime,
+    pub priority: CoverPriority,
+}
+
+/// Clickable target in the Home Top Navigation Bar (row 0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeTopHit {
+    Shelf(CategoryRow),
+    Search,
+    Settings,
+    Help,
+    Profile,
+    Login,
+    Theme,
+    ToggleMode,
+}
+
+/// Clickable action pills inside the Savage Command Deck spotlight bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeHeroHit {
+    Play,
+    Watchlist,
+    Details,
+    Resume,
+    Wizard,
+}
+
+/// Clickable target inside Help (`?`) modal
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpHit {
+    SelectCategory(HelpCategory),
+    OpenSearch,
+    OpenQueue,
+    OpenCalendar,
+    OpenWizard,
+    OpenAnalytics,
+    OpenLogin,
+    OpenRemote,
+    OpenProfile,
+    OpenSettings,
+    OpenUpdates,
+    CycleTheme,
+    ToggleUiMode,
+    Quit,
+    Close,
+}
+
+/// Search display layout mode
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchViewMode {
+    #[default]
+    Grid,
+    Split,
+}
+
+/// Search AniList format filter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchFormatFilter {
+    #[default]
+    All,
+    Tv,
+    Movie,
+    Ova,
+    Ona,
+    Special,
+}
+
+impl SearchFormatFilter {
+    pub const ALL: [Self; 6] = [Self::All, Self::Tv, Self::Movie, Self::Ova, Self::Ona, Self::Special];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Tv => "TV",
+            Self::Movie => "Movie",
+            Self::Ova => "OVA",
+            Self::Ona => "ONA",
+            Self::Special => "Special",
+        }
+    }
+    pub fn gql_value(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Tv => Some("TV"),
+            Self::Movie => Some("MOVIE"),
+            Self::Ova => Some("OVA"),
+            Self::Ona => Some("ONA"),
+            Self::Special => Some("SPECIAL"),
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Search AniList airing status filter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchStatusFilter {
+    #[default]
+    All,
+    Releasing,
+    Finished,
+    Upcoming,
+}
+
+impl SearchStatusFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Releasing, Self::Finished, Self::Upcoming];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Any Status",
+            Self::Releasing => "Airing",
+            Self::Finished => "Finished",
+            Self::Upcoming => "Upcoming",
+        }
+    }
+    pub fn gql_value(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Releasing => Some("RELEASING"),
+            Self::Finished => Some("FINISHED"),
+            Self::Upcoming => Some("NOT_YET_RELEASED"),
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Search AniList season filter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSeasonFilter {
+    #[default]
+    All,
+    Winter,
+    Spring,
+    Summer,
+    Fall,
+}
+
+impl SearchSeasonFilter {
+    pub const ALL: [Self; 5] = [Self::All, Self::Winter, Self::Spring, Self::Summer, Self::Fall];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Any Season",
+            Self::Winter => "Winter",
+            Self::Spring => "Spring",
+            Self::Summer => "Summer",
+            Self::Fall => "Fall",
+        }
+    }
+    pub fn gql_value(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Winter => Some("WINTER"),
+            Self::Spring => Some("SPRING"),
+            Self::Summer => Some("SUMMER"),
+            Self::Fall => Some("FALL"),
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Search AniList sort order
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSortOrder {
+    #[default]
+    Relevance,
+    Trending,
+    TopRated,
+    Popular,
+    Newest,
+}
+
+impl SearchSortOrder {
+    pub const ALL: [Self; 5] = [Self::Relevance, Self::Trending, Self::TopRated, Self::Popular, Self::Newest];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relevance => "Match",
+            Self::Trending => "Trending",
+            Self::TopRated => "Score",
+            Self::Popular => "Popular",
+            Self::Newest => "Newest",
+        }
+    }
+    pub fn gql_value(self, has_query: bool) -> &'static str {
+        match self {
+            Self::Relevance if has_query => "SEARCH_MATCH",
+            Self::Relevance => "TRENDING_DESC",
+            Self::Trending => "TRENDING_DESC",
+            Self::TopRated => "SCORE_DESC",
+            Self::Popular => "POPULARITY_DESC",
+            Self::Newest => "START_DATE_DESC",
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Clickable target inside upgraded Search Engine modal
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchHit {
+    CycleFormat,
+    CycleStatus,
+    CycleSeason,
+    CycleSort,
+    ToggleGenre(&'static str),
+    SetViewMode(SearchViewMode),
+    ClearFilters,
+    SelectResult(usize),
+    Close,
+}
+
+/// 2-Step Offline Anime Downloader state
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadModalStep {
+    #[default]
+    Configure,
+    Progress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadContainer {
+    Mp4,
+    #[default]
+    Mkv,
+}
+
+impl DownloadContainer {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4 (Universal)",
+            Self::Mkv => "MKV (Best for Embedded Subs)",
+        }
+    }
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Mp4 => Self::Mkv,
+            Self::Mkv => Self::Mp4,
+        }
+    }
+}
+
+/// How the chosen subtitle language is packaged with the offline downloaded episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubEmbedMode {
+    #[default]
+    SoftMux,
+    BurnIn,
+    Sidecar,
+    Off,
+}
+
+impl SubEmbedMode {
+    pub const ALL: [Self; 4] = [Self::SoftMux, Self::BurnIn, Self::Sidecar, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SoftMux => "Soft-Muxed (Instant · Same Size)",
+            Self::BurnIn  => "Burned-In (Hardsub · Re-encodes)",
+            Self::Sidecar => "Sidecar File (.srt alongside)",
+            Self::Off     => "OFF (No Subtitles)",
+        }
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let cur = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+        Self::ALL[next]
+    }
+}
+
+/// Stage of an active background offline episode download/processing job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadStage {
+    #[default]
+    Resolving,
+    Downloading,
+    #[allow(dead_code)]
+    Syncing,
+    Muxing,
+    Burning,
+    Finalizing,
+}
+
+impl DownloadStage {
+    pub fn proc_title(self) -> &'static str {
+        match self {
+            Self::Resolving | Self::Downloading => "2. Subtitle Sync & Processing",
+            Self::Syncing => "2. Zero-Delay Subtitle Sync",
+            Self::Muxing => "2. Lossless Soft-Mux (FFmpeg)",
+            Self::Burning => "2. Hardsub Burn-In (FFmpeg)",
+            Self::Finalizing => "2. Finalizing to Vault",
+        }
+    }
+}
+
+/// Live dual-bar telemetry for an active background offline download + processing job.
+#[derive(Debug, Clone)]
+pub struct ActiveDownloadState {
+    #[allow(dead_code)]
+    pub anime_id:         i64,
+    pub episode:          u32,
+    pub stage:            DownloadStage,
+    pub dl_pct:           f32,
+    pub dl_detail:        String,
+    pub proc_pct:         f32,
+    pub proc_detail:      String,
+    pub needs_processing: bool,
+    pub sub_summary:      String,
+}
+
+/// Clickable target inside 2-Step Download modal
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadHit {
+    Row(usize),
+    StartDownload,
+    Close,
+}
+
 pub struct AppState {
     /// Currently active screen
     pub screen:           Screen,
@@ -463,20 +909,25 @@ pub struct AppState {
     /// Cover image: ratatui-image stateful protocol (Kitty / Sixel / Halfblock)
     pub cover_state:      Option<Box<dyn StatefulProtocol>>,
 
-    /// Multi-cover cache for cards
+    /// Multi-cover cache for cards (LRU-bounded)
     pub cover_cache:      HashMap<i64, Box<dyn StatefulProtocol>>,
+    pub cover_cache_order: VecDeque<i64>,
 
-    /// Separate banner protocol cache to prevent Kitty graphics collision
+    /// Separate banner protocol cache to prevent Kitty graphics collision (LRU-bounded)
     pub banner_cache:     HashMap<i64, Box<dyn StatefulProtocol>>,
+    pub banner_cache_order: VecDeque<i64>,
 
-    /// Separate detail/search protocol cache (retains portrait orientation)
+    /// Separate detail/search protocol cache (retains portrait orientation, LRU-bounded)
     pub detail_cache:     HashMap<i64, Box<dyn StatefulProtocol>>,
+    pub detail_cache_order: VecDeque<i64>,
 
-    /// Uncropped source cover images keyed by anime ID for exact per-frame aspect fitting
+    /// Uncropped source cover images keyed by anime ID for exact per-frame aspect fitting (LRU-bounded)
     pub cover_raw_cache:  HashMap<i64, image::DynamicImage>,
+    pub cover_raw_cache_order: VecDeque<i64>,
 
-    /// Per-frame exact-aspect cover protocols keyed by `(anime_id, cols, rows)`
+    /// Per-frame exact-aspect cover protocols keyed by `(anime_id, cols, rows)` (LRU-bounded)
     pub fitted_cover_cache: HashMap<(i64, u16, u16), Box<dyn StatefulProtocol>>,
+    pub fitted_cover_cache_order: VecDeque<(i64, u16, u16)>,
 
     /// In-flight cover downloads
     pub loading_covers:   HashSet<i64>,
@@ -678,8 +1129,8 @@ pub struct AppState {
     /// Download modal episode range text input (e.g. "1-12")
     pub download_range_input: String,
 
-    /// Live active background download status: (anime_id, episode, percentage, speed_str)
-    pub active_download: Option<(i64, u32, f32, String)>,
+    /// Live active background download + processing telemetry
+    pub active_download: Option<ActiveDownloadState>,
 
     /// Cached MyAnimeList ID mapping for AniSkip lookup
     pub anime_mal_ids: HashMap<i64, i64>,
@@ -830,6 +1281,60 @@ pub struct AppState {
     pub settings_category:           usize,
     pub settings_scroll_offset:      usize,
     pub remote_ws_clients:           usize,
+
+    // ── Solus v2.0: Sprout/Savage Mode, Enhanced Search, 2-Step Downloader & Mouse Hitboxes ──
+    pub ui_mode:                     crate::config::UiMode,
+    pub poster_size:                 crate::config::PosterSize,
+    pub home_rows:                   crate::config::HomeRows,
+    pub last_terminal_size:          (u16, u16),
+    pub mode_picker_open:            bool,
+    pub mode_picker_pending:         bool,
+    pub mode_picker_lite:            bool,
+    pub mode_picker_hitboxes:        [Option<Rect>; 2],
+    pub settings_hitboxes:           Vec<(Rect, SettingsHit)>,
+    pub settings_dropdown:           Option<SettingsDropdownState>,
+    pub calendar_hitboxes:           Vec<(Rect, CalendarHit)>,
+    pub detail_hitboxes:             Vec<(Rect, DetailHit)>,
+    pub synopsis_modal_open:         bool,
+    pub synopsis_scroll:             u16,
+    pub synopsis_max_scroll:         u16,
+    pub sprout_ep_grid_cols:         usize,
+    pub login_hitboxes:              Vec<(Rect, LoginHit)>,
+    pub help_category:               HelpCategory,
+    pub help_scroll:                 u16,
+    pub help_max_scroll:             u16,
+    pub help_hitboxes:               Vec<(Rect, HelpHit)>,
+    pub home_top_hitboxes:           Vec<(Rect, HomeTopHit)>,
+    pub home_hero_hitboxes:          Vec<(Rect, HomeHeroHit)>,
+    pub sprout_grid_scroll:          HashMap<String, usize>,
+    pub sprout_grid_cols:            usize,
+    pub pending_cover_requests:      Vec<CoverRequest>,
+    pub failed_covers:               HashMap<i64, std::time::Instant>,
+    pub update_modal_tab:            usize,
+    pub update_modal_scroll:         u16,
+    pub update_modal_tab_hitboxes:   [Option<Rect>; 2],
+    pub update_modal_action_hitbox:  Option<Rect>,
+    pub search_view_mode:            SearchViewMode,
+    pub search_format_filter:        SearchFormatFilter,
+    pub search_status_filter:        SearchStatusFilter,
+    pub search_season_filter:        SearchSeasonFilter,
+    pub search_sort_order:           SearchSortOrder,
+    pub search_genre_filter:         Option<&'static str>,
+    pub search_hitboxes:             Vec<(Rect, SearchHit)>,
+    pub search_scroll:               usize,
+    pub download_modal_step:         DownloadModalStep,
+    pub download_modal_cursor:       usize,
+    pub download_quality_idx:        usize,
+    pub download_container:          DownloadContainer,
+    pub download_dub:                bool,
+    pub download_embed_subs:         bool,
+    pub download_sub_embed_mode:     SubEmbedMode,
+    pub download_batch_total:        usize,
+    pub download_batch_done:         usize,
+    pub download_hitboxes:           Vec<(Rect, DownloadHit)>,
+    pub last_click_target:           Option<(String, std::time::Instant)>,
+    /// Wayland fullscreen yield tracking (Hyprland address + previous mode)
+    pub yielded_fullscreen_client:   Option<(String, i32)>,
 }
 
 /// Real-time playback buffer telemetry and Auto-ABR downshift tracking.
@@ -1017,10 +1522,15 @@ impl AppState {
             in_watchlist:     false,
             cover_state:      None,
             cover_cache:      HashMap::new(),
+            cover_cache_order: VecDeque::new(),
             banner_cache:     HashMap::new(),
+            banner_cache_order: VecDeque::new(),
             detail_cache:     HashMap::new(),
+            detail_cache_order: VecDeque::new(),
             cover_raw_cache:  HashMap::new(),
+            cover_raw_cache_order: VecDeque::new(),
             fitted_cover_cache: HashMap::new(),
+            fitted_cover_cache_order: VecDeque::new(),
             loading_covers:   HashSet::new(),
             cover_anime_id:   None,
             cover_failed_anime_id: None,
@@ -1192,7 +1702,110 @@ impl AppState {
             settings_category: 0,
             settings_scroll_offset: 0,
             remote_ws_clients: 0,
+            ui_mode: crate::config::UiMode::Sprout,
+            poster_size: crate::config::PosterSize::Auto,
+            home_rows: crate::config::HomeRows::Auto,
+            last_terminal_size: (160, 48),
+            mode_picker_open: false,
+            mode_picker_pending: false,
+            mode_picker_lite: true,
+            mode_picker_hitboxes: [None, None],
+            settings_hitboxes: Vec::new(),
+            settings_dropdown: None,
+            calendar_hitboxes: Vec::new(),
+            detail_hitboxes: Vec::new(),
+            synopsis_modal_open: false,
+            synopsis_scroll: 0,
+            synopsis_max_scroll: 0,
+            sprout_ep_grid_cols: 3,
+            login_hitboxes: Vec::new(),
+            help_category: HelpCategory::All,
+            help_scroll: 0,
+            help_max_scroll: 0,
+            help_hitboxes: Vec::new(),
+            home_top_hitboxes: Vec::new(),
+            home_hero_hitboxes: Vec::new(),
+            sprout_grid_scroll: HashMap::new(),
+            sprout_grid_cols: 6,
+            pending_cover_requests: Vec::new(),
+            failed_covers: HashMap::new(),
+            update_modal_tab: 0,
+            update_modal_scroll: 0,
+            update_modal_tab_hitboxes: [None, None],
+            update_modal_action_hitbox: None,
+            search_view_mode: SearchViewMode::Grid,
+            search_format_filter: SearchFormatFilter::All,
+            search_status_filter: SearchStatusFilter::All,
+            search_season_filter: SearchSeasonFilter::All,
+            search_sort_order: SearchSortOrder::Relevance,
+            search_genre_filter: None,
+            search_hitboxes: Vec::new(),
+            search_scroll: 0,
+            download_modal_step: DownloadModalStep::Configure,
+            download_modal_cursor: 0,
+            download_quality_idx: 1,
+            download_container: DownloadContainer::Mp4,
+            download_dub: false,
+            download_embed_subs: true,
+            download_sub_embed_mode: SubEmbedMode::SoftMux,
+            download_batch_total: 0,
+            download_batch_done: 0,
+            download_hitboxes: Vec::new(),
+            last_click_target: None,
+            yielded_fullscreen_client: None,
         }
+    }
+
+    pub fn is_sprout_mode(&self) -> bool {
+        self.ui_mode.is_lite()
+    }
+
+    /// Queue a cover artwork load during a render pass if not already cached, in-flight,
+    /// or inside a 60-second failure cooldown. Promotes priority if already queued.
+    pub fn queue_cover_if_needed(&mut self, anime: &Anime, priority: CoverPriority) {
+        let id = anime.id;
+        if self.cover_cache.contains_key(&id) || self.loading_covers.contains(&id) {
+            return;
+        }
+        if self
+            .failed_covers
+            .get(&id)
+            .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(60))
+        {
+            return;
+        }
+        if let Some(existing) = self
+            .pending_cover_requests
+            .iter_mut()
+            .find(|r| r.anime.id == id)
+        {
+            if priority < existing.priority {
+                existing.priority = priority;
+            }
+            return;
+        }
+        self.pending_cover_requests.push(CoverRequest {
+            anime: anime.clone(),
+            priority,
+        });
+    }
+
+    pub fn mark_cover_failed(&mut self, anime_id: i64) {
+        self.failed_covers.insert(anime_id, std::time::Instant::now());
+    }
+
+    pub fn is_double_click(&mut self, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        let is_double = self
+            .last_click_target
+            .as_ref()
+            .is_some_and(|(prev, ts)| prev == key && ts.elapsed() <= std::time::Duration::from_millis(450));
+        if is_double {
+            self.last_click_target = None;
+        } else {
+            self.last_click_target = Some((key.to_string(), now));
+        }
+        is_double
     }
 
     pub fn bump_playback_request_generation(&mut self) -> u64 {
@@ -1258,6 +1871,73 @@ impl AppState {
         };
     }
 
+    pub const MAX_COVER_CACHE: usize = 120;
+    pub const MAX_BANNER_CACHE: usize = 48;
+    pub const MAX_DETAIL_CACHE: usize = 48;
+    pub const MAX_RAW_COVER_CACHE: usize = 96;
+    pub const MAX_FITTED_COVER_CACHE: usize = 160;
+
+    fn lru_insert<K: Eq + std::hash::Hash + Clone, V>(
+        map: &mut HashMap<K, V>,
+        order: &mut VecDeque<K>,
+        max_entries: usize,
+        key: K,
+        value: V,
+    ) {
+        if map.contains_key(&key) {
+            return;
+        }
+        while map.len() >= max_entries {
+            if let Some(evicted) = order.pop_front() {
+                map.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        map.insert(key.clone(), value);
+        order.push_back(key);
+    }
+
+    pub fn insert_cover_cache_if_absent(&mut self, anime_id: i64, proto: Box<dyn StatefulProtocol>) {
+        Self::lru_insert(
+            &mut self.cover_cache,
+            &mut self.cover_cache_order,
+            Self::MAX_COVER_CACHE,
+            anime_id,
+            proto,
+        );
+    }
+
+    pub fn insert_banner_cache_if_absent(&mut self, anime_id: i64, proto: Box<dyn StatefulProtocol>) {
+        Self::lru_insert(
+            &mut self.banner_cache,
+            &mut self.banner_cache_order,
+            Self::MAX_BANNER_CACHE,
+            anime_id,
+            proto,
+        );
+    }
+
+    pub fn insert_detail_cache_if_absent(&mut self, anime_id: i64, proto: Box<dyn StatefulProtocol>) {
+        Self::lru_insert(
+            &mut self.detail_cache,
+            &mut self.detail_cache_order,
+            Self::MAX_DETAIL_CACHE,
+            anime_id,
+            proto,
+        );
+    }
+
+    pub fn insert_raw_cover_if_absent(&mut self, anime_id: i64, img: image::DynamicImage) {
+        Self::lru_insert(
+            &mut self.cover_raw_cache,
+            &mut self.cover_raw_cache_order,
+            Self::MAX_RAW_COVER_CACHE,
+            anime_id,
+            img,
+        );
+    }
+
     /// Return a cached `StatefulProtocol` scaled cleanly to `cols x rows` from `cover_raw_cache`
     /// (falling back to `detail_cache` and optionally `cover_cache` when raw art isn't ready yet),
     /// preserving Kitty graphic IDs across renders and filling 100% of the target rect.
@@ -1292,7 +1972,13 @@ impl AppState {
                         };
                         let proto =
                             crate::ui::components::cover::build_stateful_protocol(picker, fitted);
-                        self.fitted_cover_cache.insert(key, proto);
+                        Self::lru_insert(
+                            &mut self.fitted_cover_cache,
+                            &mut self.fitted_cover_cache_order,
+                            Self::MAX_FITTED_COVER_CACHE,
+                            key,
+                            proto,
+                        );
                     }
                 }
                 if let Some(proto) = self.fitted_cover_cache.get_mut(&key) {
@@ -1314,7 +2000,9 @@ impl AppState {
     /// playback or closing modal overlays re-transmits every cover & episode thumbnail cleanly.
     pub fn invalidate_detail_image_protocols(&mut self) {
         self.fitted_cover_cache.clear();
+        self.fitted_cover_cache_order.clear();
         self.detail_cache.clear();
+        self.detail_cache_order.clear();
         self.episode_thumbnails.clear();
         self.episode_fallback_thumbnails.clear();
         self.thumbnail_geometry_key = None;
@@ -1481,6 +2169,8 @@ impl AppState {
         self.detail_focus = DetailFocus::Episodes;
         self.detail_related_cursor = 0;
         self.detail_related_offset = 0;
+        self.synopsis_modal_open = false;
+        self.synopsis_scroll = 0;
         self.detail_origin_title = None;
         self.selected_anime   = Some(anime);
         self.screen           = Screen::Detail;
@@ -1592,6 +2282,8 @@ impl AppState {
         if self.screen != Screen::UpdateModal {
             self.overlay_base = self.current_base_screen();
         }
+        self.update_modal_tab = 0;
+        self.update_modal_scroll = 0;
         self.available_update = Some(info.clone());
         self.update_modal_phase = Some(UpdateModalPhase::Available { info });
         self.screen = Screen::UpdateModal;
@@ -1602,6 +2294,8 @@ impl AppState {
         if self.screen != Screen::UpdateModal {
             self.overlay_base = self.current_base_screen();
         }
+        self.update_modal_tab = 0;
+        self.update_modal_scroll = 0;
         self.update_modal_phase = Some(UpdateModalPhase::PostUpdateWelcome {
             version_label,
             simple_notes,
@@ -1784,7 +2478,29 @@ impl AppState {
 
     /// Returns ALL unified `libmpv` players so users can choose freely across the full roster.
     pub fn host_players() -> Vec<crate::config::Player> {
-        crate::config::Player::ALL.to_vec()
+        #[cfg(windows)]
+        {
+            vec![
+                crate::config::Player::AutoBest,
+                crate::config::Player::Mpv,
+                crate::config::Player::MpvNet,
+            ]
+        }
+        #[cfg(target_os = "linux")]
+        {
+            vec![
+                crate::config::Player::AutoBest,
+                crate::config::Player::Mpv,
+                crate::config::Player::Celluloid,
+            ]
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            vec![
+                crate::config::Player::AutoBest,
+                crate::config::Player::Mpv,
+            ]
+        }
     }
 
     /// Open the playback options overlay after a query has been chosen.
@@ -2474,6 +3190,8 @@ mod tests {
                 code: "eng".into(),
                 url: "https://example.com/en.vtt".into(),
                 stream_label: "Zoko".into(),
+                source: crate::api::subtitles::SubtitleSource::StreamNative,
+                mirror_urls: Vec::new(),
             }],
             referer: None,
             needs_hls_proxy: false,

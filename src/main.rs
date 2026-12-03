@@ -11,6 +11,7 @@ pub use ui::components::cover::{
 };
 
 use anyhow::Context;
+use clap::{Parser, Subcommand};
 use crossterm::{
     event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyModifiers},
     execute,
@@ -21,8 +22,73 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use state::{AppState, Screen};
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+static SIGNAL_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+struct OwnedPlayerCleanupGuard;
+
+impl Drop for OwnedPlayerCleanupGuard {
+    fn drop(&mut self) {
+        api::player::terminate_owned_player_processes();
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "solus",
+    version,
+    about = "Solus — High-definition terminal anime theatre & AniList/MAL companion"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// Launch directly into a specific local profile (name or id)
+    #[arg(short = 'p', long, value_name = "NAME")]
+    profile: Option<String>,
+
+    /// Clear cached anime catalogs & artwork on startup
+    #[arg(long)]
+    clear_cache: bool,
+
+    /// Disable launching the LAN Mobile Companion Remote server
+    #[arg(long)]
+    no_remote: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run System Doctor runtime dependency & GPU diagnostic
+    Doctor,
+    /// Start standalone LAN Mobile Companion Remote QR server
+    Remote {
+        #[arg(short, long, default_value_t = 8485)]
+        port: u16,
+    },
+}
+
+/// Enable crisp Kitty graphics protocol for Ghostty / libghostty (including Windows
+/// where `ratatui-image` only checks env vars and misses `TERM_PROGRAM=ghostty`)
+/// while guarding terminal multiplexers (`tmux`, `screen`, `zellij`).
+fn should_force_ghostty_kitty(
+    term_program: Option<&str>,
+    term: Option<&str>,
+    in_tmux: bool,
+    in_screen: bool,
+    in_zellij: bool,
+) -> bool {
+    if in_tmux || in_screen || in_zellij {
+        return false;
+    }
+    term_program.is_some_and(|p| p.eq_ignore_ascii_case("ghostty"))
+        || term.is_some_and(|t| t.to_ascii_lowercase().contains("ghostty"))
+}
 
 const QUALITY_CHOICES: [config::Quality; 5] = [
     config::Quality::Best,
@@ -165,10 +231,10 @@ enum AppMessage {
     /// Offline downloaded episodes loaded from database (anime_id, map of ep -> file_path)
     #[allow(dead_code)]
     AnimeOfflineReady(i64, std::collections::HashMap<u32, String>),
-    /// Background download progress update (anime_id, episode, percentage, speed_str)
-    DownloadProgress(i64, u32, f32, String),
-    /// Background episode download finished (anime_id, episode, file_path)
-    DownloadComplete(i64, u32, String),
+    /// Background download + subtitle processing telemetry update
+    DownloadProgress(state::ActiveDownloadState),
+    /// Background episode download finished (anime_id, episode, file_path, optional_warning)
+    DownloadComplete(i64, u32, String, Option<String>),
     /// Background episode download failed (anime_id, episode, error)
     DownloadFailed(i64, u32, String),
     /// MyAnimeList ID resolved for an anime (anime_id, mal_id)
@@ -254,6 +320,8 @@ enum AppMessage {
     },
     /// Result of applying compositor-level Linux Wayland PiP
     LinuxPipOutcome(services::pip::PipApplyOutcome),
+    /// Linux Wayland obstructing terminal fullscreen yielded for playback
+    WaylandYieldedFullscreen(Option<(String, i32)>),
     /// Background Speech-VAD audio cross-correlation finished
     AutoSyncSubCompleted {
         anime_id:        i64,
@@ -359,38 +427,89 @@ fn detect_windows_terminal_font_size() -> (u16, u16) {
     (11, 22)
 }
 
-fn parse_cli_profile_arg(args: &[String]) -> Option<String> {
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--profile" || arg == "-p" {
-            if let Some(val) = args.get(i + 1) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        } else if let Some(val) = arg.strip_prefix("--profile=") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // ── CLI flags & subcommands (instant exit for --version / --help / doctor) ─
+    let cli = Cli::parse();
+    if let Some(cmd) = cli.command {
+        match cmd {
+            Commands::Doctor => {
+                let d = api::player::detect_dependencies();
+                let dev = services::platform::detect_device_profile();
+                let caps = services::platform::detect_player_capabilities();
+                println!("Solus v{} ({})", env!("CARGO_PKG_VERSION"), env!("SOLUS_GIT_SHA"));
+                println!("  mpv       : {}", if d.has_mpv { "READY" } else { "MISSING (install mpv)" });
+                #[cfg(windows)]
+                println!("  mpv.net   : {}", if d.has_mpvnet { "READY" } else { "not installed" });
+                #[cfg(target_os = "linux")]
+                println!("  Celluloid : {}", if d.has_celluloid { "READY" } else { "not installed" });
+                println!("  ani-cli   : {}", if d.has_ani_cli { "READY" } else { "optional (built-in providers active)" });
+                println!("  ffmpeg    : {}", if d.has_ffmpeg { "READY" } else { "MISSING (needed for downloads & SubSync)" });
+                println!("  GPU / OS  : {} ({} / {})", dev.gpu_label, dev.os_label, dev.display_server);
+                println!(
+                    "  VO Backend: {}",
+                    if caps.has_gpu_next { "gpu-next (libplacebo)" } else { "gpu (OpenGL)" }
+                );
+                #[cfg(target_os = "linux")]
+                println!(
+                    "  Vulkan ICD: {}",
+                    if services::platform::has_linux_vulkan_icd() { "DETECTED" } else { "not found (OpenGL fallback active)" }
+                );
+                return Ok(());
+            }
+            Commands::Remote { port } => {
+                let cfg = config::Config::load().unwrap_or_default();
+                let state_arc = std::sync::Arc::new(tokio::sync::RwLock::new(
+                    services::remote::RemotePlaybackState::default(),
+                ));
+                let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                #[cfg(unix)]
+                let default_sock = "/tmp/solus-mpv.sock".to_string();
+                #[cfg(windows)]
+                let default_sock = r"\\.\pipe\solus-mpv".to_string();
+                #[cfg(not(any(unix, windows)))]
+                let default_sock = "solus-mpv.sock".to_string();
+
+                let eff_port = if port != 8485 { port } else { cfg.remote.port };
+                let ip = services::remote::get_local_ip();
+                let url = format!("http://{ip}:{eff_port}");
+                services::remote::spawn_remote_server(
+                    eff_port,
+                    state_arc,
+                    default_sock,
+                    shutdown.clone(),
+                    None,
+                );
+                println!("Solus LAN Remote active at {url}");
+                if let Some(qr) = services::remote::generate_terminal_qr(&url) {
+                    for line in qr.lines() {
+                        println!("{line}");
+                    }
+                }
+                println!("Press Ctrl+C to stop.");
+                let _ = tokio::signal::ctrl_c().await;
+                shutdown.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+    }
+
     // ── Config + DB ───────────────────────────────────────────────────────────
-    let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    let cli_profile = parse_cli_profile_arg(&cli_args);
+    let cli_profile = cli.profile.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
     let mut cfg = config::Config::load().context("Failed to load config")?;
     let db_path = config::Config::db_path().context("Failed to resolve DB path")?;
     let pool    = db::init(db_path.to_str().unwrap_or(":memory:"))
         .await
         .context("Failed to initialise database")?;
+    if cli.clear_cache {
+        let _ = sqlx::query("DELETE FROM category_entries").execute(&pool).await;
+        let _ = sqlx::query("DELETE FROM genre_entries").execute(&pool).await;
+        let _ = sqlx::query("DELETE FROM sync_meta").execute(&pool).await;
+        let _ = sqlx::query("UPDATE anime SET cover_blob = NULL").execute(&pool).await;
+    }
 
     let boot_now = unix_now();
     if let Some(requested) = cli_profile {
@@ -437,12 +556,40 @@ async fn main() -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+    let _player_cleanup_guard = OwnedPlayerCleanupGuard;
+    #[cfg(unix)]
+    {
+        tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut hup = signal(SignalKind::hangup()).ok();
+            let mut term = signal(SignalKind::terminate()).ok();
+            let mut int = signal(SignalKind::interrupt()).ok();
+            tokio::select! {
+                _ = async { if let Some(ref mut s) = hup { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+                _ = async { if let Some(ref mut s) = term { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+                _ = async { if let Some(ref mut s) = int { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+            }
+            SIGNAL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
+            api::player::terminate_owned_player_processes();
+            // Watchdog: if the main loop is blocked when the terminal closes
+            // (SIGHUP/SIGTERM/SIGINT), guarantee clean process exit within 600ms.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                io::stdout(),
+                LeaveAlternateScreen,
+                DisableMouseCapture,
+                DisableBracketedPaste
+            );
+            std::process::exit(0);
+        });
+    }
     let backend      = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     // Drain any leftover input events from shell launch (e.g. Enter pressed when typing `solus`)
     // or terminal emulator query replies (e.g. WezTerm/ConPTY DA1 queries on Windows).
-    while event::poll(Duration::from_millis(50)).unwrap_or(false) {
+    while event::poll(Duration::from_millis(10)).unwrap_or(false) {
         let _ = event::read();
     }
 
@@ -469,6 +616,9 @@ async fn main() -> anyhow::Result<()> {
     state.auto_abr_downshift = cfg.auto_abr_downshift;
     state.auto_fullscreen = cfg.auto_fullscreen;
     state.auto_pip = cfg.auto_pip;
+    state.ui_mode = cfg.ui_mode;
+    state.poster_size = cfg.poster_size;
+    state.home_rows = cfg.home_rows;
     set_global_network_flags(cfg.network_mode, cfg.force_ipv4);
     state.playback_player_cursor = state.playback_players.iter().position(|p| *p == cfg.player).unwrap_or(0);
     if let Some(pb_settings) = db::user::get_profile_playback_settings(&pool, &state.active_profile_id).await {
@@ -507,7 +657,7 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Local LAN Mobile Remote Companion ─────────────────────────────────────
     let remote_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if cfg.remote.enabled {
+    if cfg.remote.enabled && !cli.no_remote {
         #[cfg(unix)]
         let default_sock = "/tmp/solus-mpv.sock".to_string();
         #[cfg(windows)]
@@ -535,12 +685,21 @@ async fn main() -> anyhow::Result<()> {
     let mut picker = ratatui_image::picker::Picker::new((10, 20));
 
     picker.guess_protocol();
-    let in_multiplexer = std::env::var_os("ZELLIJ").is_some()
-        || std::env::var_os("ZELLIJ_SESSION_NAME").is_some()
-        || std::env::var_os("TMUX").is_some();
+    let in_zellij = std::env::var_os("ZELLIJ").is_some()
+        || std::env::var_os("ZELLIJ_SESSION_NAME").is_some();
+    let in_tmux = std::env::var_os("TMUX").is_some();
+    let in_screen = std::env::var_os("STY").is_some();
+    let in_multiplexer = in_zellij || in_tmux || in_screen;
     if !in_multiplexer {
         if std::env::var("KITTY_WINDOW_ID").is_ok()
             || std::env::var("TERM").map(|t| t.contains("kitty")).unwrap_or(false)
+            || should_force_ghostty_kitty(
+                std::env::var("TERM_PROGRAM").ok().as_deref(),
+                std::env::var("TERM").ok().as_deref(),
+                in_tmux,
+                in_screen,
+                in_zellij,
+            )
         {
             picker.protocol_type = ratatui_image::picker::ProtocolType::Kitty;
         }
@@ -590,9 +749,18 @@ async fn main() -> anyhow::Result<()> {
         spawn_update_check(&pool, &tx, cfg.update.auto_install, cfg.update.check_interval, true);
     }
 
-    // ── Startup: one-time Post-Update "What's New & Fixed" welcome popup ─────
+    // Capture canonical executable path at launch BEFORE any in-app self-update replaces it on disk
+    // (on Linux, `/proc/self/exe` gains a `" (deleted)"` suffix after atomic binary swap).
+    let launch_exe_path = std::env::current_exe().ok();
+
+    // ── Startup: one-time Post-Update "What's New & Fixed" welcome popup + every-launch Mode Picker ─
     if let Some((ver_label, notes)) = services::updater::check_or_take_post_update_welcome() {
+        state.mode_picker_pending = true;
         state.open_post_update_welcome(ver_label, notes);
+    } else {
+        state.mode_picker_pending = false;
+        state.mode_picker_lite = cfg.ui_mode.is_lite();
+        state.mode_picker_open = true;
     }
 
     let mut needs_redraw = true;
@@ -737,6 +905,11 @@ async fn main() -> anyhow::Result<()> {
                         );
                     }
                 }
+                AppMessage::WaylandYieldedFullscreen(yielded) => {
+                    if yielded.is_some() {
+                        state.yielded_fullscreen_client = yielded;
+                    }
+                }
                 AppMessage::AutoSyncSubRequested { time_pos_secs } => {
                     if state.sub_sync_in_progress {
                         continue;
@@ -771,17 +944,24 @@ async fn main() -> anyhow::Result<()> {
                         .and_then(|o| o.sub_lang.clone())
                         .unwrap_or_else(|| "sub".to_string());
                     let provider_id = state.active_provider_id.clone().unwrap_or_default();
-                    let sub_mirrors: Vec<String> = state
-                        .playback_sub_languages
-                        .iter()
-                        .filter(|s| {
-                            s.url != sub_path
-                                && (s.code.eq_ignore_ascii_case(&sub_code)
-                                    || s.lang_keyword().eq_ignore_ascii_case(&sub_code))
+                    let mut sub_mirrors: Vec<String> = Vec::new();
+                    for s in &state.playback_sub_languages {
+                        if s.code.eq_ignore_ascii_case(&sub_code)
+                            || s.lang_keyword().eq_ignore_ascii_case(&sub_code)
+                        {
+                            if s.url != sub_path
                                 && (s.url.starts_with("http://") || s.url.starts_with("https://"))
-                        })
-                        .map(|s| s.url.clone())
-                        .collect();
+                                && !sub_mirrors.contains(&s.url)
+                            {
+                                sub_mirrors.push(s.url.clone());
+                            }
+                            for m in &s.mirror_urls {
+                                if m != &sub_path && !sub_mirrors.contains(m) {
+                                    sub_mirrors.push(m.clone());
+                                }
+                            }
+                        }
+                    }
                     let mal_id_opt = state.anime_mal_ids.get(&anime_id).copied();
                     let referer = state.active_stream_referer.clone();
                     let ref_sync = state.active_ref_sync_source.clone();
@@ -793,7 +973,7 @@ async fn main() -> anyhow::Result<()> {
                     let target_lang = if is_dub_audio { Some("eng") } else { Some("jpn") };
                     let force_ipv4 = cfg.force_ipv4;
                     state.sub_sync_in_progress = true;
-                    state.show_toast("◈ Running Zero-Delay Alass + Speech-VAD v6 alignment...", unix_now());
+                    state.show_toast("◈ Running Zero-Delay Alass + Speech-VAD v8 alignment...", unix_now());
                     let tx_sync = tx.clone();
                     tokio::spawn(async move {
                         let client = api::subtitles::build_http_client(force_ipv4, 8);
@@ -1522,6 +1702,14 @@ async fn main() -> anyhow::Result<()> {
                     if state.screen == Screen::Playback {
                         state.screen = Screen::Detail;
                     }
+                    if let Some((addr, prev_mode)) = state.yielded_fullscreen_client.take() {
+                        tokio::spawn(async move {
+                            services::pip::restore_yielded_fullscreen(&addr, prev_mode).await;
+                        });
+                    }
+                    if let Some(pid) = state.live_playback.player_pid {
+                        api::player::unregister_owned_player_process(pid);
+                    }
                     if let Some(err_msg) = state.playback_error_message() {
                         state.show_toast(err_msg.to_string(), unix_now());
                     }
@@ -1541,7 +1729,8 @@ async fn main() -> anyhow::Result<()> {
                 }
                 AppMessage::CoverReady(anime_id, img) => {
                     state.loading_covers.remove(&anime_id);
-                    state.cover_raw_cache.entry(anime_id).or_insert_with(|| img.clone());
+                    state.failed_covers.remove(&anime_id);
+                    state.insert_raw_cover_if_absent(anime_id, img.clone());
                     let font_size = state.picker.as_ref().map(|p| p.font_size).unwrap_or((12, 24));
                     let card_img = prepare_card_cover_with_font(img.clone(), font_size);
                     let portrait_img = prepare_portrait_cover_with_font(img.clone(), font_size);
@@ -1561,6 +1750,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 AppMessage::CoverFailed(anime_id) => {
                     state.loading_covers.remove(&anime_id);
+                    state.mark_cover_failed(anime_id);
                     if state.cover_anime_id == Some(anime_id) {
                         state.cover_failed_anime_id = Some(anime_id);
                     }
@@ -1572,9 +1762,10 @@ async fn main() -> anyhow::Result<()> {
                 }
                 AppMessage::PreloadCoverReady { gen, anime_id, card_proto, banner_proto, raw_img } => {
                     state.loading_covers.remove(&anime_id);
-                    state.cover_cache.entry(anime_id).or_insert(card_proto);
-                    state.banner_cache.entry(anime_id).or_insert(banner_proto);
-                    state.cover_raw_cache.entry(anime_id).or_insert(raw_img);
+                    state.failed_covers.remove(&anime_id);
+                    state.insert_cover_cache_if_absent(anime_id, card_proto);
+                    state.insert_banner_cache_if_absent(anime_id, banner_proto);
+                    state.insert_raw_cover_if_absent(anime_id, raw_img);
                     if state.cover_anime_id == Some(anime_id) {
                         state.cover_failed_anime_id = None;
                     }
@@ -1586,6 +1777,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 AppMessage::PreloadCoverFailed { gen, anime_id } => {
                     state.loading_covers.remove(&anime_id);
+                    state.mark_cover_failed(anime_id);
                     if let Some(g) = gen {
                         if state.advance_preload(g) {
                             refresh_home_cover(&mut state, &home_data, &pool, &tx);
@@ -1737,6 +1929,22 @@ async fn main() -> anyhow::Result<()> {
                         && state.selected_episode == Some(ep)
                         && state.pending_dub == is_dub
                     {
+                        let edit_item = match state.playback_options_purpose {
+                            state::PlaybackOptionsPurpose::EditQueueItem { uid } => {
+                                state.queue.items.iter().find(|i| i.uid == uid).cloned()
+                            }
+                            _ => None,
+                        };
+                        let pref_sub = if let Some(ref item) = edit_item {
+                            item.sub_lang.clone()
+                        } else if !state.preferred_subtitle_code.trim().is_empty() {
+                            state.preferred_subtitle_code.clone()
+                        } else if is_dub {
+                            "none".to_string()
+                        } else {
+                            cfg.default_sub_lang.clone()
+                        };
+
                         api::subtitles::SubtitleOption::ensure_none_option_first(&mut info.subtitles);
                         state.playback_qualities = info.qualities;
                         state.playback_sub_languages = info.subtitles;
@@ -1745,12 +1953,6 @@ async fn main() -> anyhow::Result<()> {
                         state.dub_available = Some(info.dub_available);
                         state.pending_master_url = info.master_url;
 
-                        let edit_item = match state.playback_options_purpose {
-                            state::PlaybackOptionsPurpose::EditQueueItem { uid } => {
-                                state.queue.items.iter().find(|i| i.uid == uid).cloned()
-                            }
-                            _ => None,
-                        };
                         let pref_str = edit_item
                             .as_ref()
                             .map(|i| i.quality.as_str())
@@ -1761,15 +1963,6 @@ async fn main() -> anyhow::Result<()> {
                             .position(|q| q.label.eq_ignore_ascii_case(pref_str))
                             .unwrap_or(0);
 
-                        let pref_sub = if let Some(ref item) = edit_item {
-                            item.sub_lang.clone()
-                        } else if !state.preferred_subtitle_code.trim().is_empty() {
-                            state.preferred_subtitle_code.clone()
-                        } else if is_dub {
-                            "none".to_string()
-                        } else {
-                            cfg.default_sub_lang.clone()
-                        };
                         api::subtitles::sort_providers_for_sub_lang(&mut state.playback_providers, &pref_sub);
                         let (sub_idx, _) =
                             api::subtitles::SubtitleOption::select_index_with_english_fallback(
@@ -2154,15 +2347,23 @@ async fn main() -> anyhow::Result<()> {
                         state.offline_episodes = offline;
                     }
                 }
-                AppMessage::DownloadProgress(anime_id, ep, pct, spd) => {
-                    state.active_download = Some((anime_id, ep, pct, spd));
+                AppMessage::DownloadProgress(dl_state) => {
+                    state.active_download = Some(dl_state);
                 }
-                AppMessage::DownloadComplete(anime_id, ep, path) => {
+                AppMessage::DownloadComplete(anime_id, ep, path, warning) => {
+                    state.download_batch_done = state.download_batch_done.saturating_add(1);
                     state.active_download = None;
                     if state.selected_anime.as_ref().is_some_and(|a| a.id == anime_id) {
                         state.offline_episodes.insert(ep, path);
                     }
-                    state.show_toast(format!("󰄬 Episode {} downloaded offline!", ep), unix_now());
+                    if let Some(warn) = warning {
+                        state.show_toast(
+                            format!("󰄬 Ep {} saved (sidecar fallback: {})", ep, warn),
+                            unix_now(),
+                        );
+                    } else {
+                        state.show_toast(format!("󰄬 Episode {} downloaded offline!", ep), unix_now());
+                    }
                 }
                 AppMessage::DownloadFailed(_anime_id, ep, err) => {
                     state.active_download = None;
@@ -2579,7 +2780,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Screen::Help => {
                         render_base_screen(frame, &mut state, &home_data, &base_screen);
-                        ui::help::render_overlay(frame, &state);
+                        ui::help::render_overlay(frame, &mut state);
                     }
                     Screen::Settings => {
                         render_base_screen(frame, &mut state, &home_data, &base_screen);
@@ -2591,7 +2792,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Screen::AniListLogin => {
                         render_base_screen(frame, &mut state, &home_data, &base_screen);
-                        ui::login::render_overlay(frame, &state, &cfg);
+                        ui::login::render_overlay(frame, &mut state, &cfg);
                     }
                     Screen::TailoredWizard => {
                         render_base_screen(frame, &mut state, &home_data, &base_screen);
@@ -2619,7 +2820,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Screen::UpdateModal => {
                         render_base_screen(frame, &mut state, &home_data, &base_screen);
-                        ui::update_modal::render_overlay(frame, &state);
+                        ui::update_modal::render_overlay(frame, &mut state);
                     }
                     Screen::Calendar => {
                         render_base_screen(frame, &mut state, &home_data, &base_screen);
@@ -2640,6 +2841,9 @@ async fn main() -> anyhow::Result<()> {
                 if state.context_menu.is_some() {
                     ui::context_menu::render_overlay(frame, &mut state, &home_data);
                 }
+                if state.mode_picker_open {
+                    ui::help::render_mode_picker_modal(frame, &mut state);
+                }
                 if state.exit_confirm_open {
                     ui::home::render_exit_confirm_modal(frame, &state);
                 }
@@ -2652,6 +2856,32 @@ async fn main() -> anyhow::Result<()> {
             let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
             draw_res?;
             needs_redraw = false;
+
+            // Drain priority-sorted viewport cover requests emitted during this render pass
+            // so every visible anime poster across all shelves/screens loads automatically!
+            if !state.pending_cover_requests.is_empty() {
+                let mut pending = std::mem::take(&mut state.pending_cover_requests);
+                pending.sort_by_key(|req| req.priority);
+                let congested = state.network_mode.is_congested();
+                for req in pending {
+                    let id = req.anime.id;
+                    if state.cover_cache.contains_key(&id) || !state.loading_covers.insert(id) {
+                        continue;
+                    }
+                    if let Some(picker) = state.picker {
+                        trigger_viewport_cover_load(
+                            req.anime,
+                            req.priority,
+                            congested,
+                            pool.clone(),
+                            tx.clone(),
+                            picker,
+                        );
+                    } else {
+                        trigger_cover_download(req.anime, pool.clone(), tx.clone());
+                    }
+                }
+            }
         }
 
         // Poll input with short timeout so background messages stay responsive
@@ -2695,7 +2925,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        if state.should_quit {
+        if state.should_quit || SIGNAL_EXIT_REQUESTED.load(Ordering::Relaxed) {
             break;
         }
 
@@ -2723,7 +2953,15 @@ async fn main() -> anyhow::Result<()> {
     terminal.show_cursor()?;
 
     if state.should_relaunch {
-        if let Ok(exe) = std::env::current_exe() {
+        let exe_opt = launch_exe_path.or_else(|| std::env::current_exe().ok()).map(|p| {
+            let s = p.to_string_lossy();
+            if let Some(clean) = s.strip_suffix(" (deleted)") {
+                std::path::PathBuf::from(clean)
+            } else {
+                p
+            }
+        });
+        if let Some(exe) = exe_opt {
             let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
             #[cfg(unix)]
             {
@@ -2768,6 +3006,39 @@ async fn handle_key(
 
     if state.exit_confirm_open {
         handle_exit_confirm_modal(key, state);
+        return;
+    }
+
+    if state.mode_picker_open {
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('1') => {
+                state.mode_picker_lite = true;
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('2') => {
+                state.mode_picker_lite = false;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                state.mode_picker_lite = !state.mode_picker_lite;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let chosen = if state.mode_picker_lite {
+                    config::UiMode::Sprout
+                } else {
+                    config::UiMode::Savage
+                };
+                cfg.ui_mode = chosen;
+                state.ui_mode = chosen;
+                let _ = cfg.save();
+                state.mode_picker_open = false;
+                state.needs_terminal_clear = true;
+                state.show_toast(format!("◈ Mode: {} (switch anytime in Settings [s])", chosen.label()), unix_now());
+            }
+            KeyCode::Esc => {
+                state.mode_picker_open = false;
+                state.needs_terminal_clear = true;
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -2841,7 +3112,7 @@ async fn handle_key(
         Screen::PlaybackOptions => handle_playback_options(key, state, pool, cfg, tx).await,
         Screen::Playback => handle_playback(key, state, pool, cfg, tx).await,
         Screen::Search   => handle_search(key, state, pool, tx).await,
-        Screen::Help     => handle_help(key, state, pool, cfg),
+        Screen::Help     => handle_help(key, state, home_data, pool, cfg, tx).await,
         Screen::Settings => handle_settings(key, state, pool, cfg, tx).await,
         Screen::Setup    => handle_setup(key, state, cfg),
         Screen::AniListLogin => handle_login(key, state, home_data, pool, cfg, tx).await,
@@ -2894,6 +3165,42 @@ async fn handle_update_modal(
     state: &mut AppState,
     tx: &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
+    // 2-Tab & Scroll controls work across Available / PostUpdateWelcome / RestartRequired
+    match key.code {
+        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l') => {
+            state.update_modal_tab = (state.update_modal_tab + 1) % 2;
+            state.update_modal_scroll = 0;
+            return;
+        }
+        KeyCode::Char('1') => {
+            state.update_modal_tab = 0;
+            state.update_modal_scroll = 0;
+            return;
+        }
+        KeyCode::Char('2') => {
+            state.update_modal_tab = 1;
+            state.update_modal_scroll = 0;
+            return;
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.update_modal_scroll = state.update_modal_scroll.saturating_add(2);
+            return;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.update_modal_scroll = state.update_modal_scroll.saturating_sub(2);
+            return;
+        }
+        KeyCode::PageDown => {
+            state.update_modal_scroll = state.update_modal_scroll.saturating_add(8);
+            return;
+        }
+        KeyCode::PageUp => {
+            state.update_modal_scroll = state.update_modal_scroll.saturating_sub(8);
+            return;
+        }
+        _ => {}
+    }
+
     let Some(ref phase) = state.update_modal_phase.clone() else {
         state.close_update_modal();
         return;
@@ -2988,6 +3295,11 @@ async fn handle_update_modal(
         state::UpdateModalPhase::PostUpdateWelcome { .. } => {
             if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ') | KeyCode::Char('q')) {
                 state.close_update_modal();
+                if state.mode_picker_pending {
+                    state.mode_picker_pending = false;
+                    state.mode_picker_lite = state.ui_mode.is_lite();
+                    state.mode_picker_open = true;
+                }
             }
         }
         state::UpdateModalPhase::Failed { .. } => {
@@ -3319,10 +3631,19 @@ async fn handle_mouse(
         }
     }
 
-    // Right-click on an item opens its context menu; on empty space acts as Back / Esc
+    // Right-click on an item opens its context menu; on empty space dismisses popovers/overlays
+    // or navigates back on sub-screens — NEVER exits Solus from Home!
     if matches!(mouse.kind, event::MouseEventKind::Down(event::MouseButton::Right)) {
         if state.exit_confirm_open {
             state.close_exit_confirm();
+        } else if state.mode_picker_open {
+            state.mode_picker_open = false;
+            state.needs_terminal_clear = true;
+        } else if state.synopsis_modal_open {
+            state.synopsis_modal_open = false;
+            state.needs_terminal_clear = true;
+        } else if state.settings_dropdown.is_some() {
+            state.settings_dropdown = None;
         } else if !state.is_loading
             && state.watchlist_target_prompt.is_none()
             && !state.queue_save_mode
@@ -3334,19 +3655,69 @@ async fn handle_mouse(
                 state.open_context_menu(target, mouse.column, mouse.row);
                 return true;
             }
-            state.go_back();
-        } else {
+            if state.screen != Screen::Home {
+                state.go_back();
+            }
+        } else if state.screen != Screen::Home {
             state.go_back();
         }
         return true;
+    }
+
+    if state.mode_picker_open {
+        let (mx, my) = (mouse.column, mouse.row);
+        let in_r = |r: ratatui::layout::Rect| {
+            mx >= r.x && mx < r.right() && my >= r.y && my < r.bottom()
+        };
+        match mouse.kind {
+            event::MouseEventKind::Moved => {
+                if state.mode_picker_hitboxes[0].is_some_and(in_r) && !state.mode_picker_lite {
+                    state.mode_picker_lite = true;
+                    return true;
+                }
+                if state.mode_picker_hitboxes[1].is_some_and(in_r) && state.mode_picker_lite {
+                    state.mode_picker_lite = false;
+                    return true;
+                }
+                return false;
+            }
+            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                let picked = if state.mode_picker_hitboxes[0].is_some_and(in_r) {
+                    Some(config::UiMode::Sprout)
+                } else if state.mode_picker_hitboxes[1].is_some_and(in_r) {
+                    Some(config::UiMode::Savage)
+                } else {
+                    None
+                };
+                if let Some(chosen) = picked {
+                    cfg.ui_mode = chosen;
+                    state.ui_mode = chosen;
+                    let _ = cfg.save();
+                    state.mode_picker_open = false;
+                    state.needs_terminal_clear = true;
+                    state.show_toast(
+                        format!("◈ Mode: {} (switch anytime in Settings [s])", chosen.label()),
+                        unix_now(),
+                    );
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
     }
 
     if state.exit_confirm_open {
         if matches!(mouse.kind, event::MouseEventKind::Down(event::MouseButton::Left)) {
             let (mx, my) = (mouse.column, mouse.row);
             let modal = ui::home::exit_confirm_modal_rect(term_area);
-            if mx < modal.x || mx >= modal.right() || my < modal.y || my >= modal.bottom() {
+            let (cancel_rect, exit_rect) = ui::home::exit_confirm_button_rects(term_area);
+            let pos = ratatui::layout::Position { x: mx, y: my };
+            if cancel_rect.contains(pos) || !modal.contains(pos) {
                 state.close_exit_confirm();
+            } else if exit_rect.contains(pos) {
+                state.exit_confirm_open = false;
+                state.should_quit = true;
             } else {
                 let mid_x = modal.x + modal.width / 2;
                 if mx < mid_x {
@@ -3365,15 +3736,37 @@ async fn handle_mouse(
         event::MouseEventKind::ScrollDown => {
             match state.screen {
                 Screen::Home => {
-                    state.active_row = next_non_empty_row(&state.active_row, home_data, 1);
-                    refresh_home_cover(state, home_data, pool, tx);
-                    true
+                    if state.is_sprout_mode() {
+                        let (row_key, max) = active_row_key_max(state, home_data);
+                        let step = state.sprout_grid_cols.max(1);
+                        let cur = state.row_offset(&row_key);
+                        if max > 0 {
+                            let next = (cur + step).min(max - 1);
+                            state.row_offsets.insert(row_key, next);
+                            refresh_home_cover(state, home_data, pool, tx);
+                        }
+                        true
+                    } else {
+                        state.active_row = next_non_empty_row(&state.active_row, home_data, 1);
+                        refresh_home_cover(state, home_data, pool, tx);
+                        true
+                    }
                 }
                 Screen::Detail => {
+                    if state.synopsis_modal_open {
+                        state.synopsis_scroll = state.synopsis_scroll.saturating_add(2).min(state.synopsis_max_scroll);
+                        return true;
+                    }
                     let ep = state.selected_episode.unwrap_or(1);
-                    let max_ep = state.selected_anime.as_ref().and_then(|a| a.episodes).map(|e| e as u32).unwrap_or(1);
+                    let max_ep = state.episode_list.last().copied().unwrap_or(1);
+                    let step = if state.is_sprout_mode() && state.episode_view_mode == state::EpisodeViewMode::Split {
+                        state.sprout_ep_grid_cols.max(1) as u32
+                    } else {
+                        1
+                    };
                     if ep < max_ep {
-                        state.selected_episode = Some(ep + 1);
+                        state.selected_episode = Some((ep + step).min(max_ep));
+                        preload_nearby_episode_thumbnails(state, tx);
                         true
                     } else {
                         false
@@ -3420,10 +3813,28 @@ async fn handle_mouse(
                     true
                 }
                 Screen::Settings => {
+                    if let Some(ref mut dd) = state.settings_dropdown {
+                        if dd.cursor + 1 < dd.options.len() {
+                            dd.cursor += 1;
+                        }
+                        return true;
+                    }
                     let len = ui::settings::get_filtered_items(cfg, state).len();
                     if len > 0 && state.settings_cursor + 1 < len {
                         state.settings_cursor += 1;
                     }
+                    true
+                }
+                Screen::Help => {
+                    state.help_scroll = state.help_scroll.saturating_add(2);
+                    true
+                }
+                Screen::UpdateModal => {
+                    state.update_modal_scroll = state.update_modal_scroll.saturating_add(2);
+                    true
+                }
+                Screen::Calendar => {
+                    state.calendar_cursor = state.calendar_cursor.saturating_add(1);
                     true
                 }
                 _ => false,
@@ -3432,14 +3843,33 @@ async fn handle_mouse(
         event::MouseEventKind::ScrollUp => {
             match state.screen {
                 Screen::Home => {
-                    state.active_row = next_non_empty_row(&state.active_row, home_data, -1);
-                    refresh_home_cover(state, home_data, pool, tx);
-                    true
+                    if state.is_sprout_mode() {
+                        let (row_key, _) = active_row_key_max(state, home_data);
+                        let step = state.sprout_grid_cols.max(1);
+                        let cur = state.row_offset(&row_key);
+                        state.row_offsets.insert(row_key, cur.saturating_sub(step));
+                        refresh_home_cover(state, home_data, pool, tx);
+                        true
+                    } else {
+                        state.active_row = next_non_empty_row(&state.active_row, home_data, -1);
+                        refresh_home_cover(state, home_data, pool, tx);
+                        true
+                    }
                 }
                 Screen::Detail => {
+                    if state.synopsis_modal_open {
+                        state.synopsis_scroll = state.synopsis_scroll.saturating_sub(2);
+                        return true;
+                    }
                     let ep = state.selected_episode.unwrap_or(1);
+                    let step = if state.is_sprout_mode() && state.episode_view_mode == state::EpisodeViewMode::Split {
+                        state.sprout_ep_grid_cols.max(1) as u32
+                    } else {
+                        1
+                    };
                     if ep > 1 {
-                        state.selected_episode = Some(ep - 1);
+                        state.selected_episode = Some(ep.saturating_sub(step).max(1));
+                        preload_nearby_episode_thumbnails(state, tx);
                         true
                     } else { false }
                 }
@@ -3476,7 +3906,23 @@ async fn handle_mouse(
                     true
                 }
                 Screen::Settings => {
+                    if let Some(ref mut dd) = state.settings_dropdown {
+                        dd.cursor = dd.cursor.saturating_sub(1);
+                        return true;
+                    }
                     state.settings_cursor = state.settings_cursor.saturating_sub(1);
+                    true
+                }
+                Screen::Help => {
+                    state.help_scroll = state.help_scroll.saturating_sub(2);
+                    true
+                }
+                Screen::UpdateModal => {
+                    state.update_modal_scroll = state.update_modal_scroll.saturating_sub(2);
+                    true
+                }
+                Screen::Calendar => {
+                    state.calendar_cursor = state.calendar_cursor.saturating_sub(1);
                     true
                 }
                 _ => false,
@@ -3486,11 +3932,54 @@ async fn handle_mouse(
             let (mx, my) = (mouse.column, mouse.row);
             match state.screen {
                 Screen::Home => {
+                    let pos = ratatui::layout::Position { x: mx, y: my };
                     let hero_start = ui::home::TOP_BAR_HEIGHT;
-                    let rows_start = hero_start + ui::home::HERO_HEIGHT;
 
-                    // Top Navigation Bar shelf pills
+                    // 1. Top Navigation Bar clickable pills (Shelf tabs, Search, Settings, Profile, Login, Mode, Help [?])
                     if my < hero_start {
+                        if let Some((_, hit)) = state
+                            .home_top_hitboxes
+                            .iter()
+                            .find(|(r, _)| r.contains(pos))
+                            .cloned()
+                        {
+                            match hit {
+                                state::HomeTopHit::Shelf(target_row) => {
+                                    state.active_row = target_row;
+                                    refresh_home_cover(state, home_data, pool, tx);
+                                }
+                                state::HomeTopHit::Search => {
+                                    handle_home(event::KeyEvent::from(KeyCode::Char('/')), state, home_data, pool, cfg, tx).await;
+                                }
+                                state::HomeTopHit::Settings => {
+                                    state.open_settings();
+                                }
+                                state::HomeTopHit::Help => {
+                                    state.open_help();
+                                }
+                                state::HomeTopHit::Profile => {
+                                    handle_home(event::KeyEvent::from(KeyCode::Char('P')), state, home_data, pool, cfg, tx).await;
+                                }
+                                state::HomeTopHit::Login => {
+                                    handle_home(event::KeyEvent::from(KeyCode::Char('L')), state, home_data, pool, cfg, tx).await;
+                                }
+                                state::HomeTopHit::Theme => {
+                                    cycle_active_theme(state, pool, cfg);
+                                }
+                                state::HomeTopHit::ToggleMode => {
+                                    let next = state.ui_mode.toggle();
+                                    cfg.ui_mode = next;
+                                    state.ui_mode = next;
+                                    let _ = cfg.save();
+                                    state.needs_terminal_clear = true;
+                                    state.show_toast(
+                                        format!("◈ Mode: {} (switch anytime in Settings [s] or Help [?])", next.label()),
+                                        unix_now(),
+                                    );
+                                }
+                            }
+                            return true;
+                        }
                         if let Some(target_row) = ui::home::top_bar_shelf_at(home_data, term_w, mx) {
                             state.active_row = target_row;
                             refresh_home_cover(state, home_data, pool, tx);
@@ -3498,8 +3987,69 @@ async fn handle_mouse(
                         }
                     }
 
-                    // Featured Hero Stage
+                    // 2. Sprout Mode: full-canvas 2D Poster Gallery click hit-testing
+                    if state.is_sprout_mode() {
+                        if let Some(state::ContextTarget::HomeAnime { anime, row, index }) =
+                            state.hit_test_context_target(mx, my)
+                        {
+                            let key = match row {
+                                state::CategoryRow::ContinueWatching => "continue_watching",
+                                state::CategoryRow::Watchlist => "watchlist",
+                                state::CategoryRow::Trending => "trending",
+                                state::CategoryRow::Popular => "popular",
+                                state::CategoryRow::TopRated => "top_rated",
+                                state::CategoryRow::Seasonal => "seasonal",
+                            };
+                            state.active_row = row;
+                            state.row_offsets.insert(key.to_string(), index);
+                            open_detail_from_anime(state, anime, pool, tx).await;
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    // 3. Savage Mode: Compact 5-Row Command Deck + Dynamic Multi-Shelf Bento Cards
+                    let rows_start = hero_start + ui::home::hero_height_for(term_h);
                     if my >= hero_start && my < rows_start {
+                        if let Some((_, hero_hit)) = state
+                            .home_hero_hitboxes
+                            .iter()
+                            .find(|(r, _)| r.contains(pos))
+                            .copied()
+                        {
+                            match hero_hit {
+                                state::HomeHeroHit::Play | state::HomeHeroHit::Resume => {
+                                    if let Some(anime) = active_anime(state, home_data)
+                                        .or_else(|| home_data.featured.clone())
+                                    {
+                                        open_detail_from_anime(state, anime, pool, tx).await;
+                                        begin_playback_flow(state, pool, cfg, false, tx).await;
+                                    }
+                                }
+                                state::HomeHeroHit::Watchlist => {
+                                    handle_home(
+                                        event::KeyEvent::from(KeyCode::Char('+')),
+                                        state,
+                                        home_data,
+                                        pool,
+                                        cfg,
+                                        tx,
+                                    )
+                                    .await;
+                                }
+                                state::HomeHeroHit::Details => {
+                                    if let Some(anime) = active_anime(state, home_data)
+                                        .or_else(|| home_data.featured.clone())
+                                    {
+                                        open_detail_from_anime(state, anime, pool, tx).await;
+                                    }
+                                }
+                                state::HomeHeroHit::Wizard => {
+                                    state.open_tailored_wizard();
+                                }
+                            }
+                            return true;
+                        }
                         let banner_anime = active_anime(state, home_data).or_else(|| home_data.featured.clone());
                         if let Some(anime) = banner_anime {
                             open_detail_from_anime(state, anime, pool, tx).await;
@@ -3507,42 +4057,40 @@ async fn handle_mouse(
                         }
                     }
 
-                    // Bottom Command Dock (2-row responsive footer)
-                    if let Some(action) = ui::home::footer_action_at(state, term_w, term_h, mx, my) {
-                        use ui::home::HomeFooterAction::*;
-                        let code = match action {
-                            Search => KeyCode::Char('/'),
-                            Queue => KeyCode::Char('Q'),
-                            Calendar => KeyCode::Char('c'),
-                            Wizard => KeyCode::Char('w'),
-                            Analytics => KeyCode::Char('a'),
-                            Remote => KeyCode::Char('m'),
-                            Profile => KeyCode::Char('P'),
-                            Theme => KeyCode::Char('T'),
-                            Login => KeyCode::Char('L'),
-                            StopPlayback => KeyCode::Char('X'),
-                            UpdateNow => KeyCode::Char('U'),
-                            OpenDetail => KeyCode::Enter,
-                            Resume => KeyCode::Char('r'),
-                            Watchlist => KeyCode::Char('+'),
-                            Remove => KeyCode::Char('x'),
-                            Refresh => KeyCode::Char('R'),
-                            Settings => KeyCode::Char('s'),
-                            Help => KeyCode::Char('?'),
-                            Quit => KeyCode::Char('q'),
-                        };
-                        handle_home(event::KeyEvent::from(code), state, home_data, pool, cfg, tx).await;
-                        return true;
+                    // Dynamic-geometry card hit-test first (exact pixel match across all PosterSize & HomeRows)
+                    if my >= rows_start && my < term_h {
+                        if let Some(state::ContextTarget::HomeAnime { anime, row, index }) =
+                            state.hit_test_context_target(mx, my)
+                        {
+                            let key = match row {
+                                state::CategoryRow::ContinueWatching => "continue_watching",
+                                state::CategoryRow::Watchlist => "watchlist",
+                                state::CategoryRow::Trending => "trending",
+                                state::CategoryRow::Popular => "popular",
+                                state::CategoryRow::TopRated => "top_rated",
+                                state::CategoryRow::Seasonal => "seasonal",
+                            };
+                            state.active_row = row;
+                            state.row_offsets.insert(key.to_string(), index);
+                            open_detail_from_anime(state, anime, pool, tx).await;
+                            return true;
+                        }
                     }
 
-                    // Smart Bento Tiers & Cards
-                    if my >= rows_start && my < term_h.saturating_sub(ui::home::FOOTER_HEIGHT) {
+                    // Smart Bento Tiers & Cards fallback (full height down to bottom edge!)
+                    if my >= rows_start && my < term_h {
                         let rel_y = my - rows_start;
-                        let card_pitch = ui::home::CARD_WIDTH + ui::home::CARD_GAP;
                         let tiers = ui::home::build_shelf_tiers(home_data, term_w);
 
                         if !tiers.is_empty() {
-                            let avail_h = term_h.saturating_sub(rows_start + ui::home::FOOTER_HEIGHT);
+                            let avail_h = term_h.saturating_sub(rows_start);
+                            let geom = ui::home::solve_card_geometry(
+                                avail_h,
+                                state.poster_size,
+                                state.home_rows,
+                                false,
+                            );
+                            let card_pitch = geom.min_card_w + ui::home::CARD_GAP;
                             let active_tier_idx = tiers
                                 .iter()
                                 .position(|tier| match tier {
@@ -3554,7 +4102,7 @@ async fn handle_mouse(
                                 })
                                 .unwrap_or(0);
                             let (start_idx, heights) =
-                                ui::home::compute_shelf_layout(&tiers, avail_h, active_tier_idx);
+                                ui::home::compute_shelf_layout_with_geom(&tiers, avail_h, active_tier_idx, geom);
 
                             let mut acc_y = 0u16;
                             let mut tier_top_rel_y = 0u16;
@@ -3580,7 +4128,7 @@ async fn handle_mouse(
                                 if let Some(tier) = tiers.get(actual_tier_idx) {
                                     match tier {
                                         ui::home::ShelfTier::BentoSplit => {
-                                            let left_w = ui::home::bento_left_width(home_data.continue_watching.len());
+                                            let left_w = ui::home::bento_left_width_for(home_data.continue_watching.len(), geom.min_card_w);
                                             if mx < left_w {
                                                 let inner_x = mx.saturating_sub(2);
                                                 let col = (inner_x / card_pitch) as usize;
@@ -3624,7 +4172,7 @@ async fn handle_mouse(
                                                     state::CategoryRow::TopRated         => ("top_rated", &home_data.top_rated),
                                                     state::CategoryRow::Seasonal         => ("seasonal", &home_data.seasonal),
                                                 };
-                                                let (vis_n, row_card_w) = ui::home::row_card_metrics_for(cat_row, term_w);
+                                                let (vis_n, row_card_w) = ui::home::row_card_metrics_for_geom(cat_row, term_w, geom);
                                                 let row_pitch = row_card_w + ui::home::CARD_GAP;
                                                 let col = (mx / row_pitch) as usize;
                                                 let offset = state.row_offset(key);
@@ -3646,84 +4194,102 @@ async fn handle_mouse(
                     false
                 }
                 Screen::Detail => {
-                    // Context Top Bar: Back pill click
-                    if my == 0 && mx < 14 {
-                        state.go_back();
-                        return true;
-                    }
-                    // Bottom 2-Row Command Dock
-                    if let Some(action) = ui::detail::footer_action_at(state, term_w, term_h, mx, my) {
-                        use ui::detail::DetailFooterAction::*;
-                        let code = match action {
-                            Play => KeyCode::Enter,
-                            Enqueue => KeyCode::Char('e'),
-                            BatchQueue => KeyCode::Char('E'),
-                            Options => KeyCode::Char('p'),
-                            Download => KeyCode::Char('D'),
-                            QueueHub => KeyCode::Char('Q'),
-                            Remote => KeyCode::Char('m'),
-                            Cast => KeyCode::Char('c'),
-                            ToggleView => KeyCode::Char('v'),
-                            MarkWatched => KeyCode::Char('w'),
-                            Watchlist => KeyCode::Char('+'),
-                            NextEp => KeyCode::Char('n'),
-                            Drop => KeyCode::Backspace,
-                            Theme => KeyCode::Char('T'),
-                            Search => KeyCode::Char('/'),
-                            Help => KeyCode::Char('?'),
-                            Back => KeyCode::Esc,
-                        };
-                        handle_detail(event::KeyEvent::from(code), state, pool, cfg, tx).await;
-                        return true;
-                    }
-                    // Episodes (above Detail Command Dock)
-                    let content_bottom = term_h.saturating_sub(ui::detail::DETAIL_FOOTER_HEIGHT);
-                    match state.episode_view_mode {
-                        state::EpisodeViewMode::List => {
-                            if my >= 16 && my < content_bottom {
-                                let inner_h = content_bottom.saturating_sub(16);
-                                let card_h = if inner_h >= 21 { 7 } else if inner_h >= 14 { 6 } else { 5 };
-                                let visible_cards = (inner_h / card_h).max(1) as usize;
-                                let card_idx = ((my - 16) / card_h) as usize;
-                                if card_idx < visible_cards {
-                                    let ep_idx = state.episode_offset + card_idx;
-                                    if ep_idx < state.episode_list.len() {
-                                        let target_ep = state.episode_list[ep_idx];
-                                        if state.selected_episode == Some(target_ep) {
-                                            begin_playback_flow(state, pool, cfg, false, tx).await;
-                                        } else {
-                                            state.selected_episode = Some(target_ep);
-                                        }
-                                        return true;
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    if state.is_download_modal_open {
+                        if let Some((_, hit)) = state.download_hitboxes.iter().find(|(r, _)| r.contains(pos)).copied() {
+                            match hit {
+                                state::DownloadHit::Row(idx) => {
+                                    if state.download_modal_cursor == idx {
+                                        handle_download_modal(event::KeyEvent::from(KeyCode::Right), state, pool, cfg, tx).await;
+                                    } else {
+                                        state.download_modal_cursor = idx;
                                     }
+                                }
+                                state::DownloadHit::StartDownload => {
+                                    state.download_modal_cursor = 5;
+                                    handle_download_modal(event::KeyEvent::from(KeyCode::Enter), state, pool, cfg, tx).await;
+                                }
+                                state::DownloadHit::Close => {
+                                    state.is_download_modal_open = false;
                                 }
                             }
+                            return true;
                         }
-                        state::EpisodeViewMode::Split => {
-                            if mx < 44 {
-                                // Left Queue
-                                if my >= 17 && my < content_bottom {
-                                    let rel_line = (my - 17) as usize;
-                                    let visible_rows = content_bottom.saturating_sub(19) as usize;
-                                    if rel_line < visible_rows {
-                                        let ep_idx = state.episode_offset + rel_line;
-                                        if ep_idx < state.episode_list.len() {
-                                            let target_ep = state.episode_list[ep_idx];
-                                            if state.selected_episode == Some(target_ep) {
-                                                begin_playback_flow(state, pool, cfg, false, tx).await;
-                                            } else {
-                                                state.selected_episode = Some(target_ep);
-                                            }
-                                            return true;
-                                        }
-                                    }
-                                }
-                            } else if my >= 16 && my < content_bottom {
-                                // Right Inspector Theater
+                        return false;
+                    }
+                    // Synopsis Popup (`[i]`): clicking outside dismisses cleanly
+                    if state.synopsis_modal_open {
+                        let modal = ui::detail::synopsis_modal_rect(term_area);
+                        if !modal.contains(pos) {
+                            state.synopsis_modal_open = false;
+                            state.needs_terminal_clear = true;
+                        }
+                        return true;
+                    }
+
+                    // Unified Pure Ink Detail Hitboxes (Top Bar, Overview Actions, Episodes, Related)
+                    if let Some((_, hit)) = state
+                        .detail_hitboxes
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(pos))
+                        .copied()
+                    {
+                        match hit {
+                            state::DetailHit::CoverPlay | state::DetailHit::PlayBtn => {
                                 begin_playback_flow(state, pool, cfg, false, tx).await;
-                                return true;
+                            }
+                            state::DetailHit::WatchlistBtn => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Char('+')), state, pool, cfg, tx).await;
+                            }
+                            state::DetailHit::OptionsBtn => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Char('p')), state, pool, cfg, tx).await;
+                            }
+                            state::DetailHit::DownloadBtn => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Char('D')), state, pool, cfg, tx).await;
+                            }
+                            state::DetailHit::QueueBtn => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Char('e')), state, pool, cfg, tx).await;
+                            }
+                            state::DetailHit::BatchBtn => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Char('E')), state, pool, cfg, tx).await;
+                            }
+                            state::DetailHit::CastBtn => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Char('c')), state, pool, cfg, tx).await;
+                            }
+                            state::DetailHit::SynopsisBtn => {
+                                state.synopsis_modal_open = true;
+                                state.synopsis_scroll = 0;
+                                state.needs_terminal_clear = true;
+                            }
+                            state::DetailHit::MarkWatchedBtn => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Char('w')), state, pool, cfg, tx).await;
+                            }
+                            state::DetailHit::ToggleEpisodeView => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Char('v')), state, pool, cfg, tx).await;
+                            }
+                            state::DetailHit::Episode(target_ep) => {
+                                if state.selected_episode == Some(target_ep) {
+                                    begin_playback_flow(state, pool, cfg, false, tx).await;
+                                } else {
+                                    state.selected_episode = Some(target_ep);
+                                    preload_nearby_episode_thumbnails(state, tx);
+                                }
+                            }
+                            state::DetailHit::Related(idx) => {
+                                if let Some(rel) = state.detail_recommendations.get(idx).cloned() {
+                                    state.synopsis_modal_open = false;
+                                    open_detail_from_anime(state, rel, pool, tx).await;
+                                }
+                            }
+                            state::DetailHit::HelpBtn => {
+                                state.open_help();
+                            }
+                            state::DetailHit::Back => {
+                                handle_detail(event::KeyEvent::from(KeyCode::Esc), state, pool, cfg, tx).await;
                             }
                         }
+                        return true;
                     }
                     false
                 }
@@ -3835,12 +4401,194 @@ async fn handle_mouse(
                     false
                 }
                 Screen::Search => {
-                    if my >= 4 {
-                        let item_idx = (my - 4) as usize;
-                        if let Some(anime) = state.search_results.get(item_idx) {
-                            open_detail_from_anime(state, anime.clone(), pool, tx).await;
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    if let Some((_, hit)) = state.search_hitboxes.iter().find(|(r, _)| r.contains(pos)).cloned() {
+                        match hit {
+                            state::SearchHit::CycleFormat => {
+                                state.search_format_filter = state.search_format_filter.next();
+                                trigger_filtered_search(state, pool, tx);
+                            }
+                            state::SearchHit::CycleStatus => {
+                                state.search_status_filter = state.search_status_filter.next();
+                                trigger_filtered_search(state, pool, tx);
+                            }
+                            state::SearchHit::CycleSeason => {
+                                state.search_season_filter = state.search_season_filter.next();
+                                trigger_filtered_search(state, pool, tx);
+                            }
+                            state::SearchHit::CycleSort => {
+                                state.search_sort_order = state.search_sort_order.next();
+                                trigger_filtered_search(state, pool, tx);
+                            }
+                            state::SearchHit::ToggleGenre(g) => {
+                                if state.search_genre_filter == Some(g) {
+                                    state.search_genre_filter = None;
+                                } else {
+                                    state.search_genre_filter = Some(g);
+                                }
+                                trigger_filtered_search(state, pool, tx);
+                            }
+                            state::SearchHit::SetViewMode(m) => {
+                                state.search_view_mode = m;
+                            }
+                            state::SearchHit::ClearFilters => {
+                                state.search_format_filter = state::SearchFormatFilter::All;
+                                state.search_status_filter = state::SearchStatusFilter::All;
+                                state.search_season_filter = state::SearchSeasonFilter::All;
+                                state.search_sort_order = state::SearchSortOrder::Relevance;
+                                state.search_genre_filter = None;
+                                trigger_filtered_search(state, pool, tx);
+                            }
+                            state::SearchHit::SelectResult(idx) => {
+                                if let Some(anime) = state.search_results.get(idx).cloned() {
+                                    let is_dbl = state.is_double_click(&format!("search:{}", anime.id));
+                                    if state.search_cursor == idx || is_dbl {
+                                        state.screen = Screen::Home;
+                                        open_detail_from_anime(state, anime, pool, tx).await;
+                                    } else {
+                                        state.search_cursor = idx;
+                                        state.cover_anime_id = Some(anime.id);
+                                        ensure_cover_fetch(state, &anime, pool, tx);
+                                    }
+                                }
+                            }
+                            state::SearchHit::Close => {
+                                state.go_back();
+                            }
+                        }
+                        return true;
+                    }
+                    false
+                }
+                Screen::Settings => {
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    // Dropdown hitboxes are pushed last — check in reverse so popover takes precedence
+                    if let Some((hit_rect, hit)) = state.settings_hitboxes.iter().rev().find(|(r, _)| r.contains(pos)).copied() {
+                        match hit {
+                            state::SettingsHit::DropdownOption(opt_idx) => {
+                                if let Some(dd) = state.settings_dropdown.take() {
+                                    apply_settings_dropdown_choice(dd.action_id, opt_idx, cfg, state, pool, tx).await;
+                                }
+                                return true;
+                            }
+                            state::SettingsHit::CategoryTab(cat_idx) => {
+                                state.settings_dropdown = None;
+                                state.settings_category = cat_idx;
+                                state.settings_cursor = 0;
+                                state.settings_scroll_offset = 0;
+                                return true;
+                            }
+                            state::SettingsHit::Row(row_idx) => {
+                                state.settings_dropdown = None;
+                                state.settings_cursor = row_idx;
+                                let filtered = ui::settings::get_filtered_items(cfg, state);
+                                if let Some(item) = filtered.get(row_idx).cloned() {
+                                    match &item.kind {
+                                        ui::settings::HubActionKind::Cycle { options, current } if options.len() >= 2 => {
+                                            state.settings_dropdown = Some(state::SettingsDropdownState {
+                                                action_id: item.id,
+                                                title: item.label.to_string(),
+                                                options: options.clone(),
+                                                current: *current,
+                                                cursor: *current,
+                                                scroll_offset: 0,
+                                                anchor_rect: hit_rect,
+                                            });
+                                        }
+                                        _ => {
+                                            execute_hub_action(&item, cfg, state, pool, 1, tx).await;
+                                        }
+                                    }
+                                }
+                                return true;
+                            }
+                            state::SettingsHit::Close => {
+                                state.settings_dropdown = None;
+                                state.go_back();
+                                return true;
+                            }
+                        }
+                    }
+                    if state.settings_dropdown.is_some() {
+                        state.settings_dropdown = None;
+                        return true;
+                    }
+                    false
+                }
+                Screen::Calendar => {
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    if let Some((_, hit)) = state.calendar_hitboxes.iter().find(|(r, _)| r.contains(pos)).copied() {
+                        match hit {
+                            state::CalendarHit::DayTab(d) => {
+                                state.calendar_day_idx = d.min(6);
+                                state.calendar_cursor = 0;
+                                return true;
+                            }
+                            state::CalendarHit::PrevWeek => {
+                                handle_calendar(event::KeyEvent::from(KeyCode::Char('H')), state, home_data, pool, cfg, tx).await;
+                                return true;
+                            }
+                            state::CalendarHit::NextWeek => {
+                                handle_calendar(event::KeyEvent::from(KeyCode::Char('L')), state, home_data, pool, cfg, tx).await;
+                                return true;
+                            }
+                            state::CalendarHit::ToggleTrackedOnly => {
+                                handle_calendar(event::KeyEvent::from(KeyCode::Char('f')), state, home_data, pool, cfg, tx).await;
+                                return true;
+                            }
+                            state::CalendarHit::OpenDetail => {
+                                handle_calendar(event::KeyEvent::from(KeyCode::Enter), state, home_data, pool, cfg, tx).await;
+                                return true;
+                            }
+                            state::CalendarHit::Close => {
+                                state.go_back();
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(state::ContextTarget::CalendarItem { anime, index }) =
+                        state.hit_test_context_target(mx, my)
+                    {
+                        let is_dbl = state.is_double_click(&format!("cal:{}", anime.id));
+                        state.calendar_cursor = index;
+                        if is_dbl {
+                            open_detail_from_anime(state, anime, pool, tx).await;
+                        }
+                        return true;
+                    }
+                    false
+                }
+                Screen::Help => {
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    if let Some((_, hit)) = state.help_hitboxes.iter().find(|(r, _)| r.contains(pos)).copied() {
+                        execute_help_hit(hit, state, home_data, pool, cfg, tx).await;
+                        return true;
+                    }
+                    false
+                }
+                Screen::UpdateModal => {
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    for (idx, rect_opt) in state.update_modal_tab_hitboxes.iter().enumerate() {
+                        if rect_opt.is_some_and(|r| r.contains(pos)) {
+                            state.update_modal_tab = idx;
+                            state.update_modal_scroll = 0;
                             return true;
                         }
+                    }
+                    if state.update_modal_action_hitbox.is_some_and(|r| r.contains(pos)) {
+                        handle_update_modal(event::KeyEvent::from(KeyCode::Enter), state, tx).await;
+                        return true;
+                    }
+                    false
+                }
+                Screen::AniListLogin => {
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    if let Some((_, state::LoginHit::Tab(idx))) =
+                        state.login_hitboxes.iter().find(|(r, _)| r.contains(pos)).copied()
+                    {
+                        state.account_sync_tab = idx;
+                        return true;
                     }
                     false
                 }
@@ -3852,6 +4600,29 @@ async fn handle_mouse(
                     false
                 }
             }
+        }
+        event::MouseEventKind::Moved => {
+            if state.screen == Screen::Settings && state.settings_dropdown.is_some() {
+                let pos = ratatui::layout::Position {
+                    x: mouse.column,
+                    y: mouse.row,
+                };
+                if let Some((_, state::SettingsHit::DropdownOption(opt_idx))) = state
+                    .settings_hitboxes
+                    .iter()
+                    .rev()
+                    .find(|(r, h)| matches!(h, state::SettingsHit::DropdownOption(_)) && r.contains(pos))
+                    .copied()
+                {
+                    if let Some(ref mut dd) = state.settings_dropdown {
+                        if dd.cursor != opt_idx {
+                            dd.cursor = opt_idx;
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         }
         _ => false,
     }
@@ -3895,13 +4666,41 @@ async fn handle_home(
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => state.open_exit_confirm(),
 
-        // Row navigation — skip rows with no content so the cursor never
-        // lands on an invisible row where Enter would do nothing.
-        KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+        // Navigation:
+        // - Sprout Mode: j/k moves vertically across the 2D poster grid; Tab/BackTab switches shelf category!
+        // - Savage Mode: j/k/Tab/BackTab switches between Bento shelf rows!
+        KeyCode::Char('j') | KeyCode::Down => {
+            if state.is_sprout_mode() {
+                let (row_key, max) = active_row_key_max(state, home_data);
+                let step = state.sprout_grid_cols.max(1);
+                let cur = state.row_offset(&row_key);
+                if max > 0 {
+                    let next = (cur + step).min(max - 1);
+                    state.row_offsets.insert(row_key, next);
+                    refresh_home_cover(state, home_data, pool, tx);
+                }
+            } else {
+                state.active_row = next_non_empty_row(&state.active_row, home_data, 1);
+                refresh_home_cover(state, home_data, pool, tx);
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if state.is_sprout_mode() {
+                let (row_key, _) = active_row_key_max(state, home_data);
+                let step = state.sprout_grid_cols.max(1);
+                let cur = state.row_offset(&row_key);
+                state.row_offsets.insert(row_key, cur.saturating_sub(step));
+                refresh_home_cover(state, home_data, pool, tx);
+            } else {
+                state.active_row = next_non_empty_row(&state.active_row, home_data, -1);
+                refresh_home_cover(state, home_data, pool, tx);
+            }
+        }
+        KeyCode::Tab => {
             state.active_row = next_non_empty_row(&state.active_row, home_data, 1);
             refresh_home_cover(state, home_data, pool, tx);
         }
-        KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+        KeyCode::BackTab => {
             state.active_row = next_non_empty_row(&state.active_row, home_data, -1);
             refresh_home_cover(state, home_data, pool, tx);
         }
@@ -4807,18 +5606,18 @@ fn insert_cover_protocols_if_absent(
     let Some(picker) = state.picker else {
         return;
     };
-    state
-        .cover_cache
-        .entry(anime_id)
-        .or_insert_with(|| build_stateful_protocol(picker, card_img.clone()));
-    state
-        .banner_cache
-        .entry(anime_id)
-        .or_insert_with(|| build_stateful_protocol(picker, card_img));
-    state
-        .detail_cache
-        .entry(anime_id)
-        .or_insert_with(|| build_stateful_protocol(picker, portrait_img));
+    if !state.cover_cache.contains_key(&anime_id) {
+        let proto = build_stateful_protocol(picker, card_img.clone());
+        state.insert_cover_cache_if_absent(anime_id, proto);
+    }
+    if !state.banner_cache.contains_key(&anime_id) {
+        let proto = build_stateful_protocol(picker, card_img);
+        state.insert_banner_cache_if_absent(anime_id, proto);
+    }
+    if !state.detail_cache.contains_key(&anime_id) {
+        let proto = build_stateful_protocol(picker, portrait_img);
+        state.insert_detail_cache_if_absent(anime_id, proto);
+    }
 }
 
 /// Fetch cover artwork only when missing from caches and not already in flight.
@@ -4862,7 +5661,8 @@ fn collect_unique_home_anime(data: &ui::home::HomeData) -> Vec<db::cache::Anime>
     ordered
 }
 
-/// Spawn parallel preloading for every uncached Home cover while gating behind the loading screen.
+/// Spawn bounded parallel preloading for the visible Home viewport covers (first 16 unique titles)
+/// so cold boot stays fast and low-RAM; remaining shelf covers load lazily on navigation.
 fn start_home_preload(
     data: &ui::home::HomeData,
     state: &mut AppState,
@@ -4874,10 +5674,15 @@ fn start_home_preload(
         return;
     };
 
+    const INITIAL_PRELOAD_CAP: usize = 16;
     let pending: Vec<db::cache::Anime> = collect_unique_home_anime(data)
         .into_iter()
-        .filter(|anime| !has_home_cached_covers(state, anime.id) && state.loading_covers.insert(anime.id))
+        .filter(|anime| !has_home_cached_covers(state, anime.id) && !state.loading_covers.contains(&anime.id))
+        .take(INITIAL_PRELOAD_CAP)
         .collect();
+    for anime in &pending {
+        state.loading_covers.insert(anime.id);
+    }
 
     let gen = state.begin_preload(pending.len());
     if pending.is_empty() {
@@ -4928,8 +5733,14 @@ fn prefetch_all_home_covers(
     pool: &sqlx::SqlitePool,
     tx: &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
+    const PREFETCH_BATCH_CAP: usize = 24;
+    let mut queued = 0usize;
     for anime in collect_unique_home_anime(data) {
+        if queued >= PREFETCH_BATCH_CAP {
+            break;
+        }
         if !has_home_cached_covers(state, anime.id) && state.loading_covers.insert(anime.id) {
+            queued += 1;
             if let Some(picker) = state.picker {
                 trigger_home_cover_preload(anime, pool.clone(), tx.clone(), picker, None);
             } else {
@@ -5104,6 +5915,29 @@ async fn handle_detail(
         return;
     }
 
+    if state.synopsis_modal_open {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') | KeyCode::Char('I') => {
+                state.synopsis_modal_open = false;
+                state.needs_terminal_clear = true;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                state.synopsis_scroll = state.synopsis_scroll.saturating_add(1).min(state.synopsis_max_scroll);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                state.synopsis_scroll = state.synopsis_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown | KeyCode::Char('d') => {
+                state.synopsis_scroll = state.synopsis_scroll.saturating_add(6).min(state.synopsis_max_scroll);
+            }
+            KeyCode::PageUp | KeyCode::Char('u') => {
+                state.synopsis_scroll = state.synopsis_scroll.saturating_sub(6);
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
             state.go_back();
@@ -5145,7 +5979,13 @@ async fn handle_detail(
             state.open_setup();
         }
 
-        // Toggle episode view layout: Option 1 (List) ↔ Option 3 (Split Deck)
+        KeyCode::Char('i') | KeyCode::Char('I') => {
+            state.synopsis_modal_open = true;
+            state.synopsis_scroll = 0;
+            state.needs_terminal_clear = true;
+        }
+
+        // Toggle episode view layout: List ↔ Split Deck (Savage) / Tile Grid ↔ List (Sprout)
         KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Tab => {
             state.episode_view_mode = match state.episode_view_mode {
                 state::EpisodeViewMode::List => state::EpisodeViewMode::Split,
@@ -5153,8 +5993,35 @@ async fn handle_detail(
             };
         }
 
-        // Episode navigation
-        KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('l') | KeyCode::Right => {
+        // Episode navigation (2D grid in Sprout Tile Grid; vertical list in Savage / List)
+        KeyCode::Char('j') | KeyCode::Down => {
+            if let Some(ep) = state.selected_episode {
+                let max = state.episode_list.last().copied().unwrap_or(1);
+                let step = if state.is_sprout_mode() && state.episode_view_mode == state::EpisodeViewMode::Split {
+                    state.sprout_ep_grid_cols.max(1) as u32
+                } else {
+                    1
+                };
+                if ep < max {
+                    state.selected_episode = Some((ep + step).min(max));
+                    preload_nearby_episode_thumbnails(state, tx);
+                }
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if let Some(ep) = state.selected_episode {
+                let step = if state.is_sprout_mode() && state.episode_view_mode == state::EpisodeViewMode::Split {
+                    state.sprout_ep_grid_cols.max(1) as u32
+                } else {
+                    1
+                };
+                if ep > 1 {
+                    state.selected_episode = Some(ep.saturating_sub(step).max(1));
+                    preload_nearby_episode_thumbnails(state, tx);
+                }
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
             if let Some(ep) = state.selected_episode {
                 let max = state.episode_list.last().copied().unwrap_or(1);
                 if ep < max {
@@ -5163,7 +6030,7 @@ async fn handle_detail(
                 }
             }
         }
-        KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('h') | KeyCode::Left => {
+        KeyCode::Char('h') | KeyCode::Left => {
             if let Some(ep) = state.selected_episode {
                 if ep > 1 {
                     state.selected_episode = Some(ep - 1);
@@ -5206,11 +6073,24 @@ async fn handle_detail(
             begin_playback_flow(state, pool, cfg, true, tx).await;
         }
 
-        // Open offline download modal
+        // Open 2-step offline download modal (jump straight to Step 2 Progress if already downloading!)
         KeyCode::Char('D') => {
             state.is_download_modal_open = true;
-            state.download_modal_mode = 0;
-            state.download_range_input.clear();
+            if state.active_download.is_some() {
+                state.download_modal_step = state::DownloadModalStep::Progress;
+            } else {
+                state.download_modal_step = state::DownloadModalStep::Configure;
+                state.download_modal_cursor = 0;
+                state.download_modal_mode = 0;
+                state.download_range_input.clear();
+                state.download_dub = cfg.audio_mode == config::AudioMode::Dub;
+                state.download_sub_embed_mode = if state.download_dub {
+                    state::SubEmbedMode::Off
+                } else {
+                    state::SubEmbedMode::SoftMux
+                };
+                state.download_embed_subs = !state.download_dub;
+            }
         }
 
         KeyCode::Char('Q') => {
@@ -5408,22 +6288,72 @@ async fn handle_download_modal(
     cfg:   &config::Config,
     tx:    &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
+    if state.download_modal_step == state::DownloadModalStep::Progress {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            state.is_download_modal_open = false;
+            state.show_toast("⬇ Download continuing safely in background", unix_now());
+        }
+        return;
+    }
+
     match key.code {
         KeyCode::Esc => {
             state.is_download_modal_open = false;
         }
         KeyCode::Char('j') | KeyCode::Down => {
-            state.download_modal_mode = (state.download_modal_mode + 1).min(2);
+            state.download_modal_cursor = (state.download_modal_cursor + 1).min(5);
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            state.download_modal_mode = state.download_modal_mode.saturating_sub(1);
+            state.download_modal_cursor = state.download_modal_cursor.saturating_sub(1);
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            match state.download_modal_cursor {
+                0 => state.download_modal_mode = (state.download_modal_mode + 2) % 3,
+                1 => state.download_quality_idx = (state.download_quality_idx + 3) % 4,
+                2 => state.download_container = state.download_container.toggle(),
+                3 => {
+                    state.download_dub = !state.download_dub;
+                    if state.download_dub && state.download_sub_embed_mode != state::SubEmbedMode::Off {
+                        state.download_sub_embed_mode = state::SubEmbedMode::Off;
+                    } else if !state.download_dub && state.download_sub_embed_mode == state::SubEmbedMode::Off {
+                        state.download_sub_embed_mode = state::SubEmbedMode::SoftMux;
+                    }
+                    state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
+                }
+                4 => {
+                    state.download_sub_embed_mode = state.download_sub_embed_mode.cycle(false);
+                    state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
+                }
+                _ => {}
+            }
+        }
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+            match state.download_modal_cursor {
+                0 => state.download_modal_mode = (state.download_modal_mode + 1) % 3,
+                1 => state.download_quality_idx = (state.download_quality_idx + 1) % 4,
+                2 => state.download_container = state.download_container.toggle(),
+                3 => {
+                    state.download_dub = !state.download_dub;
+                    if state.download_dub && state.download_sub_embed_mode != state::SubEmbedMode::Off {
+                        state.download_sub_embed_mode = state::SubEmbedMode::Off;
+                    } else if !state.download_dub && state.download_sub_embed_mode == state::SubEmbedMode::Off {
+                        state.download_sub_embed_mode = state::SubEmbedMode::SoftMux;
+                    }
+                    state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
+                }
+                4 => {
+                    state.download_sub_embed_mode = state.download_sub_embed_mode.cycle(true);
+                    state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
+                }
+                _ => {}
+            }
         }
         KeyCode::Backspace => {
-            if state.download_modal_mode == 1 {
+            if state.download_modal_cursor == 0 && state.download_modal_mode == 1 {
                 state.download_range_input.pop();
             }
         }
-        KeyCode::Char(c) if state.download_modal_mode == 1 && (c.is_ascii_digit() || c == '-') => {
+        KeyCode::Char(c) if state.download_modal_cursor == 0 && state.download_modal_mode == 1 && (c.is_ascii_digit() || c == '-') => {
             state.download_range_input.push(c);
         }
         KeyCode::Enter => {
@@ -5438,15 +6368,35 @@ async fn handle_download_modal(
                 2 => (1..=max_aired).filter(|ep| !state.watched_episodes.contains(ep)).collect(),
                 _ => vec![],
             };
-            state.is_download_modal_open = false;
             if episodes.is_empty() {
                 state.show_toast("No episodes matched download selection", unix_now());
             } else {
-                state.show_toast(format!("󰇚 Queued {} episode(s) for offline download", episodes.len()), unix_now());
+                let target_height: Option<u32> = match state.download_quality_idx % 4 {
+                    1 => Some(1080),
+                    2 => Some(720),
+                    3 => Some(480),
+                    _ => None,
+                };
+                let embed_mode = state.download_sub_embed_mode;
+                state.download_batch_total = episodes.len();
+                state.download_batch_done = 0;
+                state.download_modal_step = state::DownloadModalStep::Progress;
+                let sub_summary = if embed_mode == state::SubEmbedMode::Off {
+                    "No Subs".to_string()
+                } else {
+                    format!("English · {}", embed_mode.label())
+                };
+                state.show_toast(
+                    format!("󰇚 Queued {} ep(s) · {} · {}", episodes.len(), state.download_container.ext().to_uppercase(), sub_summary),
+                    unix_now(),
+                );
                 queue_episodes_for_download(
                     anime,
                     episodes,
-                    cfg.default_sub_lang.clone(),
+                    target_height,
+                    embed_mode,
+                    state.download_dub,
+                    state.download_container.ext().to_string(),
                     state.network_mode,
                     cfg.force_ipv4,
                     pool.clone(),
@@ -5458,10 +6408,14 @@ async fn handle_download_modal(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue_episodes_for_download(
     anime: db::cache::Anime,
     episodes: Vec<u32>,
-    preferred_sub: String,
+    target_height: Option<u32>,
+    embed_mode: state::SubEmbedMode,
+    use_dub: bool,
+    container_ext: String,
     network_mode: config::NetworkMode,
     force_ipv4: bool,
     pool: sqlx::SqlitePool,
@@ -5470,39 +6424,117 @@ fn queue_episodes_for_download(
     tokio::spawn(async move {
         let anime_title = anime.display_title().to_string();
         let query = anime.playback_query();
+        let wants_sub = embed_mode != state::SubEmbedMode::Off;
+        let concurrent_fragments: u8 = match network_mode {
+            config::NetworkMode::Normal => 16,
+            config::NetworkMode::CongestedWifi => 6,
+            config::NetworkMode::UltraSaver => 4,
+        };
+        let needs_processing = wants_sub
+            && matches!(embed_mode, state::SubEmbedMode::SoftMux | state::SubEmbedMode::BurnIn);
+        let sub_summary = if !wants_sub {
+            "No Subtitles".to_string()
+        } else {
+            let m = match embed_mode {
+                state::SubEmbedMode::SoftMux => "Soft-Mux",
+                state::SubEmbedMode::BurnIn => "Burn-In",
+                state::SubEmbedMode::Sidecar => "Sidecar",
+                state::SubEmbedMode::Off => "Off",
+            };
+            format!("English · {m}")
+        };
         let mut tasks = Vec::new();
 
         for ep in episodes {
+            let _ = tx
+                .send(AppMessage::DownloadProgress(state::ActiveDownloadState {
+                    anime_id: anime.id,
+                    episode: ep,
+                    stage: state::DownloadStage::Resolving,
+                    dl_pct: 0.0,
+                    dl_detail: format!("Resolving Ep {ep} stream…"),
+                    proc_pct: 0.0,
+                    proc_detail: if needs_processing {
+                        "Waiting for download…".to_string()
+                    } else {
+                        "Direct download".to_string()
+                    },
+                    needs_processing,
+                    sub_summary: sub_summary.clone(),
+                }))
+                .await;
             let stream_info = api::subtitles::fetch_stream_info_with_network(
                 anime.id,
                 anime.mal_id,
                 &query,
                 ep,
-                false,
+                use_dub,
                 force_ipv4,
                 network_mode.network_timeout_secs(),
             )
             .await;
-            let stream_url = stream_info
-                .qualities
-                .first()
-                .map(|q| q.url.clone())
-                .or(stream_info.master_url);
+
+            // Prioritize a Clean (non-hardsub) provider whenever embedding/burning English subs
+            let chosen_provider = if wants_sub {
+                stream_info
+                    .providers
+                    .iter()
+                    .find(|p| {
+                        !p.embedded_sub.has_baked_english()
+                            && (!p.qualities.is_empty()
+                                || p.master_url.as_deref().is_some_and(|u| !u.is_empty()))
+                    })
+                    .or_else(|| stream_info.providers.first())
+            } else {
+                stream_info.providers.first()
+            };
+
+            let pick_quality_url = |quals: &[api::subtitles::QualityOption], master: Option<&String>| -> Option<String> {
+                if let Some(target_h) = target_height {
+                    if let Some(exact) = quals
+                        .iter()
+                        .find(|q| !q.url.is_empty() && q.label.contains(&format!("{target_h}p")))
+                    {
+                        return Some(exact.url.clone());
+                    }
+                }
+                quals
+                    .iter()
+                    .find(|q| !q.url.is_empty())
+                    .map(|q| q.url.clone())
+                    .or_else(|| master.filter(|u| !u.is_empty()).cloned())
+            };
+
+            let (stream_url, referer, provider_subs) = if let Some(prov) = chosen_provider {
+                let url = pick_quality_url(&prov.qualities, prov.master_url.as_ref())
+                    .or_else(|| pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref()));
+                (url, prov.referer.clone(), prov.subtitles.clone())
+            } else {
+                let url = pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref());
+                (url, None, Vec::new())
+            };
 
             if let Some(s_url) = stream_url {
-                let first_hardsub = stream_info
-                    .providers
-                    .first()
-                    .is_some_and(|p| p.embedded_sub.has_baked_english());
-                let sub_url = if first_hardsub {
+                let is_eng = |s: &api::subtitles::SubtitleOption| -> bool {
+                    !s.url.is_empty()
+                        && !s.is_none()
+                        && api::subtitles::iso639_2_for_lang(
+                            if !s.code.is_empty() { &s.code } else { &s.name },
+                        ) == "eng"
+                };
+
+                let chosen_en = if !wants_sub {
                     None
                 } else {
-                    stream_info
-                        .subtitles
+                    provider_subs
                         .iter()
-                        .find(|s| s.code.eq_ignore_ascii_case(&preferred_sub) || s.stream_label.contains(&preferred_sub))
-                        .or_else(|| stream_info.subtitles.first())
-                        .map(|s| s.url.clone())
+                        .find(|s| s.is_stream_native() && is_eng(s))
+                        .or_else(|| stream_info.subtitles.iter().find(|s| s.is_stream_native() && is_eng(s)))
+                        .or_else(|| provider_subs.iter().chain(stream_info.subtitles.iter()).find(|s| is_eng(s)))
+                };
+                let (sub_url, sub_mirror_urls) = match chosen_en {
+                    Some(en) => (Some(en.url.clone()), en.mirror_urls.clone()),
+                    None => (None, Vec::new()),
                 };
 
                 tasks.push(services::downloader::DownloadTask {
@@ -5510,8 +6542,14 @@ fn queue_episodes_for_download(
                     anime_title: anime_title.clone(),
                     episode: ep,
                     stream_url: s_url,
+                    referer,
                     sub_url,
+                    sub_mirror_urls,
+                    embed_mode,
+                    use_dub,
                     force_ipv4,
+                    container_ext: container_ext.clone(),
+                    concurrent_fragments,
                 });
             }
         }
@@ -6013,6 +7051,44 @@ async fn handle_playback_options(
 
 // ── Search overlay ────────────────────────────────────────────────────────────
 
+fn trigger_filtered_search(
+    state: &AppState,
+    pool: &sqlx::SqlitePool,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    let query = state.search_query.clone();
+    let fmt = state.search_format_filter.gql_value();
+    let status = state.search_status_filter.gql_value();
+    let season = state.search_season_filter.gql_value();
+    let genre = state.search_genre_filter;
+    let has_filters = fmt.is_some()
+        || status.is_some()
+        || season.is_some()
+        || genre.is_some()
+        || state.search_sort_order != state::SearchSortOrder::Relevance;
+    let sort_gql = state.search_sort_order.gql_value(!query.trim().is_empty());
+    let pool2 = pool.clone();
+    let tx2 = tx.clone();
+
+    tokio::spawn(async move {
+        if !has_filters {
+            search_and_send(&pool2, &query, &tx2).await;
+            return;
+        }
+        let client = api::anilist::AniListClient::new();
+        let now = unix_now();
+        if let Ok(net_results) = client
+            .search_filtered(&query, fmt, status, season, genre, sort_gql, now)
+            .await
+        {
+            for anime in &net_results {
+                let _ = db::cache::upsert_anime(&pool2, anime).await;
+            }
+            let _ = tx2.send(AppMessage::SearchResults(net_results)).await;
+        }
+    });
+}
+
 async fn handle_search(
     key:   event::KeyEvent,
     state: &mut AppState,
@@ -6021,29 +7097,31 @@ async fn handle_search(
 ) {
     match key.code {
         KeyCode::Esc => {
-            // Clear stale search state so it doesn't bleed through on next open
             state.search_query.clear();
             state.search_results.clear();
             state.search_cursor = 0;
+            state.search_scroll = 0;
             state.go_back();
         }
-
+        KeyCode::Tab => {
+            state.search_view_mode = match state.search_view_mode {
+                state::SearchViewMode::Grid => state::SearchViewMode::Split,
+                state::SearchViewMode::Split => state::SearchViewMode::Grid,
+            };
+        }
         KeyCode::Backspace => {
             state.search_query.pop();
-            if state.search_query.is_empty() {
+            let has_filters = state.search_format_filter != state::SearchFormatFilter::All
+                || state.search_status_filter != state::SearchStatusFilter::All
+                || state.search_season_filter != state::SearchSeasonFilter::All
+                || state.search_genre_filter.is_some();
+            if state.search_query.is_empty() && !has_filters {
                 state.search_results.clear();
                 state.search_cursor = 0;
             } else {
-                let query = state.search_query.clone();
-                let pool2 = pool.clone();
-                let tx2   = tx.clone();
-                tokio::spawn(async move {
-                    search_and_send(&pool2, &query, &tx2).await;
-                });
+                trigger_filtered_search(state, pool, tx);
             }
         }
-
-        // Cursor movement uses arrows so letter keys still work for typing.
         KeyCode::Down => {
             if state.search_cursor + 1 < state.search_results.len() {
                 state.search_cursor += 1;
@@ -6064,25 +7142,24 @@ async fn handle_search(
                 }
             }
         }
-
+        KeyCode::Right => {
+            if state.search_cursor + 1 < state.search_results.len() {
+                state.search_cursor += 1;
+            }
+        }
+        KeyCode::Left => {
+            state.search_cursor = state.search_cursor.saturating_sub(1);
+        }
         KeyCode::Enter => {
             if let Some(anime) = state.search_results.get(state.search_cursor).cloned() {
-                state.screen = Screen::Home; // close search first
+                state.screen = Screen::Home;
                 open_detail_from_anime(state, anime, pool, tx).await;
             }
         }
-
-        // Append character to search query (after all specific char patterns)
         KeyCode::Char(c) => {
             state.search_query.push(c);
-            let query = state.search_query.clone();
-            let pool2 = pool.clone();
-            let tx2   = tx.clone();
-            tokio::spawn(async move {
-                search_and_send(&pool2, &query, &tx2).await;
-            });
+            trigger_filtered_search(state, pool, tx);
         }
-
         _ => {}
     }
 }
@@ -6094,6 +7171,31 @@ async fn handle_settings(
     cfg: &mut config::Config,
     tx: &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
+    if let Some(mut dd) = state.settings_dropdown.take() {
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Up | KeyCode::Char('k') => {
+                dd.cursor = dd.cursor.saturating_sub(1);
+                state.settings_dropdown = Some(dd);
+                return;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if dd.cursor + 1 < dd.options.len() {
+                    dd.cursor += 1;
+                }
+                state.settings_dropdown = Some(dd);
+                return;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                apply_settings_dropdown_choice(dd.action_id, dd.cursor, cfg, state, pool, tx).await;
+                return;
+            }
+            _ => {
+                state.settings_dropdown = Some(dd);
+                return;
+            }
+        }
+    }
     let filtered = ui::settings::get_filtered_items(cfg, state);
     let selected_idx = state.settings_cursor.min(filtered.len().saturating_sub(1));
 
@@ -6179,6 +7281,232 @@ async fn handle_settings(
     }
 }
 
+async fn apply_settings_dropdown_choice(
+    action_id: ui::settings::HubActionId,
+    opt_idx: usize,
+    cfg: &mut config::Config,
+    state: &mut AppState,
+    pool: &sqlx::SqlitePool,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    use services::substyler::{SubtitlePreset, SubtitleStyleConfig};
+    use ui::settings::HubActionId::*;
+    match action_id {
+        UiModeSwitch => {
+            let next = if opt_idx == 0 { config::UiMode::Sprout } else { config::UiMode::Savage };
+            cfg.ui_mode = next;
+            state.ui_mode = next;
+            state.settings_category = 0;
+            state.settings_cursor = 0;
+            state.settings_scroll_offset = 0;
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Interface Mode: {}", next.label()), unix_now());
+        }
+        PosterSize => {
+            let next = config::PosterSize::from_idx(opt_idx);
+            cfg.poster_size = next;
+            state.poster_size = next;
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Home Thumbnail Size: {}", next.label()), unix_now());
+        }
+        HomeRows => {
+            let next = config::HomeRows::from_idx(opt_idx);
+            cfg.home_rows = next;
+            state.home_rows = next;
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Home Display Rows: {}", next.label()), unix_now());
+        }
+        NetworkMode => {
+            let next = match opt_idx {
+                0 => config::NetworkMode::Normal,
+                1 => config::NetworkMode::CongestedWifi,
+                _ => config::NetworkMode::UltraSaver,
+            };
+            cfg.network_mode = next;
+            state.network_mode = next;
+            set_global_network_flags(next, cfg.force_ipv4);
+            let _ = cfg.save();
+            let _ = services::ipc::send_set_network_mode(next);
+            sync_remote_telemetry_snapshot(state);
+            state.show_toast(format!("◈ Network Mode: {}", next.short_tag()), unix_now());
+        }
+        PlaybackEngine => {
+            let host_players = AppState::host_players();
+            let next = host_players
+                .get(opt_idx)
+                .copied()
+                .unwrap_or(config::Player::AutoBest);
+            cfg.player = next;
+            if let Some(pos) = state.playback_players.iter().position(|p| *p == cfg.player) {
+                state.playback_player_cursor = pos;
+            }
+            let _ = cfg.save();
+            state.show_toast(
+                format!("❖ Playback Engine: {} ({})", cfg.player.label(), cfg.player.parity_badge()),
+                unix_now(),
+            );
+        }
+        PerformanceMode => {
+            let next = config::PerformanceMode::ALL
+                .get(opt_idx)
+                .copied()
+                .unwrap_or(config::PerformanceMode::Auto);
+            cfg.performance_mode = next;
+            state.performance_mode = next;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Performance Preset: {}", next.as_str()), unix_now());
+        }
+        DebandMode => {
+            let next = config::DebandMode::ALL
+                .get(opt_idx)
+                .copied()
+                .unwrap_or(config::DebandMode::Auto);
+            cfg.deband_mode = next;
+            state.deband_mode = next;
+            let _ = cfg.save();
+            if let Some(sock) = services::ipc::get_active_socket_path() {
+                tokio::spawn(async move {
+                    match next {
+                        config::DebandMode::Off => {
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "deband", "no"]).await;
+                        }
+                        config::DebandMode::Auto => {
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "deband", "yes"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "deband-iterations", "1"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "deband-threshold", "32"]).await;
+                        }
+                        config::DebandMode::Strong => {
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "deband", "yes"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "deband-iterations", "2"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "deband-threshold", "44"]).await;
+                        }
+                    }
+                    let msg = format!("❖ Debanding: {}", next.as_str());
+                    let _ = services::remote::send_mpv_command(&sock, &["show-text", &msg, "2000"]).await;
+                });
+            }
+            state.show_toast(format!("❖ Deband: {}", next.as_str()), unix_now());
+        }
+        MotionMode => {
+            let next = config::MotionMode::ALL
+                .get(opt_idx)
+                .copied()
+                .unwrap_or(config::MotionMode::Off);
+            cfg.motion_mode = next;
+            state.motion_mode = next;
+            let _ = cfg.save();
+            if let Some(sock) = services::ipc::get_active_socket_path() {
+                tokio::spawn(async move {
+                    match next {
+                        config::MotionMode::Off => {
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "interpolation", "no"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "video-sync", "audio"]).await;
+                        }
+                        config::MotionMode::Cadence => {
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "video-sync", "display-resample"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "tscale", "oversample"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "interpolation", "yes"]).await;
+                        }
+                        config::MotionMode::Smooth => {
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "video-sync", "display-resample"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "tscale", "mitchell"]).await;
+                            let _ = services::remote::send_mpv_command(&sock, &["set_property", "interpolation", "yes"]).await;
+                        }
+                    }
+                    let msg = format!("❖ Motion Cadence: {}", next.as_str());
+                    let _ = services::remote::send_mpv_command(&sock, &["show-text", &msg, "2000"]).await;
+                });
+            }
+            state.show_toast(format!("❖ Motion: {}", next.as_str()), unix_now());
+        }
+        PipCorner => {
+            let n = services::ipc::PIP_CORNER_LABELS.len();
+            let chosen = opt_idx % n;
+            // cycle_pip_corner_action increments by 1 before applying, so pre-position to chosen - 1
+            state.pip_corner_idx = (chosen + n - 1) % n;
+            cycle_pip_corner_action(state, cfg, tx);
+        }
+        Anime4kMode => {
+            let next = match opt_idx {
+                0 => config::Anime4KMode::Off,
+                1 => config::Anime4KMode::Balanced,
+                _ => config::Anime4KMode::Ultra,
+            };
+            cfg.anime4k_mode = next;
+            state.anime4k_mode = next;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Anime4K: {}", next.as_str()), unix_now());
+        }
+        RemoteTheme => {
+            if let Some(theme_meta) = services::remote::REMOTE_THEMES.get(opt_idx) {
+                cfg.remote.theme_id = theme_meta.id.to_string();
+                cfg.remote.art_index = Some(theme_meta.default_art_idx);
+                let _ = cfg.save();
+                sync_remote_theme_snapshot(state, cfg);
+                state.show_toast(
+                    format!("❖ Remote Theme: {} ({})", theme_meta.name, theme_meta.genre),
+                    unix_now(),
+                );
+            }
+        }
+        RemoteArtMode => {
+            let modes = ["companion", "blend", "poster", "off"];
+            let next = modes.get(opt_idx).copied().unwrap_or("companion");
+            cfg.remote.art_mode = next.to_string();
+            let _ = cfg.save();
+            sync_remote_theme_snapshot(state, cfg);
+            state.show_toast(
+                format!("❖ Remote Art Mode: {}", next.to_ascii_uppercase()),
+                unix_now(),
+            );
+        }
+        SubPreset => {
+            let presets = [
+                SubtitlePreset::StudioMinimal,
+                SubtitlePreset::NetflixClean,
+                SubtitlePreset::AnimeFansub,
+                SubtitlePreset::OledPlate,
+            ];
+            let chosen = presets.get(opt_idx).copied().unwrap_or(SubtitlePreset::StudioMinimal);
+            cfg.subtitle_style = SubtitleStyleConfig::from_preset(chosen);
+            let _ = cfg.save();
+            state.show_toast(format!("❖ Subtitle Preset: {}", chosen.label()), unix_now());
+        }
+        AutoUpdateMode => {
+            match opt_idx {
+                0 => {
+                    cfg.update.check_on_startup = true;
+                    cfg.update.auto_install = true;
+                }
+                1 => {
+                    cfg.update.check_on_startup = true;
+                    cfg.update.auto_install = false;
+                }
+                _ => {
+                    cfg.update.check_on_startup = false;
+                    cfg.update.auto_install = false;
+                }
+            }
+            let _ = cfg.save();
+            let lbl = match opt_idx {
+                0 => "Silent Auto-Install",
+                1 => "Notify Modal",
+                _ => "Manual Only",
+            };
+            state.show_toast(format!("◈ Auto-Update Policy: {lbl}"), unix_now());
+        }
+        _ => {
+            let items = ui::settings::get_filtered_items(cfg, state);
+            if let Some(item) = items.into_iter().find(|it| it.id == action_id) {
+                execute_hub_action(&item, cfg, state, pool, 1, tx).await;
+            }
+        }
+    }
+}
+
 async fn execute_hub_action(
     item: &ui::settings::HubItem,
     cfg: &mut config::Config,
@@ -6191,6 +7519,36 @@ async fn execute_hub_action(
     use services::substyler::{SubtitlePreset, SubtitleStyleConfig};
 
     match item.id {
+        UiModeSwitch => {
+            let next = state.ui_mode.toggle();
+            cfg.ui_mode = next;
+            state.ui_mode = next;
+            state.settings_category = 0;
+            state.settings_cursor = 0;
+            state.settings_scroll_offset = 0;
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(
+                format!("◈ Interface Mode switched to {}", next.label()),
+                unix_now(),
+            );
+        }
+        PosterSize => {
+            let next = cfg.poster_size.cycle(delta >= 0);
+            cfg.poster_size = next;
+            state.poster_size = next;
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Home Thumbnail Size: {}", next.label()), unix_now());
+        }
+        HomeRows => {
+            let next = cfg.home_rows.cycle(delta >= 0);
+            cfg.home_rows = next;
+            state.home_rows = next;
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Home Display Rows: {}", next.label()), unix_now());
+        }
         NetworkMode => {
             cycle_network_mode(state, cfg, delta >= 0, tx).await;
         }
@@ -6527,19 +7885,125 @@ async fn execute_hub_action(
     }
 }
 
-fn handle_help(
-    key:   event::KeyEvent,
+async fn execute_help_hit(
+    hit: state::HelpHit,
     state: &mut AppState,
-    pool:  &sqlx::SqlitePool,
-    cfg:   &mut config::Config,
+    home_data: &mut ui::home::HomeData,
+    pool: &sqlx::SqlitePool,
+    cfg: &mut config::Config,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
-    match key.code {
-        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => state.go_back(),
-        KeyCode::Char('s') => state.open_settings(),
-        KeyCode::Char('!') => state.open_setup(),
-        KeyCode::Char('t') | KeyCode::Char('T') => {
+    use state::HelpHit::*;
+    match hit {
+        SelectCategory(cat) => {
+            state.help_category = cat;
+            state.help_scroll = 0;
+        }
+        ToggleUiMode => {
+            let next = state.ui_mode.toggle();
+            cfg.ui_mode = next;
+            state.ui_mode = next;
+            let _ = cfg.save();
+            state.needs_terminal_clear = true;
+            state.show_toast(format!("◈ Switched to {} Mode", next.label()), unix_now());
+        }
+        Close => state.go_back(),
+        OpenSearch => {
+            state.go_back();
+            state.open_search();
+        }
+        OpenQueue => {
+            state.go_back();
+            open_queue_hub(state, pool).await;
+        }
+        OpenCalendar => {
+            state.go_back();
+            handle_home(event::KeyEvent::from(KeyCode::Char('c')), state, home_data, pool, cfg, tx).await;
+        }
+        OpenWizard => {
+            state.go_back();
+            state.open_tailored_wizard();
+        }
+        OpenAnalytics => {
+            state.go_back();
+            handle_home(event::KeyEvent::from(KeyCode::Char('a')), state, home_data, pool, cfg, tx).await;
+        }
+        OpenLogin => {
+            state.go_back();
+            state.open_login();
+            spawn_merge_audit(pool, &state.auth, tx);
+        }
+        OpenRemote => {
+            state.go_back();
+            handle_home(event::KeyEvent::from(KeyCode::Char('m')), state, home_data, pool, cfg, tx).await;
+        }
+        OpenProfile => {
+            state.go_back();
+            handle_home(event::KeyEvent::from(KeyCode::Char('P')), state, home_data, pool, cfg, tx).await;
+        }
+        OpenSettings => {
+            state.go_back();
+            state.open_settings();
+        }
+        OpenUpdates => {
+            state.go_back();
+            let ver_label = services::updater::current_display_version_label();
+            let notes = services::updater::default_current_release_notes();
+            state.open_post_update_welcome(ver_label, notes);
+        }
+        CycleTheme => {
             cycle_active_theme(state, pool, cfg);
         }
+        Quit => {
+            state.go_back();
+            state.open_exit_confirm();
+        }
+    }
+}
+
+async fn handle_help(
+    key:       event::KeyEvent,
+    state:     &mut AppState,
+    home_data: &mut ui::home::HomeData,
+    pool:      &sqlx::SqlitePool,
+    cfg:       &mut config::Config,
+    tx:        &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter => state.go_back(),
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+            let cats = state::HelpCategory::ALL;
+            let cur = cats.iter().position(|&c| c == state.help_category).unwrap_or(0);
+            state.help_category = cats[(cur + 1) % cats.len()];
+            state.help_scroll = 0;
+        }
+        KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
+            let cats = state::HelpCategory::ALL;
+            let cur = cats.iter().position(|&c| c == state.help_category).unwrap_or(0);
+            state.help_category = cats[(cur + cats.len() - 1) % cats.len()];
+            state.help_scroll = 0;
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.help_scroll = state.help_scroll.saturating_add(2);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.help_scroll = state.help_scroll.saturating_sub(2);
+        }
+        // Quick-Launch keys directly from inside Help!
+        KeyCode::Char('/') => execute_help_hit(state::HelpHit::OpenSearch, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('Q') => execute_help_hit(state::HelpHit::OpenQueue, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('c') => execute_help_hit(state::HelpHit::OpenCalendar, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('w') => execute_help_hit(state::HelpHit::OpenWizard, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('a') => execute_help_hit(state::HelpHit::OpenAnalytics, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('L') => execute_help_hit(state::HelpHit::OpenLogin, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('m') => execute_help_hit(state::HelpHit::OpenRemote, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('P') => execute_help_hit(state::HelpHit::OpenProfile, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('s') => execute_help_hit(state::HelpHit::OpenSettings, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('u') | KeyCode::Char('U') => execute_help_hit(state::HelpHit::OpenUpdates, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('t') | KeyCode::Char('T') => execute_help_hit(state::HelpHit::CycleTheme, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('M') => execute_help_hit(state::HelpHit::ToggleUiMode, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('q') => execute_help_hit(state::HelpHit::Quit, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('!') => state.open_setup(),
         _ => {}
     }
 }
@@ -10919,6 +12383,38 @@ fn resolve_clean_ref_sync_source(
     state: &AppState,
     active_pid: Option<&str>,
 ) -> Option<(String, Option<String>, Option<String>)> {
+    let is_native_synced = |s: &api::subtitles::SubtitleOption| -> bool {
+        s.is_stream_native()
+            && !s.stream_label.contains("[Auto-Synced]")
+            && !s.url.contains("opensubtitles")
+            && !s.url.contains("strem.io")
+    };
+
+    // Tier-0 fast path: check the ACTIVE provider itself first!
+    // If it carries a 0ms StreamNative English/reference track, return an empty ref_stream_url so
+    // `sync_subtitle_with_reference_or_vad` executes `< 30ms` Tier-0 same-stream Alass alignment!
+    if let Some(active_prov) = state
+        .playback_providers
+        .iter()
+        .find(|p| Some(p.id.as_str()) == active_pid && !p.embedded_sub.has_baked_english())
+    {
+        let native_sub = active_prov
+            .subtitles
+            .iter()
+            .find(|s| {
+                is_native_synced(s)
+                    && (s.code == "eng"
+                        || s.code == "en"
+                        || s.name.to_ascii_lowercase().contains("english"))
+            })
+            .or_else(|| active_prov.subtitles.iter().find(|s| is_native_synced(s)))
+            .map(|s| s.url.clone());
+        if native_sub.is_some() {
+            return Some((String::new(), active_prov.referer.clone(), native_sub));
+        }
+    }
+
+    // Tier-1 fallback: use a different Clean provider's audio + native reference subtitle
     let clean = state.playback_providers.iter().find(|p| {
         Some(p.id.as_str()) != active_pid
             && !p.embedded_sub.has_baked_english()
@@ -10957,12 +12453,6 @@ fn resolve_clean_ref_sync_source(
         }
     };
 
-    let is_native_synced = |s: &api::subtitles::SubtitleOption| -> bool {
-        !s.url.trim().is_empty()
-            && !s.stream_label.contains("[Auto-Synced]")
-            && !s.url.contains("opensubtitles")
-            && !s.url.contains("strem.io")
-    };
     let ref_sub = clean
         .subtitles
         .iter()
@@ -11278,17 +12768,22 @@ async fn start_playback(
         if let Some(ref sub_u) = opts.sub_url {
             let code = opts.sub_lang.as_deref().unwrap_or("sub");
             let client = api::subtitles::build_http_client(cfg.force_ipv4, 8);
-            let sub_mirrors: Vec<String> = state
-                .playback_sub_languages
-                .iter()
-                .filter(|s| {
-                    s.url != *sub_u
-                        && (s.code.eq_ignore_ascii_case(code)
-                            || s.lang_keyword().eq_ignore_ascii_case(code))
+            let mut sub_mirrors: Vec<String> = Vec::new();
+            for s in &state.playback_sub_languages {
+                if s.code.eq_ignore_ascii_case(code) || s.lang_keyword().eq_ignore_ascii_case(code) {
+                    if s.url != *sub_u
                         && (s.url.starts_with("http://") || s.url.starts_with("https://"))
-                })
-                .map(|s| s.url.clone())
-                .collect();
+                        && !sub_mirrors.contains(&s.url)
+                    {
+                        sub_mirrors.push(s.url.clone());
+                    }
+                    for m in &s.mirror_urls {
+                        if m != sub_u && !sub_mirrors.contains(m) {
+                            sub_mirrors.push(m.clone());
+                        }
+                    }
+                }
+            }
             let prov_hint = state.active_provider_id.as_deref();
 
             if let Ok(Ok(cached_path)) = tokio::time::timeout(
@@ -11333,6 +12828,20 @@ async fn start_playback(
     };
     let player_pid = child.id();
     state.live_playback.player_pid = player_pid;
+    #[cfg(target_os = "linux")]
+    {
+        let corner = state.pip_corner_idx;
+        let auto_pip = opts.auto_pip;
+        let auto_fs = opts.auto_fullscreen;
+        let tx_wl = tx.clone();
+        tokio::spawn(async move {
+            let (outcome, yielded) =
+                services::pip::bring_player_to_front(player_pid, corner, auto_pip, auto_fs).await;
+            let _ = tx_wl.send(AppMessage::WaylandYieldedFullscreen(yielded)).await;
+            let _ = tx_wl.send(AppMessage::LinuxPipOutcome(outcome)).await;
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
     if opts.auto_pip {
         spawn_linux_pip_task(true, state.pip_corner_idx, player_pid, true, Some(tx.clone()));
     }
@@ -11438,7 +12947,9 @@ async fn start_playback(
                         &skip_ranges,
                     )
                     .await;
-                    if result.applied && (result.did_rewrite_file || result.offset_seconds.abs() >= 0.12) {
+                    if (result.applied && (result.did_rewrite_file || result.offset_seconds.abs() >= 0.12))
+                        || result.mismatched_episode
+                    {
                         let _ = tx_bg
                             .send(AppMessage::AutoSyncSubCompleted {
                                 anime_id,
@@ -11716,6 +13227,78 @@ async fn fetch_cover_bytes(
 }
 
 /// Spawn a worker task that fetches, full-quality scales, and pre-encodes Home card/banner protocols off the UI thread.
+/// Bounded 3-tier concurrency semaphores (matching Phaenna's viewport cover scheduler):
+/// - Focused: 4 fast lanes so selected hero/poster never waits behind background prefetch
+/// - Visible: 8 parallel lanes so all 6–12 visible cards populate within ~250ms
+/// - Congested: 3 lanes when Congested Wi-Fi / Ultra Saver is active
+fn focused_cover_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(4))
+}
+
+fn cover_worker_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(8))
+}
+
+fn trigger_viewport_cover_load(
+    anime: db::cache::Anime,
+    priority: state::CoverPriority,
+    congested: bool,
+    pool: sqlx::SqlitePool,
+    tx: tokio::sync::mpsc::Sender<AppMessage>,
+    picker: ratatui_image::picker::Picker,
+) {
+    let anime_id = anime.id;
+    tokio::spawn(async move {
+        let sem = if priority == state::CoverPriority::Focused {
+            focused_cover_semaphore()
+        } else if congested {
+            congested_cover_semaphore()
+        } else {
+            cover_worker_semaphore()
+        };
+        let Ok(_permit) = sem.acquire().await else {
+            let _ = tx.send(AppMessage::PreloadCoverFailed { gen: None, anime_id }).await;
+            return;
+        };
+        let Some(bytes) = fetch_cover_bytes(&anime, &pool).await else {
+            let _ = tx.send(AppMessage::PreloadCoverFailed { gen: None, anime_id }).await;
+            return;
+        };
+        let encoded = tokio::task::spawn_blocking(move || {
+            let img = image::load_from_memory(&bytes).ok()?;
+            let card_img = prepare_card_cover_with_font(img.clone(), picker.font_size);
+            let card_area = home_card_preencode_area();
+            let mut card_proto = build_stateful_protocol(picker, card_img.clone());
+            let mut banner_proto = build_stateful_protocol(picker, card_img);
+            let resize_mode = hd_resize_mode();
+            card_proto.resize_encode(&resize_mode, picker.background_color, card_area);
+            banner_proto.resize_encode(&resize_mode, picker.background_color, card_area);
+            Some((card_proto, banner_proto, img))
+        })
+        .await
+        .ok()
+        .flatten();
+        match encoded {
+            Some((card_proto, banner_proto, raw_img)) => {
+                let _ = tx
+                    .send(AppMessage::PreloadCoverReady {
+                        gen: None,
+                        anime_id,
+                        card_proto,
+                        banner_proto,
+                        raw_img,
+                    })
+                    .await;
+            }
+            None => {
+                let _ = tx.send(AppMessage::PreloadCoverFailed { gen: None, anime_id }).await;
+            }
+        }
+    });
+}
+
 fn trigger_home_cover_preload(
     anime: db::cache::Anime,
     pool: sqlx::SqlitePool,
@@ -11725,6 +13308,10 @@ fn trigger_home_cover_preload(
 ) {
     let anime_id = anime.id;
     tokio::spawn(async move {
+        let Ok(_permit) = cover_worker_semaphore().acquire().await else {
+            let _ = tx.send(AppMessage::PreloadCoverFailed { gen, anime_id }).await;
+            return;
+        };
         let Some(bytes) = fetch_cover_bytes(&anime, &pool).await else {
             let _ = tx.send(AppMessage::PreloadCoverFailed { gen, anime_id }).await;
             return;
@@ -11771,6 +13358,10 @@ fn trigger_cover_download(
     tx:    tokio::sync::mpsc::Sender<AppMessage>,
 ) {
     tokio::spawn(async move {
+        let Ok(_permit) = cover_worker_semaphore().acquire().await else {
+            let _ = tx.send(AppMessage::CoverFailed(anime.id)).await;
+            return;
+        };
         match download_cover_image(&anime, &pool).await {
             Some(img) => { let _ = tx.send(AppMessage::CoverReady(anime.id, img)).await; }
             None      => { let _ = tx.send(AppMessage::CoverFailed(anime.id)).await; }
@@ -12177,11 +13768,11 @@ mod tests {
 
     #[test]
     fn test_prepare_card_cover_portrait() {
-        // Typical AniList portrait cover dimensions (230x345) -> 16x11 cells @ (12, 24) => 1152x1584
+        // Typical AniList portrait cover dimensions (230x345) -> 16x11 cells @ (12, 24) => 2x HiDPI 384x528
         let img = image::DynamicImage::new_rgb8(230, 345);
         let prepared = prepare_card_cover(img);
-        assert_eq!(prepared.width(), 1152);
-        assert_eq!(prepared.height(), 1584);
+        assert_eq!(prepared.width(), 384);
+        assert_eq!(prepared.height(), 528);
     }
 
     #[test]
@@ -12202,11 +13793,11 @@ mod tests {
             }
         }
         let prepared = prepare_card_cover(image::DynamicImage::ImageRgba8(rgba));
-        assert_eq!(prepared.width(), 1152);
-        assert_eq!(prepared.height(), 1584);
-        // Center column (x=576) must still contain top red band and bottom blue band uncropped
-        let top_px = prepared.get_pixel(576, 10);
-        let bot_px = prepared.get_pixel(576, 1574);
+        assert_eq!(prepared.width(), 384);
+        assert_eq!(prepared.height(), 528);
+        // Center column (x=192) must still contain top red band and bottom blue band uncropped
+        let top_px = prepared.get_pixel(192, 6);
+        let bot_px = prepared.get_pixel(192, 522);
         assert!(top_px[0] > 180 && top_px[2] < 80, "top band was cropped: {:?}", top_px);
         assert!(bot_px[2] > 180 && bot_px[0] < 80, "bottom band was cropped: {:?}", bot_px);
     }
@@ -12216,8 +13807,8 @@ mod tests {
         // Landscape image
         let img = image::DynamicImage::new_rgb8(800, 400);
         let prepared = prepare_card_cover(img);
-        assert_eq!(prepared.width(), 1152);
-        assert_eq!(prepared.height(), 1584);
+        assert_eq!(prepared.width(), 384);
+        assert_eq!(prepared.height(), 528);
     }
 
     #[test]
@@ -12232,8 +13823,8 @@ mod tests {
     fn test_prepare_portrait_cover_dimensions() {
         let img = image::DynamicImage::new_rgb8(230, 345);
         let prepared = prepare_portrait_cover(img);
-        assert_eq!(prepared.width(), 1152);
-        assert_eq!(prepared.height(), 1728);
+        assert_eq!(prepared.width(), 384);
+        assert_eq!(prepared.height(), 576);
     }
 
     #[test]
@@ -12376,6 +13967,7 @@ mod tests {
             match msg {
                 AppMessage::PreloadCoverReady { gen, anime_id, card_proto, banner_proto, raw_img } => {
                     state.loading_covers.remove(&anime_id);
+                    state.failed_covers.remove(&anime_id);
                     state.cover_cache.entry(anime_id).or_insert(card_proto);
                     state.banner_cache.entry(anime_id).or_insert(banner_proto);
                     state.cover_raw_cache.entry(anime_id).or_insert(raw_img);
@@ -12408,19 +14000,28 @@ mod tests {
 
     #[test]
     fn test_parse_cli_profile_arg() {
-        assert_eq!(
-            parse_cli_profile_arg(&["--profile".into(), "Brother".into()]),
-            Some("Brother".to_string())
-        );
-        assert_eq!(
-            parse_cli_profile_arg(&["-p".into(), "alice".into()]),
-            Some("alice".to_string())
-        );
-        assert_eq!(
-            parse_cli_profile_arg(&["--profile=Sarah".into()]),
-            Some("Sarah".to_string())
-        );
-        assert_eq!(parse_cli_profile_arg(&[]), None);
+        let c1 = Cli::try_parse_from(["solus", "--profile", "Brother"]).unwrap();
+        assert_eq!(c1.profile.as_deref(), Some("Brother"));
+        let c2 = Cli::try_parse_from(["solus", "-p", "alice"]).unwrap();
+        assert_eq!(c2.profile.as_deref(), Some("alice"));
+        let c3 = Cli::try_parse_from(["solus", "--profile=Sarah", "--clear-cache", "--no-remote"]).unwrap();
+        assert_eq!(c3.profile.as_deref(), Some("Sarah"));
+        assert!(c3.clear_cache);
+        assert!(c3.no_remote);
+        let c4 = Cli::try_parse_from(["solus"]).unwrap();
+        assert_eq!(c4.profile, None);
+        let c5 = Cli::try_parse_from(["solus", "doctor"]).unwrap();
+        assert!(matches!(c5.command, Some(Commands::Doctor)));
+    }
+
+    #[test]
+    fn test_should_force_ghostty_kitty() {
+        assert!(should_force_ghostty_kitty(Some("ghostty"), Some("xterm-256color"), false, false, false));
+        assert!(should_force_ghostty_kitty(None, Some("xterm-ghostty"), false, false, false));
+        assert!(!should_force_ghostty_kitty(Some("ghostty"), None, true, false, false));
+        assert!(!should_force_ghostty_kitty(Some("ghostty"), None, false, true, false));
+        assert!(!should_force_ghostty_kitty(Some("ghostty"), None, false, false, true));
+        assert!(!should_force_ghostty_kitty(Some("WezTerm"), Some("xterm-256color"), false, false, false));
     }
 
     #[test]

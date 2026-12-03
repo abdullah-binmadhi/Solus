@@ -57,7 +57,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_focus))
-        .style(Style::default().bg(BG_MODAL));
+        ;
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -219,7 +219,7 @@ fn render_single_card(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_fg))
-        .style(Style::default().bg(card_bg));
+        ;
 
     let inner = block.inner(card_area);
     frame.render_widget(block, card_area);
@@ -304,7 +304,7 @@ fn render_input_form(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.accent))
-        .style(Style::default().bg(Color::Rgb(19, 21, 34)));
+        ;
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -320,8 +320,7 @@ fn render_input_form(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             chip,
             if active {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(theme.primary)
+                    .fg(theme.primary)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(FG_MUTED)

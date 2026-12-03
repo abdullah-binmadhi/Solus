@@ -11,11 +11,101 @@ use crate::services::platform::{detect_device_profile, detect_player_capabilitie
 use crate::services::shaders::mpv_mastering_kv_flags;
 use std::{
     env,
+    io::Write,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 use tokio::process::{Child, Command};
+
+/// Registry of Solus-owned player processes so closing the terminal (SIGHUP/SIGTERM)
+/// or exiting the app cleanly reaps mpv/ani-cli process trees without orphans.
+fn owned_player_procs() -> &'static Mutex<Vec<(u32, Option<String>)>> {
+    static PROCS: OnceLock<Mutex<Vec<(u32, Option<String>)>>> = OnceLock::new();
+    PROCS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn register_owned_player_process(pid: u32, sock_path: Option<String>) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut list) = owned_player_procs().lock() {
+        list.retain(|(existing, _)| *existing != pid);
+        list.push((pid, sock_path));
+    }
+}
+
+pub fn unregister_owned_player_process(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut list) = owned_player_procs().lock() {
+        list.retain(|(existing, _)| *existing != pid);
+    }
+}
+
+/// Gracefully quit (via mpv IPC) and terminate any still-running Solus-owned player process trees.
+pub fn terminate_owned_player_processes() {
+    let entries: Vec<(u32, Option<String>)> = match owned_player_procs().lock() {
+        Ok(mut list) => std::mem::take(&mut *list),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    };
+    if entries.is_empty() {
+        return;
+    }
+
+    let mut sent_ipc = false;
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        for (_, sock_opt) in &entries {
+            if let Some(sock) = sock_opt {
+                if let Ok(mut stream) = UnixStream::connect(sock) {
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(40)));
+                    if stream.write_all(b"{\"command\":[\"quit\"]}\n").is_ok() {
+                        sent_ipc = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if sent_ipc {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+
+    for (pid, sock_opt) in entries {
+        #[cfg(unix)]
+        {
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if let Some(sock) = sock_opt {
+                let _ = std::fs::remove_file(sock);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = sock_opt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
 
 /// Cross-platform availability of core extractor and `libmpv`-based playback engines.
 #[derive(Debug, Clone, Default)]
@@ -1372,7 +1462,11 @@ pub fn shared_mpv_kv_flags(
         "keep-open=no".to_string(),
         format!("referrer={ref_url}"),
         "input-terminal=no".to_string(),
+        "audio-stream-silence=yes".to_string(),
     ];
+    if opts.performance_mode != PerformanceMode::Eco {
+        global_kv.push("hr-seek=yes".to_string());
+    }
 
     if opts.auto_pip {
         global_kv.push("fullscreen=no".to_string());
@@ -1646,6 +1740,7 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
             }
             cmd.args(args);
 
+            #[allow(unused_mut)]
             let mut current_paths = match env::var_os("PATH") {
                 Some(val) => env::split_paths(&val).collect::<Vec<_>>(),
                 None => Vec::new(),
@@ -1672,12 +1767,16 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
             }
 
             configure_player_process_group(&mut cmd);
-            return cmd
+            let child = cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| AppError::Player(format!("Failed to spawn {}: {e}", effective_player.label())));
+                .map_err(|e| AppError::Player(format!("Failed to spawn {}: {e}", effective_player.label())))?;
+            if let Some(pid) = child.id() {
+                register_owned_player_process(pid, opts.ipc_socket.clone());
+            }
+            return Ok(child);
         }
     }
 

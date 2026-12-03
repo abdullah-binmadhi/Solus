@@ -19,6 +19,7 @@ use ratatui::{
 
 /// Render the centered Release Calendar sheet modal (`[c]`).
 pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
+    state.calendar_hitboxes.clear();
     let full = frame.area();
     let (pct_x, pct_y) = if full.width >= 115 && full.height >= 34 {
         (94, 90)
@@ -53,8 +54,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
         .title(Span::styled(
             title_badge,
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
+                .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         ));
     let inner = outer.inner(area);
@@ -104,6 +104,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
         tracked_week_count,
         movies_week_count,
         &theme,
+        &mut state.calendar_hitboxes,
     );
 
     let (buckets, day_has_tracked) = build_week_buckets(
@@ -126,6 +127,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
         &buckets,
         &day_has_tracked,
         &theme,
+        &mut state.calendar_hitboxes,
     );
 
     // ── MAIN SPLIT STAGE ───────────────────────────────────────────────────────
@@ -179,6 +181,13 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
             );
 
             if let Some(selected) = day_entries.get(safe_cursor) {
+                state.queue_cover_if_needed(selected.anime(), crate::state::CoverPriority::Focused);
+                for entry in day_entries.iter().take(6) {
+                    state.queue_cover_if_needed(entry.anime(), crate::state::CoverPriority::Visible);
+                }
+                state
+                    .calendar_hitboxes
+                    .push((cols[1], crate::state::CalendarHit::OpenDetail));
                 render_inspector_pane(
                     frame,
                     cols[1],
@@ -196,6 +205,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn render_top_controls(
     frame: &mut Frame,
     area: Rect,
@@ -207,6 +217,7 @@ fn render_top_controls(
     tracked_count: usize,
     movies_count: usize,
     theme: &crate::ui::theme::ThemePalette,
+    cal_hitboxes: &mut Vec<(Rect, crate::state::CalendarHit)>,
 ) {
     let w = area.width as usize;
     let (nav_left, nav_right, filter_prefix, pill_all, pill_trk, pill_mov) = if w >= 122 {
@@ -260,10 +271,24 @@ fn render_top_controls(
         + 1
         + pill_mov.chars().count();
 
+    let nav_left_w = nav_left.chars().count() as u16;
+    let nav_right_w = nav_right.chars().count() as u16;
+    let range_w = range_span_text.chars().count() as u16;
+    let week_w = week_span_text.chars().count() as u16;
+    cal_hitboxes.push((
+        Rect::new(area.x, area.y, nav_left_w, 1),
+        crate::state::CalendarHit::PrevWeek,
+    ));
+    let right_btn_x = area.x.saturating_add(nav_left_w + 1 + range_w + week_w + 1);
+    cal_hitboxes.push((
+        Rect::new(right_btn_x, area.y, nav_right_w, 1),
+        crate::state::CalendarHit::NextWeek,
+    ));
+
     let mut top_spans = vec![
         Span::styled(
             nav_left,
-            Style::default().fg(Color::Black).bg(theme.secondary).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
         Span::styled(
@@ -272,12 +297,12 @@ fn render_top_controls(
         ),
         Span::styled(
             week_span_text,
-            Style::default().fg(Color::Black).bg(week_badge_bg).add_modifier(Modifier::BOLD),
+            Style::default().fg(week_badge_bg).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
         Span::styled(
             nav_right,
-            Style::default().fg(Color::Black).bg(theme.secondary).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
         ),
     ];
 
@@ -287,6 +312,18 @@ fn render_top_controls(
     } else {
         top_spans.push(Span::raw(" "));
     }
+    let filter_x = area
+        .x
+        .saturating_add((left_w + gap.max(1) + filter_prefix.chars().count()) as u16);
+    let filter_total_w = (pill_all.chars().count()
+        + 1
+        + pill_trk.chars().count()
+        + 1
+        + pill_mov.chars().count()) as u16;
+    cal_hitboxes.push((
+        Rect::new(filter_x, area.y, filter_total_w, 1),
+        crate::state::CalendarHit::ToggleTrackedOnly,
+    ));
 
     top_spans.push(Span::styled(filter_prefix, Style::default().fg(theme.text_dim)));
     let pills = [
@@ -300,9 +337,9 @@ fn render_top_controls(
         }
         let active = filter == kind;
         let style = if active {
-            Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.text_dim).bg(Color::Rgb(34, 34, 50))
+            Style::default().fg(theme.text_dim)
         };
         top_spans.push(Span::styled(text, style));
     }
@@ -325,6 +362,7 @@ fn render_day_ribbon(
     buckets: &[Vec<CalendarDayEntry>; 7],
     day_has_tracked: &[bool; 7],
     theme: &crate::ui::theme::ThemePalette,
+    cal_hitboxes: &mut Vec<(Rect, crate::state::CalendarHit)>,
 ) {
     let day_cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -332,6 +370,7 @@ fn render_day_ribbon(
         .split(area);
 
     for i in 0..7 {
+        cal_hitboxes.push((day_cols[i], crate::state::CalendarHit::DayTab(i)));
         let meta = &bounds.days[i];
         let is_selected = i == selected_idx;
         let is_today = is_current_week && i == today_idx;
@@ -370,7 +409,7 @@ fn render_day_ribbon(
         };
 
         let dot_fg = if is_selected {
-            Color::Black
+            Color::White
         } else {
             Color::Rgb(80, 250, 123)
         };
@@ -380,7 +419,7 @@ fn render_day_ribbon(
             spans.push(Span::styled(
                 "● ",
                 if is_selected {
-                    Style::default().fg(dot_fg).bg(theme.primary).add_modifier(Modifier::BOLD)
+                    Style::default().fg(dot_fg).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(dot_fg)
                 },
@@ -389,8 +428,7 @@ fn render_day_ribbon(
 
         let text_style = if is_selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
+                .fg(theme.primary)
                 .add_modifier(Modifier::BOLD)
         } else if is_today {
             Style::default()
@@ -405,7 +443,7 @@ fn render_day_ribbon(
         let p = Paragraph::new(line)
             .alignment(Alignment::Center)
             .style(if is_selected {
-                Style::default().bg(theme.primary)
+                Style::default()
             } else {
                 Style::default()
             });
@@ -539,13 +577,13 @@ fn render_timeline_pane(
         };
 
         let status_style = if entry.is_watched_episode {
-            Style::default().fg(Color::Black).bg(emerald).add_modifier(Modifier::BOLD)
+            Style::default().fg(emerald).add_modifier(Modifier::BOLD)
         } else if has_aired {
-            Style::default().fg(Color::Black).bg(theme.secondary).add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)
         } else if focused {
-            Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.accent).bg(Color::Rgb(34, 34, 52)).add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
         };
 
         let ep_badge = if entry.release.is_movie_premiere || anime.format.as_deref() == Some("MOVIE") {
@@ -586,7 +624,7 @@ fn render_timeline_pane(
         // Word-wrap title onto up to 2 full-width lines cleanly (never truncating mid-word!)
         let wrapped = wrap_title_lines(anime.display_title(), title_width);
         let title_style = if focused {
-            Style::default().fg(Color::White).bg(row_hl_bg).add_modifier(Modifier::BOLD)
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
         };
@@ -595,12 +633,12 @@ fn render_timeline_pane(
             let mut spans = vec![
                 Span::styled(
                     "  ",
-                    if focused { Style::default().bg(row_hl_bg) } else { Style::default() },
+                    if focused { Style::default() } else { Style::default() },
                 ),
                 Span::styled(tline, title_style),
             ];
             if focused && pad > 0 {
-                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_hl_bg)));
+                spans.push(Span::styled(" ".repeat(pad), Style::default()));
             }
             item_lines.push(Line::from(spans));
         }
@@ -766,13 +804,13 @@ fn render_inspector_pane(
     };
 
     let status_style = if entry.is_watched_episode || has_aired {
-        Style::default().fg(Color::Black).bg(emerald).add_modifier(Modifier::BOLD)
+        Style::default().fg(emerald).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
     };
 
     let mut badge_spans = vec![
-        Span::styled(ep_badge, Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
+        Span::styled(ep_badge, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
         Span::styled(status_badge, status_style),
     ];
@@ -780,7 +818,7 @@ fn render_inspector_pane(
         badge_spans.push(Span::raw(" "));
         badge_spans.push(Span::styled(
             format!("  {:.1} ", sc as f32 / 10.0),
-            Style::default().fg(Color::Black).bg(theme.secondary).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
         ));
     }
 

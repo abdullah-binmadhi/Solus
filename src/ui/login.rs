@@ -81,25 +81,25 @@ fn format_last_sync(ts: Option<i64>) -> String {
 }
 
 /// Render the `[L]` Connected Trackers & Sync Hub modal.
-pub fn render_overlay(frame: &mut Frame, state: &AppState, cfg: &Config) {
+pub fn render_overlay(frame: &mut Frame, state: &mut AppState, cfg: &Config) {
+    state.login_hitboxes.clear();
     let area = frame.area();
     let theme = state.theme();
     let (pct_x, pct_y) = modal_pct(area);
     let modal = centered_rect(pct_x, pct_y, area);
 
     frame.render_widget(Clear, modal);
-    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), modal);
+    frame.render_widget(Block::default(), modal);
 
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary))
-        .style(Style::default().bg(BG_DARK))
+        
         .title(Span::styled(
             " ✦ CONNECTED TRACKERS & SYNC HUB ",
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
+                .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
@@ -174,7 +174,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState, cfg: &Config) {
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
         ]))
-        .style(Style::default().bg(HEADER_BG))
+        
         .wrap(Wrap { trim: true });
         frame.render_widget(status_block, chunks[3]);
     }
@@ -191,7 +191,7 @@ fn status_chip_text(state: &AppState) -> String {
     }
 }
 
-fn render_tab_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &ThemePalette) {
+fn render_tab_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &ThemePalette) {
     let conflict_cnt = state
         .merge_report
         .as_ref()
@@ -211,17 +211,22 @@ fn render_tab_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     ];
 
     let mut spans = vec![Span::raw(" ")];
+    let mut cur_x = area.x.saturating_add(1);
     for (idx, label) in tabs {
+        let w = label.chars().count() as u16;
+        state
+            .login_hitboxes
+            .push((Rect::new(cur_x, area.y, w, 1), crate::state::LoginHit::Tab(idx)));
+        cur_x = cur_x.saturating_add(w + 2);
         let active = state.account_sync_tab == idx;
         let style = if active {
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.secondary)
+                .fg(theme.secondary)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
                 .fg(MUTED)
-                .bg(HEADER_BG)
+                
                 .add_modifier(Modifier::BOLD)
         };
         spans.push(Span::styled(label, style));
@@ -243,7 +248,7 @@ fn render_tab_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     let block = Block::default()
         .borders(Borders::BOTTOM)
         .border_style(Style::default().fg(theme.divider))
-        .style(Style::default().bg(BG_DARK));
+        ;
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
@@ -310,7 +315,7 @@ fn render_live_trackers_view(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_idle))
-        .style(Style::default().bg(CARD_BG))
+        
         .title(Span::styled(
             " ◈ UNIFIED LIBRARY TELEMETRY ",
             Style::default()
@@ -401,12 +406,12 @@ fn render_provider_card(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(CARD_BG))
+        
         .title(Span::styled(
             title_str,
             Style::default()
-                .fg(if focused { Color::Black } else { accent })
-                .bg(if focused { accent } else { CARD_BG })
+                .fg(if focused { Color::White } else { accent })
+                
                 .add_modifier(Modifier::BOLD),
         ));
 
@@ -556,7 +561,7 @@ fn render_merge_conflicts_view(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_idle))
-        .style(Style::default().bg(CARD_BG))
+        
         .title(Span::styled(
             " ⚖ RECONCILIATION STRATEGY & PARITY ",
             Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
@@ -604,7 +609,7 @@ fn render_merge_conflicts_view(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary))
-        .style(Style::default().bg(CARD_BG))
+        
         .title(Span::styled(
             " CROSS-TRACKER DIFF AUDIT ",
             Style::default()
@@ -714,7 +719,7 @@ fn render_merge_conflicts_view(
                     } else {
                         Color::Rgb(220, 224, 240)
                     })
-                    .bg(row_bg)
+                    
                     .add_modifier(if sel {
                         Modifier::BOLD
                     } else {
@@ -723,11 +728,11 @@ fn render_merge_conflicts_view(
             ),
             Span::styled(
                 format!("{:<14}", al_str),
-                Style::default().fg(CYAN).bg(row_bg),
+                Style::default().fg(CYAN),
             ),
             Span::styled(
                 format!("{:<14}", mal_str),
-                Style::default().fg(MAL_BLUE).bg(row_bg),
+                Style::default().fg(MAL_BLUE),
             ),
             Span::styled(
                 format!(
@@ -736,7 +741,7 @@ fn render_merge_conflicts_view(
                 ),
                 Style::default()
                     .fg(EMERALD)
-                    .bg(row_bg)
+                    
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
@@ -764,7 +769,7 @@ fn render_archives_vault_view(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary))
-        .style(Style::default().bg(CARD_BG))
+        
         .title(Span::styled(
             " IMPORT QUEUE (JSON & MAL .XML / .XML.GZ) ",
             Style::default()
@@ -822,12 +827,12 @@ fn render_archives_vault_view(
                     if sel { " ▶ " } else { "   " },
                     Style::default()
                         .fg(theme.primary)
-                        .bg(bg)
+                        
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("{:<9} ", tag),
-                    Style::default().fg(tag_col).bg(bg).add_modifier(Modifier::BOLD),
+                    Style::default().fg(tag_col).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     name,
@@ -837,7 +842,7 @@ fn render_archives_vault_view(
                         } else {
                             Color::Rgb(210, 214, 232)
                         })
-                        .bg(bg),
+                        ,
                 ),
             ]));
         }
@@ -858,7 +863,7 @@ fn render_archives_vault_view(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_idle))
-        .style(Style::default().bg(CARD_BG))
+        
         .title(Span::styled(
             " BACKUP VAULT & STATS ",
             Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
@@ -917,15 +922,14 @@ fn render_action_drawer(frame: &mut Frame, area: Rect, state: &AppState, _theme:
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(accent))
-            .style(Style::default().bg(HEADER_BG))
+            
             .title(Span::styled(
                 format!(
                     " ⟳ AWAITING {} BROWSER AUTHORIZATION ",
                     provider.display_name().to_uppercase()
                 ),
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(accent)
+                    .fg(accent)
                     .add_modifier(Modifier::BOLD),
             ));
         let inner = block.inner(area);
@@ -1007,12 +1011,11 @@ fn render_action_drawer(frame: &mut Frame, area: Rect, state: &AppState, _theme:
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent))
-        .style(Style::default().bg(HEADER_BG))
+        
         .title(Span::styled(
             title,
             Style::default()
-                .fg(Color::Black)
-                .bg(accent)
+                .fg(accent)
                 .add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
@@ -1101,7 +1104,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &ThemeP
 
     frame.render_widget(
         Paragraph::new(Line::from(spans))
-            .style(Style::default().bg(BG_DARK))
+            
             .wrap(Wrap { trim: true }),
         area,
     );
@@ -1123,7 +1126,7 @@ mod tests {
         let backend = TestBackend::new(124, 38);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| render_overlay(f, &state, &cfg))
+            .draw(|f| render_overlay(f, &mut state, &cfg))
             .expect("login overlay should render cleanly");
 
         let buf = terminal.backend().buffer();
@@ -1151,7 +1154,7 @@ mod tests {
             let backend = TestBackend::new(76, 24);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal
-                .draw(|f| render_overlay(f, &state, &cfg))
+                .draw(|f| render_overlay(f, &mut state, &cfg))
                 .expect("compact hub should render without panic");
         }
     }
@@ -1166,7 +1169,7 @@ mod tests {
         state.account_input_mode = AccountInputMode::MalPasswordLoginUsername;
         state.account_text_input = "my_mal_handle".to_string();
         let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
-        terminal.draw(|f| render_overlay(f, &state, &cfg)).unwrap();
+        terminal.draw(|f| render_overlay(f, &mut state, &cfg)).unwrap();
         let step1_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(step1_text.contains("STEP 1/2: USERNAME"));
         assert!(step1_text.contains("my_mal_handle"));
@@ -1176,7 +1179,7 @@ mod tests {
         state.pending_mal_login_username = "my_mal_handle".to_string();
         state.account_input_mode = AccountInputMode::MalPasswordLoginPassword;
         state.account_text_input = "SuperSecretPass99".to_string();
-        terminal.draw(|f| render_overlay(f, &state, &cfg)).unwrap();
+        terminal.draw(|f| render_overlay(f, &mut state, &cfg)).unwrap();
         let step2_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(step2_text.contains("STEP 2/2: PASSWORD FOR @my_mal_handle"));
         assert!(!step2_text.contains("SuperSecretPass99"));

@@ -71,12 +71,12 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     );
 
     let footer = Paragraph::new(Line::from(vec![
-        Span::styled(" Enter ", Style::default().fg(Color::Black).bg(Color::White)),
-        Span::raw(" Play  "),
-        Span::styled(" Esc ", Style::default().fg(Color::Black).bg(Color::Rgb(90, 90, 110))),
-        Span::raw(" Back  "),
-        Span::styled(" j/k ", Style::default().fg(Color::Black).bg(theme.primary)),
-        Span::raw(" Change query"),
+        Span::styled("[Enter]", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::styled(" Play   ", Style::default().fg(theme.text_dim)),
+        Span::styled("[Esc]", Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)),
+        Span::styled(" Back   ", Style::default().fg(theme.text_dim)),
+        Span::styled("[j/k]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+        Span::styled(" Change query", Style::default().fg(theme.text_dim)),
     ]))
     .block(
         Block::default()

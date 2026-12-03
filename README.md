@@ -1,33 +1,64 @@
-# Solus
+```text
+              .     *     .
+          \     \   |   /     /         ███████╗ ██████╗ ██╗     ██╗   ██╗███████╗
+        .   \  .-'‾‾‾‾‾'-.  /   .       ██╔════╝██╔═══██╗██║     ██║   ██║██╔════╝
+     ───────  /   ╭───╮   \  ───────    ███████╗██║   ██║██║     ██║   ██║███████╗
+              │   │ ✦ │   │             ╚════██║██║   ██║██║     ██║   ██║╚════██║
+     ───────  \   ╰───╯   /  ───────    ███████║╚██████╔╝███████╗╚██████╔╝███████║
+        '   /  '-._____.-'  \   '       ╚══════╝ ╚═════╝ ╚══════╝ ╚═════╝ ╚══════╝
+          /     /   |   \     \         ───────────────────────────────────────────
+              '     *     '             Fast, Ad-Free Terminal Anime Theatre · v2.0
+```
 
-**Solus is an anime theater for your terminal.** It makes it easy to discover anime, track episodes, save favorites, play video, and control playback from your phone or TV.
+**Solus** is a fast, lightweight anime theatre and AniList / MyAnimeList companion that runs right inside your terminal—with crisp cover art, sharper Anime4K video quality, verified always-in-sync subtitles, automatic intro & outro skipping, Sprout & Savage modes, and a fraction of the memory a web browser uses.
 
-No ads. No browser tabs. No extra setup screens.
+---
+
+## Demo
 
 https://github.com/user-attachments/assets/a7c6c35f-ac28-49ef-bb0f-fbfc72bc4177
 
-## What Solus includes
+---
 
-- Anime discovery and search
-- AniList watch history and watchlist sync
-- Episode streaming in `mpv`, `iina`, or `VLC`
-- Subtitle and dub audio options
-- Local mobile remote for playback and episode control
-- Smart TV casting
-- Watch queues and saved playlists
-- Download management
-- Anime4K upscaling and cover-adaptive colors
-- Release calendar and viewing statistics
-- Multiple user profiles
+## Solus vs. Anime Sites in a Web Browser
+
+| Feature | Anime Sites in a Browser | Solus v2.0 |
+| :--- | :--- | :--- |
+| **Memory (RAM) Usage** | Heavy (~900 MB – 2.5 GB+ per session) | Featherweight (~17 MB on launch) |
+| **App Size** | Full browser engine (500 MB – 1 GB+) | Tiny single app (~15 MB) |
+| **Browsing Speed** | Slow page reloads & heavy scripts | Instant startup & snappy scrolling |
+| **Video Quality** | Compressed, soft browser playback | Crisp `mpv` playback + real-time **Anime4K** upscaling |
+| **Ads & Popups** | Aggressive pop-unders, redirects & trackers | Zero ads, zero popups, zero tracking |
+| **Subtitles** | Out-of-sync or broken fan tracks | Verified, pre-synced languages—only working tracks appear |
+| **Intros, Outros & Fillers** | Manual scrubbing & surprise filler episodes | Automatic **AniSkip** OP/ED skip + Filler episode badges |
+| **Interface Modes** | Cluttered sidebars & noisy banners | **Sprout Mode** (chill & clean) or **Savage Mode** (full pro deck) |
+| **Offline Watching** | No built-in downloader | Fast **2-Step Offline Downloader** with live dual progress bars |
+| **Multilingual Display** | Broken Arabic & cramped international text | Proper right-to-left **Arabic** & clean global language support |
+| **Clutter & Distractions** | Banners, comment spam & heavy chrome | Pure-Ink transparent design—just your anime and crisp artwork |
+
+---
+
+## What You Get
+
+- **Two Ways to Watch (Sprout & Savage Modes):** Pick your vibe every time Solus opens—**Sprout Mode** gives you an airy poster gallery and simple menus for relaxed watching, while **Savage Mode** opens the full command deck with every pro playback control right in front of you. Switch anytime in Settings (`s`).
+- **Pure-Ink Design & Instant Cover Art:** Clean glowing frames, bold colored text, and transparent popups with zero heavy sticker clutter. Posters load automatically across your entire screen the moment they appear, and you can customize your **Poster Size** and **Home Rows** right in Settings.
+- **Verified, Always-In-Sync Subtitles:** Before listing any subtitle language on an episode, Solus checks that it actually works, matches the real language, and lines up cleanly with the episode's voices—no broken tracks, no wrong-episode mix-ups, and no manual fiddling.
+- **Sharper, Cinema-Grade Playback:** Watch anime in a dedicated `mpv` window with real-time **Anime4K** upscaling, smooth seeking with zero audio lag, automatic **AniSkip** intro/outro skipping, floating **Picture-in-Picture** windows, and clean fullscreen handoff.
+- **Upgraded Live Anime Search (`/`):** Explore trending and seasonal anime even before typing a letter. Filter by **Format** (TV/Movie/OVA), **Airing Status**, **Season**, **Sort**, or **Genre** chips, and flip between a visual **Poster Grid** and **Split Preview**.
+- **Click-Everything Mouse + Keyboard Freedom:** Click anime posters, calendar days, inline Settings dropdowns, episode tiles, and the top-right **Help `[?]`** shortcut guide—or fly effortlessly with full keyboard shortcuts.
+- **Fast, Clean 2-Step Offline Downloader (`Shift+D`):** Download single episodes, ranges, or all unwatched episodes at full speed in **MP4** or **MKV** with built-in or burned-in English subtitles. Track both **Stream Download** and **Processing** live on two progress bars while your movie folder stays spotless with only your finished episode.
+- **Handy Extras Built In:** Live **AniList + MyAnimeList** two-way syncing, **Tailored** recommendations, **Watch Queue & Playlists**, **7-Day Release Calendar**, **Taste Analytics**, **Mobile Phone QR Remote**, **Smart TV Casting**, multiple local profiles, and 1-click self-updates.
+
+---
 
 ## Installation & Updates
 
 ### macOS & Linux
 
 #### First-Time Install — Pick a Terminal *(Important)*
-> **Why this matters:** Standard built-in terminals make anime cover art, banners, and episode stills look blurry or pixelated. Installing **Ghostty** or **Kitty** gives you razor-sharp artwork, smooth scrolling, and clean transparent backgrounds.
+> **Why this matters:** Standard built-in terminals make anime posters and episode artwork look blurry or pixelated. Installing **Ghostty** or **Kitty** gives you razor-sharp artwork, smooth scrolling, and clean transparent backgrounds.
 
-Each command below installs your chosen terminal along with Solus and its playback tools (`mpv`, `ani-cli`, `ffmpeg`, `yt-dlp`) automatically.
+Each command below installs your chosen terminal along with Solus and its media player tools (`mpv`, `ffmpeg`, `yt-dlp`, `ani-cli`) automatically.
 
 **Option A — Install with Ghostty:**
 ```bash
@@ -39,29 +70,18 @@ curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/instal
 curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --terminal kitty
 ```
 
-#### Install / Update Solus *(Already Have a Terminal)*
-Installs or updates Solus and its playback tools without installing or touching a terminal:
+#### Update Solus *(Already Have a Terminal)*
+Installs or updates Solus and its media tools without reinstalling a terminal:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --no-terminal
 ```
-
-<details>
-<summary>Inspect the macOS / Linux installer before running</summary>
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh
-less install.sh
-bash install.sh --dry-run --no-terminal
-bash install.sh --no-terminal
-```
-</details>
 
 ---
 
 ### Windows 10 / 11 (PowerShell)
 
 #### First-Time Install — Pick a Terminal *(Important)*
-> **Why this matters:** The classic Windows Command Prompt cannot display sharp anime cover art, banners, or episode thumbnails. Pick any of these three modern Windows terminals for crisp artwork and smooth performance:
+> **Why this matters:** The classic Windows Command Prompt cannot display sharp anime cover art or episode thumbnails. Pick any of these three modern Windows terminals for crisp artwork and smooth performance:
 > - **WezTerm** — Fast, GPU-powered, sharp artwork and rich customization.
 > - **Rio** — Ultra-fast modern terminal with crisp artwork (the closest Windows sibling to Ghostty/Kitty).
 > - **Windows Terminal** — Microsoft's modern terminal with built-in image support and zero setup friction.
@@ -81,102 +101,37 @@ bash install.sh --no-terminal
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -Terminal wt
 ```
 
-#### Install / Update Solus *(Already Have a Terminal)*
-Installs or updates Solus and its playback tools without touching your terminal:
+#### Update Solus *(Already Have a Terminal)*
+Installs or updates Solus and its media tools without touching your terminal:
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -NoTerminal
 ```
 
-<details>
-<summary>Inspect the Windows installer before running</summary>
+---
 
-```powershell
-irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1 -OutFile install.ps1
-notepad install.ps1
-.\install.ps1 -DryRun -NoTerminal
-.\install.ps1 -NoTerminal
-```
-</details>
+### Raspberry Pi / Linux ARM64
+Dedicated low-RAM 64-bit ARM setup scripts are available in [docs/raspberry-pi.md](docs/raspberry-pi.md).
 
 ---
 
-### Raspberry Pi and uConsole
-
-Raspberry Pi support is available for 64-bit ARM Linux systems.
-
-Preview the installation:
-
-```bash
-bash scripts/raspberry-pi/install.sh --dry-run
-```
-
-Choose Foot, Kitty, or keep your current terminal:
-
-```bash
-bash scripts/raspberry-pi/install.sh --terminal foot
-bash scripts/raspberry-pi/install.sh --terminal kitty
-bash scripts/raspberry-pi/install.sh --terminal keep
-```
-
-See the [Raspberry Pi guide](docs/raspberry-pi.md) for requirements, USB downloads, and maintenance commands.
-
-## Run Solus
-
-Open your installed terminal (**Ghostty**, **Kitty**, **WezTerm**, **Rio**, **Windows Terminal**, or **Foot** on Raspberry Pi), then run:
+### Getting Started
+Open your installed terminal (**Ghostty**, **Kitty**, **WezTerm**, **Rio**, or **Windows Terminal**) and run:
 
 ```bash
 solus
 ```
 
-Use a large or full-screen terminal for the best experience.
+Handy CLI commands:
+```bash
+solus --version          # Show Solus version
+solus doctor             # Check mpv, ffmpeg & graphics setup
+solus remote --port 8485 # Launch standalone phone remote server
+solus --profile Alice    # Open directly into a local profile
+```
 
-## Basic controls
+Press **`?`** (or click **`Help [?]`**) anytime inside Solus to view the interactive shortcut guide.
 
-| Key | Action |
-| --- | --- |
-| `j` / `k` or arrows | Move through results |
-| `h` / `l` or arrows | Move between cards |
-| `Enter` | Open or play the selected item |
-| `+` | Add or remove from watchlist |
-| `d` | Change audio mode |
-| `o` | Change video quality or subtitles |
-| `Q` | Open the watch queue and playlists |
-| `m` | Open the mobile remote QR code |
-| `c` | Open calendar or TV casting |
-| `s` | Open settings |
-| `Esc` / `q` | Go back or quit |
+---
 
-Press `?` inside Solus for the full keyboard guide.
-
-## AniList
-
-Connect AniList from the login option in Solus to sync your history and watchlist. Solus can also be used without an account.
-
-## Data and settings
-
-Solus stores its settings and data locally:
-
-- macOS: `~/Library/Application Support/solus`
-- Linux: `~/.config/solus`
-- Windows: `%APPDATA%\solus`
-
-You normally do not need to edit these files directly.
-
-## Requirements
-
-- An image-capable terminal
-- `mpv` for the recommended playback experience
-- Internet access
-- A 64-bit operating system for Raspberry Pi support
-
-## Learn more
-
-- [Raspberry Pi installation guide](docs/raspberry-pi.md)
-- [Release checklist](RELEASE-CHECKLIST.md)
-- [License](LICENSE)
-
-## Credits
-
-Solus is open source under the [MIT License](LICENSE).
-
-It uses AniList, ani-cli, mpv, Ratatui, and other open-source projects.
+## License
+Open source under the [MIT License](LICENSE).

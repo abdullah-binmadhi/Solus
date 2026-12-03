@@ -662,6 +662,12 @@ struct ConfigFile {
     pub deband_mode: DebandMode,
     #[serde(default, deserialize_with = "de_lossy_motion")]
     pub motion_mode: MotionMode,
+    #[serde(default)]
+    pub ui_mode: UiMode,
+    #[serde(default)]
+    pub poster_size: PosterSize,
+    #[serde(default)]
+    pub home_rows: HomeRows,
 }
 
 impl From<Config> for ConfigFile {
@@ -693,6 +699,9 @@ impl From<Config> for ConfigFile {
             performance_mode: c.performance_mode,
             deband_mode: c.deband_mode,
             motion_mode: c.motion_mode,
+            ui_mode: c.ui_mode,
+            poster_size: c.poster_size,
+            home_rows: c.home_rows,
         }
     }
 }
@@ -726,7 +735,128 @@ impl From<ConfigFile> for Config {
             performance_mode: f.performance_mode,
             deband_mode: f.deband_mode,
             motion_mode: f.motion_mode,
+            ui_mode: f.ui_mode,
+            poster_size: f.poster_size,
+            home_rows: f.home_rows,
         }
+    }
+}
+
+/// User-selectable interface complexity mode (`Sprout` = clean beginner presets, `Savage` = full power-user hub).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiMode {
+    #[default]
+    #[serde(alias = "lite", alias = "simple")]
+    Sprout,
+    #[serde(alias = "pro", alias = "advanced")]
+    Savage,
+}
+
+impl UiMode {
+    pub fn is_lite(self) -> bool {
+        matches!(self, Self::Sprout)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sprout => "Sprout",
+            Self::Savage => "Savage",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Sprout => Self::Savage,
+            Self::Savage => Self::Sprout,
+        }
+    }
+}
+
+/// User-selectable thumbnail card sizing preset on the Home screen (both Sprout & Savage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PosterSize {
+    #[default]
+    Auto,
+    Compact,
+    Standard,
+    Large,
+}
+
+impl PosterSize {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Compact, Self::Standard, Self::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Compact => "Compact",
+            Self::Standard => "Standard",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn from_idx(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::Auto)
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let cur = self.index();
+        let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+        Self::ALL[next]
+    }
+}
+
+/// User-selectable number of visible Home shelf/gallery rows (both Sprout & Savage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeRows {
+    #[default]
+    Auto,
+    One,
+    Two,
+    Three,
+}
+
+impl HomeRows {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::One, Self::Two, Self::Three];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::One => "1 Row",
+            Self::Two => "2 Rows",
+            Self::Three => "3 Rows",
+        }
+    }
+
+    pub fn count(self) -> Option<usize> {
+        match self {
+            Self::Auto => None,
+            Self::One => Some(1),
+            Self::Two => Some(2),
+            Self::Three => Some(3),
+        }
+    }
+
+    pub fn from_idx(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::Auto)
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let cur = self.index();
+        let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+        Self::ALL[next]
     }
 }
 
@@ -787,6 +917,15 @@ pub struct Config {
     /// 24fps anime camera panning cadence & temporal interpolation mode
     #[serde(default)]
     pub motion_mode: MotionMode,
+    /// Interface complexity mode (Sprout = clean presets, Savage = full power controls)
+    #[serde(default)]
+    pub ui_mode: UiMode,
+    /// Home thumbnail poster sizing preset (Auto, Compact, Standard, Large)
+    #[serde(default)]
+    pub poster_size: PosterSize,
+    /// Number of visible Home rows/shelves (Auto, 1 Row, 2 Rows, 3 Rows)
+    #[serde(default)]
+    pub home_rows: HomeRows,
 }
 
 impl Default for Config {
@@ -815,6 +954,9 @@ impl Default for Config {
             performance_mode: PerformanceMode::default(),
             deband_mode:      DebandMode::default(),
             motion_mode:      MotionMode::default(),
+            ui_mode:          UiMode::default(),
+            poster_size:      PosterSize::default(),
+            home_rows:        HomeRows::default(),
         }
     }
 }
@@ -1609,9 +1751,15 @@ mod tests {
             performance_mode: PerformanceMode::Reference4K,
             deband_mode:      DebandMode::Strong,
             motion_mode:      MotionMode::Cadence,
+            ui_mode:          UiMode::Savage,
+            poster_size:      PosterSize::Large,
+            home_rows:        HomeRows::Two,
         };
         let serialized   = toml::to_string_pretty(&original).unwrap();
         let deserialized: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(deserialized.ui_mode,          UiMode::Savage);
+        assert_eq!(deserialized.poster_size,      PosterSize::Large);
+        assert_eq!(deserialized.home_rows,        HomeRows::Two);
 
         assert_eq!(deserialized.quality,          Quality::P720);
         assert_eq!(deserialized.audio_mode,       AudioMode::Dub);

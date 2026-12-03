@@ -59,14 +59,48 @@ pub struct LastSeenBuild {
     pub pending_whats_new: Vec<String>,
     #[serde(default)]
     pub updated_to_label: Option<String>,
+    #[serde(default)]
+    pub pending_welcome: bool,
+    #[serde(default)]
+    pub last_seen_notes_hash: String,
+}
+
+/// Deterministic FNV-1a hash of the curated built-in release notes so upgrading to a new release
+/// with refreshed notes reliably triggers the one-time Post-Update welcome modal.
+pub fn current_release_notes_hash() -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for line in BUILTIN_CURRENT_RELEASE_NOTES {
+        for &b in line.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= b'\n' as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[NEW] Batch Queue 'No Subtitles' Option & Bulk Queue Toggle (Special thanks to Yawnos for suggesting this!): You can now batch-add episodes with subtitles turned off—no more editing queued episodes one by one. How to use: Press 'E' on any anime's Detail screen to open the Batch Queue menu, press 'l' to select [No Subtitles] (or press 'Tab' to switch to DUB, which now auto-defaults to No Subtitles), then press 'Enter' to queue. Already queued episodes? Open Watch Queue ('Q') and press 'N' (or right-click any queued item) to toggle subtitles Off/English for the entire queue at once.",
-    "[NEW] Right-Click Context Menus with Keybind Parity: Right-click any anime card on Home, episode on Detail, item in Watch Queue or Saved Playlists, Search result, or Release Calendar entry to play, enqueue, manage playlists, download, or toggle watchlist. How to use: Right-click any item (or press '.' to open via keyboard); every option shows its matching shortcut inline.",
-    "[IMPROVED] Transparent Settings & Update Overlays: Removed the solid dark backgrounds from Control Hub v2 ('s') and Update/What's New modals so your terminal transparency and wallpaper shine cleanly through every panel. How to use: Press 's' anywhere in Solus to open the transparent Control Hub.",
-    "[IMPROVED] Rate-Limit-Free Auto-Updater, Linux ARM64 Builds & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first, now includes prebuilt Linux ARM64 binaries, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.",
-    "[FIXED] Orphan-Free Process Cleanup & Instant-EOF Circuit Breaker: Bounded background yt-dlp/ffmpeg workers with concurrency limits and kill-on-drop, isolated mpv/ani-cli in Unix process groups with full tree-kill on stop, and added a 3-strike instant-EOF circuit breaker so broken streams never spin through your Watch Queue. How to use: Works automatically in the background for cleaner CPU/RAM usage and safer auto-advance.",
+    "[SECTION] A Brand-New Look & Two Ways to Watch",
+    "[NEW] Sprout & Savage Modes: Pick your favorite vibe every time Solus opens. Sprout Mode gives you a clean, airy poster gallery with simple menus for relaxed watching, while Savage Mode unlocks the full command deck with every pro control right in front of you. How to use: Choose Sprout or Savage on launch, or switch anytime in Settings ('s').",
+    "[NEW] Clean Pure-Ink Design & Redesigned Anime Pages: Heavy colored boxes are gone across the entire app, replaced by crisp glowing frames, bold colored text, and clean transparent popups. Every anime page now has its own dedicated look for Sprout (big cinema poster + tidy episode grid) and Savage (pro split view), plus a pop-up story box so nothing feels cramped. How to use: Open any anime and press 'i' anytime to read the full story.",
+    "[IMPROVED] Instant Cover Art & Custom Home Layout: Posters now load automatically across your entire screen the moment they appear—no more waiting until you highlight a show. You can also choose your favorite poster size and how many rows show up on Home. How to use: Open Settings ('s') -> Appearance to adjust Poster Size and Home Rows.",
+    "[SECTION] Smarter Discovery & Effortless Controls",
+    "[NEW] Upgraded Live Anime Search: Explore trending and seasonal anime before you even start typing. Filter by TV/Movie/OVA, Airing Status, Season, Sort order, or Genre tags, and flip between a visual Poster Grid or a Split Preview. How to use: Press '/' anywhere, click any filter pill, or press 'Tab' to switch views.",
+    "[NEW] Click-Everything Mouse Support & Interactive Shortcut Guide: Click tabs, dropdown menus, calendar days, posters, and quick-action buttons anywhere—or keep flying with your keyboard. The crowded bottom bar is gone, replaced by a sleek 'Help [?]' button in the top-right corner that opens a scrollable Shortcut Guide. How to use: Click 'Help [?]' or press '?' anytime, and use your scroll wheel in popups.",
+    "[SECTION] Reliable Subtitles & Faster Offline Downloads",
+    "[NEW] Verified, Always-In-Sync Subtitles: Solus now checks every subtitle language before showing it to you—confirming it works, matches the real language, and lines up cleanly with the episode's voices. No broken tracks, no wrong-episode mix-ups, and no guesswork. How to use: Open any episode and pick any listed language knowing it is ready to watch right away.",
+    "[IMPROVED] Proper Arabic & Global Language Display: Right-to-left languages like Arabic now display properly connected and in the right reading direction across menus, subtitles, and downloads. How to use: Works automatically everywhere.",
+    "[NEW] Fast, Clean 2-Step Offline Downloader: Save episodes for offline watching at full speed with a simple 2-step popup—pick your episodes, quality, MP4 or MKV, Sub or Dub audio, and how you want English subtitles saved (instant built-in track, burned into the video, separate file, or off). Watch both Download and Processing live on two separate progress bars, while your movie folder stays spotless with just your finished episode. How to use: Press 'Shift+D' on any anime page to start downloading.",
+    "[SECTION] Faster, Lighter & Smoother Everywhere",
+    "[IMPROVED] Way Faster Startup & Lighter Memory: Solus opens quicker, scrolls smoother, uses a fraction of the memory, and keeps artwork razor-sharp across macOS, Linux, and Windows terminals. How to use: Enjoy it automatically from the moment you launch!",
+    "[FIXED] Everyday Polish & Bug Fixes: Fixed right-clicking empty space accidentally closing Solus, tightened every Settings dropdown menu so options fit neatly, smoothed audio after skipping forward or back, and made fullscreen playback transition cleanly without stray windows. How to use: Press 'u' anytime to revisit What's New & Community Shoutouts!",
+];
+
+pub const COMMUNITY_SHOUTOUTS: &[(&str, &str)] = &[
+    ("Yawnos", "Suggested the Batch Queue 'No Subtitles' option, smart DUB subtitle defaults, and bulk Watch Queue subtitle toggle."),
+    ("@AleReb", "Contributed early improvements to Solus."),
+    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to push Solus to v2.0!"),
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -452,6 +486,30 @@ pub fn record_pending_post_update_welcome(info: &UpdateInfo) {
     }
 }
 
+/// Persist an unconditional pending Post-Update welcome flag right after binary swap completes,
+/// guaranteeing the next launch displays "What's New" even on silent/auto-install or immediate exit.
+pub fn record_pending_post_update_flag(target_version: &str) {
+    if let Some(path) = last_seen_build_path() {
+        let _ = record_pending_post_update_flag_at(&path, target_version);
+    }
+}
+
+pub fn record_pending_post_update_flag_at(path: &Path, target_version: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut state: LastSeenBuild = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    state.pending_welcome = true;
+    if !target_version.trim().is_empty() {
+        state.updated_to_label = Some(target_version.trim().to_string());
+    }
+    let json = serde_json::to_string_pretty(&state)?;
+    std::fs::write(path, json)
+}
+
 pub fn record_pending_post_update_welcome_at(path: &Path, info: &UpdateInfo) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -466,6 +524,8 @@ pub fn record_pending_post_update_welcome_at(path: &Path, info: &UpdateInfo) -> 
         last_seen_version: info.latest_version.clone(),
         pending_whats_new: notes,
         updated_to_label: Some(info.latest_version.clone()),
+        pending_welcome: true,
+        last_seen_notes_hash: current_release_notes_hash(),
     };
     let json = serde_json::to_string_pretty(&state)?;
     std::fs::write(path, json)
@@ -486,63 +546,75 @@ pub fn check_or_take_post_update_welcome_at(
     running_version: &str,
     running_sha: &str,
 ) -> Option<(String, Vec<String>)> {
+    let clean_running_ver = running_version.trim_start_matches(['v', 'V']);
     let running_label = if running_sha != "unknown" && !running_sha.is_empty() {
-        format!("v{} ({})", running_version.trim_start_matches(['v', 'V']), short_sha(running_sha))
+        format!("v{} ({})", clean_running_ver, short_sha(running_sha))
     } else {
-        format!("v{}", running_version.trim_start_matches(['v', 'V']))
+        format!("v{}", clean_running_ver)
     };
+    let notes_hash = current_release_notes_hash();
 
     let Ok(raw) = std::fs::read_to_string(path) else {
-        // First time creating last_seen_build.json: record current build without spamming first-run users.
+        // If `config.toml` already exists beside `last_seen_build.json`, this is an existing user
+        // upgrading from an older Solus install -> show the v2.0.0 welcome popup once!
+        let existing_user = path
+            .parent()
+            .is_some_and(|dir| dir.join("config.toml").is_file());
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let initial = LastSeenBuild {
             last_seen_sha: running_sha.to_string(),
-            last_seen_version: running_version.to_string(),
+            last_seen_version: clean_running_ver.to_string(),
             pending_whats_new: Vec::new(),
             updated_to_label: None,
+            pending_welcome: false,
+            last_seen_notes_hash: notes_hash,
         };
         if let Ok(json) = serde_json::to_string_pretty(&initial) {
             let _ = std::fs::write(path, json);
         }
-        return None;
+        return if existing_user {
+            Some((running_label, default_current_release_notes()))
+        } else {
+            None
+        };
     };
 
     let Ok(mut state) = serde_json::from_str::<LastSeenBuild>(&raw) else {
         return None;
     };
 
-    if !state.pending_whats_new.is_empty() {
-        let notes = std::mem::take(&mut state.pending_whats_new);
-        let label = state
-            .updated_to_label
-            .take()
-            .unwrap_or_else(|| running_label.clone());
-        state.last_seen_sha = running_sha.to_string();
-        state.last_seen_version = running_version.to_string();
-        if let Ok(json) = serde_json::to_string_pretty(&state) {
-            let _ = std::fs::write(path, json);
-        }
-        return Some((label, notes));
-    }
-
     let version_changed = !state.last_seen_version.is_empty()
-        && state.last_seen_version.trim_start_matches(['v', 'V'])
-            != running_version.trim_start_matches(['v', 'V']);
+        && state.last_seen_version.trim_start_matches(['v', 'V']) != clean_running_ver;
     let sha_changed = !state.last_seen_sha.is_empty()
         && state.last_seen_sha != "unknown"
         && running_sha != "unknown"
         && !state.last_seen_sha.eq_ignore_ascii_case(running_sha);
+    let notes_changed = state.last_seen_notes_hash != notes_hash;
 
-    if version_changed || sha_changed {
+    if state.pending_welcome || !state.pending_whats_new.is_empty() || version_changed || sha_changed || notes_changed {
+        let pending_notes = std::mem::take(&mut state.pending_whats_new);
+        let label = state
+            .updated_to_label
+            .take()
+            .unwrap_or_else(|| running_label.clone());
+        // Always prefer the newly launched binary's own curated release notes when upgrading versions
+        // or when release notes were updated; only use stored `pending_whats_new` for rolling same-ver commits
+        // that didn't change the built-in release notes.
+        let notes = if version_changed || notes_changed || pending_notes.is_empty() {
+            default_current_release_notes()
+        } else {
+            pending_notes
+        };
+        state.pending_welcome = false;
         state.last_seen_sha = running_sha.to_string();
-        state.last_seen_version = running_version.to_string();
-        state.updated_to_label = None;
+        state.last_seen_version = clean_running_ver.to_string();
+        state.last_seen_notes_hash = notes_hash;
         if let Ok(json) = serde_json::to_string_pretty(&state) {
             let _ = std::fs::write(path, json);
         }
-        return Some((running_label, default_current_release_notes()));
+        return Some((label, notes));
     }
 
     None
@@ -944,6 +1016,10 @@ pub async fn download_and_install_update(
         }
     }
 
+    // Persist pending welcome flag unconditionally on disk BEFORE notifying UI/exiting
+    // so the very next launch ALWAYS pops up the What's New modal!
+    record_pending_post_update_flag(target_version);
+
     let _ = tx.send(AppMessage::UpdateSuccess(target_version.to_string())).await;
     Ok(current_exe)
 }
@@ -1090,7 +1166,7 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
         assert!(check_or_take_post_update_welcome_at(&path, "1.0.7", "1111111").is_none());
         assert!(path.exists());
 
-        // Recording an update stores plain-English summary for next launch
+        // Recording an update stores pending welcome for next launch
         let info = UpdateInfo {
             current_version: "1.0.7".to_string(),
             latest_version: "v1.0.8".to_string(),
@@ -1108,21 +1184,32 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
 
         // Subsequent launch does not re-show the same popup
         assert!(check_or_take_post_update_welcome_at(&path, "1.0.8", "2222222").is_none());
+
+        // Silent/immediate exit flag (`record_pending_post_update_flag_at`) MUST pop up on next launch
+        record_pending_post_update_flag_at(&path, "v2.0.0").unwrap();
+        let (label2, notes2) = check_or_take_post_update_welcome_at(&path, "2.0.0", "3333333").unwrap();
+        assert_eq!(label2, "v2.0.0");
+        assert!(!notes2.is_empty());
+        assert!(check_or_take_post_update_welcome_at(&path, "2.0.0", "3333333").is_none());
     }
 
     #[test]
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
-        assert_eq!(notes.len(), 5);
-        assert!(notes.iter().any(|n| n.contains("Yawnos") && n.contains("No Subtitles") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Right-Click Context Menus") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Transparent Settings & Update Overlays") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Rate-Limit-Free Auto-Updater") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Orphan-Free Process Cleanup") && n.contains("How to use:")));
+        assert!(notes.len() >= 10, "v2.0.0 release notes should be rich and thorough");
+        assert!(notes.iter().any(|n| n.starts_with("[SECTION]")));
+        assert!(notes.iter().any(|n| n.contains("Sprout & Savage") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Live Anime Search") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Mouse Support") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("2-Step Offline Downloader") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Verified, Always-In-Sync Subtitles") && n.contains("How to use:")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
             assert!(!lower.contains("plain english"), "should not mention plain english: {n}");
             assert!(!lower.contains("jargon"), "should not mention jargon: {n}");
+            assert!(!lower.contains("lanczos"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("semaphore"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("sighup"), "should stay free of technical jargon: {n}");
         }
 
         let combined = simplify_release_notes(

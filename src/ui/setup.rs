@@ -81,7 +81,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState, cfg: &config::Config)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(BG_MODAL));
+        ;
 
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
@@ -153,7 +153,7 @@ fn render_status_banner(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if ready { COLOR_OK } else { COLOR_WARN }))
-        .style(Style::default().bg(BG_CARD));
+        ;
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -233,7 +233,7 @@ fn render_binary_matrix(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_idle))
-        .style(Style::default().bg(BG_CARD));
+        ;
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -322,9 +322,9 @@ fn push_binary_row(
     theme: &ThemePalette,
 ) {
     let (badge, badge_fg, badge_bg) = if is_selected && installed {
-        (" ● ACTIVE ", Color::Black, COLOR_OK)
+        (" ● ACTIVE ", Color::White, COLOR_OK)
     } else if is_selected && !installed {
-        (" ! MISSING ", Color::Black, COLOR_ERR)
+        (" ! MISSING ", Color::White, COLOR_ERR)
     } else if installed {
         (" ✓ READY ", COLOR_OK, BG_PILL)
     } else if required {
@@ -351,7 +351,7 @@ fn push_binary_row(
             badge,
             Style::default()
                 .fg(badge_fg)
-                .bg(badge_bg)
+                
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
@@ -381,7 +381,7 @@ fn render_pipeline_controls(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary))
-        .style(Style::default().bg(BG_CARD_ALT));
+        ;
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -406,13 +406,12 @@ fn render_pipeline_controls(
         let dot = if ok { "●" } else { "○" };
         let style = if active {
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
+                .fg(theme.primary)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
                 .fg(if ok { FG_PRIMARY } else { FG_MUTED })
-                .bg(BG_PILL)
+                
         };
         player_spans.push(Span::styled(format!(" {} {} ", dot, p.as_str()), style));
         player_spans.push(Span::raw(" "));
@@ -441,11 +440,10 @@ fn render_pipeline_controls(
         };
         let style = if active {
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.secondary)
+                .fg(theme.secondary)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(FG_MUTED).bg(BG_PILL)
+            Style::default().fg(FG_MUTED)
         };
         shader_spans.push(Span::styled(format!(" {} ", label), style));
         shader_spans.push(Span::raw(" "));
@@ -521,7 +519,7 @@ fn render_remediation_card(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_idle))
-        .style(Style::default().bg(BG_CARD));
+        ;
     let inner = block.inner(area);
     frame.render_widget(block, area);
 

@@ -158,17 +158,7 @@ pub fn compute_layout(area: Rect) -> PlaybackOptionsLayout {
 }
 
 fn clamp_label(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let prefix: String = text.chars().take(max_chars - 1).collect();
-    format!("{}…", prefix.trim_end())
+    crate::ui::bidi::truncate_to_width(text, max_chars)
 }
 
 /// Render the playback options overlay on top of the detail screen.
@@ -248,10 +238,9 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         Line::from(vec![
             Span::styled(" Player: ", Style::default().fg(theme.text_dim)),
             Span::styled(
-                player_badge,
+                format!("[{}]", player_badge.trim()),
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(theme.primary)
+                    .fg(theme.primary)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
@@ -259,10 +248,9 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
             Span::raw("   "),
             Span::styled("Audio: ", Style::default().fg(theme.text_dim)),
             Span::styled(
-                format!(" {} ", audio_label),
+                format!("[{}]", audio_label),
                 Style::default()
-                    .fg(if state.pending_dub { Color::Black } else { Color::White })
-                    .bg(if state.pending_dub { theme.secondary } else { theme.border_idle })
+                    .fg(if state.pending_dub { theme.secondary } else { Color::White })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
@@ -277,49 +265,43 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
             Span::raw("   "),
             Span::styled("Anime4K: ", Style::default().fg(theme.text_dim)),
             Span::styled(
-                format!(" {} ", state.anime4k_mode.as_str()),
+                format!("[{}]", state.anime4k_mode.as_str()),
                 Style::default()
-                    .fg(if state.anime4k_mode == crate::config::Anime4KMode::Ultra { Color::Black } else { Color::White })
-                    .bg(match state.anime4k_mode {
-                        crate::config::Anime4KMode::Off => theme.border_idle,
-                        crate::config::Anime4KMode::Balanced => Color::Rgb(40, 120, 180),
+                    .fg(match state.anime4k_mode {
+                        crate::config::Anime4KMode::Off => theme.text_dim,
+                        crate::config::Anime4KMode::Balanced => theme.secondary,
                         crate::config::Anime4KMode::Ultra => theme.primary,
                     })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(" ([u])", Style::default().fg(theme.text_dim)),
+            Span::styled("([u])", Style::default().fg(theme.text_dim)),
             Span::raw("   "),
             Span::styled("Delay: ", Style::default().fg(theme.text_dim)),
             {
                 let extreme_delay = state.subtitle_delay_ms.abs() > 15_000;
                 let text = if state.subtitle_delay_ms == 0 {
-                    " 0ms ".to_string()
+                    "[0ms]".to_string()
                 } else if extreme_delay {
-                    format!(" {:+}ms [0] ", state.subtitle_delay_ms)
+                    format!("[{:+}ms [0]]", state.subtitle_delay_ms)
                 } else {
-                    format!(" {:+}ms ", state.subtitle_delay_ms)
+                    format!("[{:+}ms]", state.subtitle_delay_ms)
                 };
-                let (fg, bg) = if state.subtitle_delay_ms == 0 {
-                    (Color::White, theme.border_idle)
+                let fg = if state.subtitle_delay_ms == 0 {
+                    theme.text_dim
                 } else if extreme_delay {
-                    (Color::Black, Color::Rgb(248, 189, 56))
+                    Color::Rgb(248, 189, 56)
                 } else {
-                    (Color::Black, theme.accent)
+                    theme.accent
                 };
-                Span::styled(text, Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD))
+                Span::styled(text, Style::default().fg(fg).add_modifier(Modifier::BOLD))
             },
         ]),
         {
-            let net_bg = match state.network_mode {
-                crate::config::NetworkMode::Normal => theme.border_idle,
+            let net_fg = match state.network_mode {
+                crate::config::NetworkMode::Normal => theme.primary,
                 crate::config::NetworkMode::CongestedWifi => Color::Rgb(245, 185, 66),
                 crate::config::NetworkMode::UltraSaver => Color::Rgb(80, 220, 145),
-            };
-            let net_fg = if state.network_mode.is_congested() {
-                Color::Black
-            } else {
-                Color::White
             };
             let cap_desc = match state.network_mode {
                 crate::config::NetworkMode::Normal => "Uncapped · 45s buf · Auto-ABR",
@@ -327,20 +309,19 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
                 crate::config::NetworkMode::UltraSaver => "<=480p30 · 180s Disk · Low Bandwidth",
             };
             let pip_on = state.live_playback.pip_mode || state.auto_pip;
-            let pip_pill = if pip_on { "[PiP:ON] " } else { "[PiP:OFF]" };
-            let autofs_pill = if state.auto_fullscreen { "[AutoFS:ON] " } else { "[AutoFS:OFF]" };
+            let pip_pill = if pip_on { "[PiP:ON]" } else { "[PiP:OFF]" };
+            let autofs_pill = if state.auto_fullscreen { "[AutoFS:ON]" } else { "[AutoFS:OFF]" };
             let mut row3 = vec![
                 Span::styled(" Network: ", Style::default().fg(theme.text_dim)),
                 Span::styled(
-                    format!(" {} ", state.network_mode.short_tag()),
-                    Style::default().fg(net_fg).bg(net_bg).add_modifier(Modifier::BOLD),
+                    format!("[{}]", state.network_mode.short_tag()),
+                    Style::default().fg(net_fg).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" [n] ", Style::default().fg(theme.text_dim)),
                 Span::styled(
                     format!(" {pip_pill} "),
                     Style::default()
-                        .fg(if pip_on { Color::Black } else { theme.text })
-                        .bg(if pip_on { theme.primary } else { Color::Reset })
+                        .fg(if pip_on { theme.primary } else { theme.text_dim })
                         .add_modifier(if pip_on { Modifier::BOLD } else { Modifier::empty() }),
                 ),
                 Span::styled(
@@ -350,8 +331,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
                 Span::styled(
                     format!(" {autofs_pill} "),
                     Style::default()
-                        .fg(if state.auto_fullscreen { Color::Black } else { theme.text })
-                        .bg(if state.auto_fullscreen { theme.secondary } else { Color::Reset })
+                        .fg(if state.auto_fullscreen { theme.secondary } else { theme.text_dim })
                         .add_modifier(if state.auto_fullscreen { Modifier::BOLD } else { Modifier::empty() }),
                 ),
                 Span::styled(" [i HUD] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
@@ -394,7 +374,9 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let pl_block = Block::default()
         .title(Span::styled(
             if pl_focused { " 󰐊 Player (Active) " } else { " 󰐊 Player " },
-            pl_border_style.add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(if pl_focused { theme.border_focus } else { theme.text_dim })
+                .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -465,7 +447,9 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let p_block = Block::default()
         .title(Span::styled(
             if p_focused { " 󰢹 Provider (Active) " } else { " 󰢹 Provider " },
-            p_border_style.add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(if p_focused { theme.border_focus } else { theme.text_dim })
+                .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -528,11 +512,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
                     };
                     let tag_len = tag_str.chars().count();
                     let name_budget = p_budget.saturating_sub(tag_len + 1).max(3);
-                    let tag_style = if is_selected {
-                        Style::default().fg(Color::Black).bg(tag_color).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(tag_color).add_modifier(Modifier::BOLD)
-                    };
+                    let tag_style = Style::default().fg(tag_color).add_modifier(Modifier::BOLD);
                     let name_style = if !is_selected && provider.embedded_sub.has_baked_english() {
                         Style::default().fg(Color::Rgb(245, 190, 95))
                     } else {
@@ -576,7 +556,9 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let q_block = Block::default()
         .title(Span::styled(
             q_title,
-            q_border_style.add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(if q_focused { theme.border_focus } else { theme.text_dim })
+                .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -652,7 +634,9 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let sub_block = Block::default()
         .title(Span::styled(
             if sub_focused { " 󰨖 Subtitles (Active) " } else { " 󰨖 Available Subtitles " },
-            sub_border_style.add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(if sub_focused { theme.border_focus } else { theme.text_dim })
+                .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -725,46 +709,71 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let mut sub_state = ListState::default().with_selected(Some(sub_sel));
     frame.render_stateful_widget(List::new(sub_items), sub_inner, &mut sub_state);
 
-    // ── Footer: Keymap Bar ───────────────────────────────────────────────
+    // ── Footer: Width-Budgeted Pure Ink Keymap Bar (zero mid-token slicing!) ──
     let enter_label = match state.playback_options_purpose {
-        crate::state::PlaybackOptionsPurpose::LaunchNow => " Launch  ",
-        crate::state::PlaybackOptionsPurpose::EnqueueSingle => " Save to Queue  ",
-        crate::state::PlaybackOptionsPurpose::EditQueueItem { .. } => " Apply Changes  ",
+        crate::state::PlaybackOptionsPurpose::LaunchNow => "Launch",
+        crate::state::PlaybackOptionsPurpose::EnqueueSingle => "Save Queue",
+        crate::state::PlaybackOptionsPurpose::EditQueueItem { .. } => "Apply",
     };
-    let mut footer_spans = vec![
-        Span::styled(" Enter ", Style::default().fg(Color::Black).bg(Color::White).add_modifier(Modifier::BOLD)),
-        Span::raw(enter_label),
+    let mut chips: Vec<(&str, &str, Color, u8)> = vec![
+        ("[Enter]", enter_label, Color::White, 0),
     ];
     if state.playback_options_purpose == crate::state::PlaybackOptionsPurpose::LaunchNow {
-        footer_spans.extend([
-            Span::styled(" e ", Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::raw(" Enqueue  "),
-        ]);
+        chips.push(("[e]", "Enqueue", theme.accent, 2));
     }
-    footer_spans.extend([
-        Span::styled(" Tab/h/l ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
-        Span::raw(" Col  "),
-        Span::styled(" j/k ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
-        Span::raw(" Pick  "),
-        Span::styled(" p ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
-        Span::raw(" Player  "),
-        Span::styled(" a ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
-        Span::raw(" Audio  "),
-        Span::styled(" n/N ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
-        Span::raw(" Net  "),
-        Span::styled(" w/W ", Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)),
-        Span::raw(" PiP  "),
-        Span::styled(" f ", Style::default().fg(Color::Black).bg(theme.secondary).add_modifier(Modifier::BOLD)),
-        Span::raw(" FS  "),
-        Span::styled(" i/I ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
-        Span::raw(" HUD  "),
-        Span::styled(" [/] ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
-        Span::raw(" Delay  "),
-        Span::styled(" Esc/q ", Style::default().fg(Color::White).bg(theme.border_idle)),
-        Span::raw(" Back"),
+    chips.extend([
+        ("[Tab/h/l]", "Col", theme.primary, 1),
+        ("[j/k]", "Pick", theme.primary, 1),
+        ("[p]", "Player", theme.primary, 2),
+        ("[a]", "Audio", theme.primary, 1),
+        ("[n/N]", "Net", theme.primary, 3),
+        ("[w/W]", "PiP", theme.accent, 4),
+        ("[f]", "FS", theme.secondary, 4),
+        ("[i/I]", "HUD", theme.primary, 5),
+        ("[/]", "Delay", theme.primary, 5),
+        ("[Esc/q]", "Back", theme.text_dim, 0),
     ]);
-    let footer = Paragraph::new(Line::from(footer_spans))
-    .block(
+
+    let footer_inner_w = layout.footer_rect.width.saturating_sub(4) as usize;
+    let chip_w = |(k, l, _, _): &(&str, &str, Color, u8)| -> usize {
+        crate::ui::bidi::display_width(k) + 1 + crate::ui::bidi::display_width(l)
+    };
+    // Select complete chips by priority until width budget is full, then emit in original visual order
+    let mut order: Vec<usize> = (0..chips.len()).collect();
+    order.sort_by_key(|&idx| (chips[idx].3, idx));
+    let mut keep = vec![false; chips.len()];
+    let mut used = 0usize;
+    let mut kept_count = 0usize;
+    for idx in order {
+        let sep = if kept_count == 0 { 0 } else { 2 };
+        let w = chip_w(&chips[idx]);
+        if used + sep + w <= footer_inner_w {
+            keep[idx] = true;
+            used += sep + w;
+            kept_count += 1;
+        }
+    }
+
+    let mut footer_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut first = true;
+    for (idx, (key, lbl, color, _)) in chips.into_iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        if !first {
+            footer_spans.push(Span::raw("  "));
+        }
+        first = false;
+        footer_spans.push(Span::styled(
+            key.to_string(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+        footer_spans.push(Span::styled(
+            format!(" {lbl}"),
+            Style::default().fg(theme.text_dim),
+        ));
+    }
+    let footer = Paragraph::new(Line::from(footer_spans)).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -851,12 +860,16 @@ mod tests {
                     code: "eng".into(),
                     url: "https://example.com/en.vtt".into(),
                     stream_label: "Primary".into(),
+                    source: crate::api::subtitles::SubtitleSource::StreamNative,
+                    mirror_urls: Vec::new(),
                 },
                 crate::api::subtitles::SubtitleOption {
                     name: "Arabic [Auto-Synced]".into(),
                     code: "ara".into(),
                     url: "https://example.com/ar.vtt".into(),
                     stream_label: "Auto-Synced".into(),
+                    source: crate::api::subtitles::SubtitleSource::ImdbExact,
+                    mirror_urls: Vec::new(),
                 },
             ];
 
@@ -925,5 +938,30 @@ mod tests {
         assert!(text.contains("NET:WIFI"));
         assert!(text.contains("(<=720p)"));
         assert!(text.contains("720p · 1.6M"));
+    }
+
+    #[test]
+    fn test_play_options_footer_never_slices_tokens() {
+        let mut state = AppState::new();
+        state.selected_episode = Some(1);
+        state.open_playback_options("Reincarnated as a Sword".to_string(), 0, false, crate::config::Player::Mpv);
+        state.is_loading_subs = false;
+
+        for w in [96u16, 114, 132, 160] {
+            let mut term = Terminal::new(TestBackend::new(w, 34)).unwrap();
+            term.draw(|f| render_overlay(f, &state)).unwrap();
+            let buf = term.backend().buffer();
+            let layout = compute_layout(Rect::new(0, 0, w, 34));
+            let fy = layout.footer_rect.y + 1;
+            let mut footer_text = String::new();
+            for x in layout.footer_rect.x..layout.footer_rect.right() {
+                footer_text.push_str(buf[(x, fy)].symbol());
+            }
+            assert!(footer_text.contains("[Enter]"), "missing [Enter] at w={w}: {footer_text}");
+            assert!(footer_text.contains("[Esc/q]"), "missing [Esc/q] at w={w}: {footer_text}");
+            if footer_text.contains("[i/I") {
+                assert!(footer_text.contains("[i/I] HUD"), "sliced [i/I token at w={w}: {footer_text}");
+            }
+        }
     }
 }

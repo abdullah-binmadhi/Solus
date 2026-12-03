@@ -475,14 +475,9 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState, home_data: &HomeD
                 EntryTone::Danger => Color::Rgb(248, 113, 113),
                 EntryTone::Divider => theme.divider,
             };
-            let row_bg = if selected {
-                Color::Rgb(28, 32, 48)
-            } else {
-                Color::Reset
-            };
-            let fg = if selected { Color::White } else { base_fg };
+            let fg = if selected { theme.primary } else { base_fg };
             let shortcut_fg = if selected {
-                theme.primary
+                theme.accent
             } else {
                 theme.text_dim
             };
@@ -492,22 +487,20 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState, home_data: &HomeD
                     prefix,
                     Style::default()
                         .fg(theme.primary)
-                        .bg(row_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     label_fit,
                     Style::default()
                         .fg(fg)
-                        .bg(row_bg)
                         .add_modifier(if selected {
                             Modifier::BOLD
                         } else {
                             Modifier::empty()
                         }),
                 ),
-                Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
-                Span::styled(shortcut_str, Style::default().fg(shortcut_fg).bg(row_bg)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(shortcut_str, Style::default().fg(shortcut_fg)),
             ]));
         } else {
             let sep = "─".repeat(inner_w);

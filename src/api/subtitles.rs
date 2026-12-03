@@ -354,12 +354,28 @@ pub fn build_http_client(force_ipv4: bool, timeout_secs: u64) -> reqwest::Client
     builder.build().unwrap_or_default()
 }
 
+/// Provenance / verification tier of a subtitle track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SubtitleSource {
+    /// Delivered directly by the streaming provider alongside the exact video stream (0ms frame-accurate).
+    #[default]
+    StreamNative,
+    /// Matched via exact IMDb ID + Season + Episode and verified against the 0ms stream anchor.
+    ImdbExact,
+    /// Matched via strictly title + season + episode verified external search.
+    ExternalVerified,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleOption {
     pub code: String,
     pub name: String,
     pub stream_label: String,
     pub url: String,
+    #[serde(default)]
+    pub source: SubtitleSource,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
 }
 
 /// Explicit subtitle preference for launch intent, queue persistence, and profile defaults.
@@ -602,7 +618,13 @@ impl SubtitleOption {
             name: "English".to_string(),
             stream_label: "English".to_string(),
             url: String::new(),
+            source: SubtitleSource::StreamNative,
+            mirror_urls: Vec::new(),
         }
+    }
+
+    pub fn is_stream_native(&self) -> bool {
+        self.source == SubtitleSource::StreamNative && !self.url.is_empty() && !self.is_none()
     }
 
     /// Extract a clean keyword suitable for ani-cli's ANI_CLI_SUB_LANG matching
@@ -690,6 +712,8 @@ impl SubtitleOption {
             name: "No subtitles".to_string(),
             stream_label: "Off".to_string(),
             url: String::new(),
+            source: SubtitleSource::StreamNative,
+            mirror_urls: Vec::new(),
         }
     }
 
@@ -1507,33 +1531,81 @@ pub async fn fetch_stream_info_with_identity(
         ladder.is_dub = is_dub;
     }
 
-    // Merge subtitles discovered from Zoko, MegaPlay, and HiAnime providers into unified pool
-    let mut existing_codes: HashSet<String> = info.subtitles.iter().map(|s| s.code.clone()).collect();
+    // Merge subtitles discovered from Zoko, MegaPlay, and HiAnime providers into unified pool,
+    // preserving mirror URLs and prioritizing StreamNative (0ms) tracks over external ones.
+    let mut existing_idx: HashMap<String, usize> = HashMap::new();
+    for (idx, sub) in info.subtitles.iter().enumerate() {
+        existing_idx.insert(sub.code.clone(), idx);
+    }
+    let mut merge_sub = |sub: SubtitleOption| {
+        if sub.url.is_empty() {
+            return;
+        }
+        if let Some(&idx) = existing_idx.get(&sub.code) {
+            let slot = &mut info.subtitles[idx];
+            if slot.url.is_empty() {
+                *slot = sub;
+            } else if slot.source != SubtitleSource::StreamNative
+                && sub.source == SubtitleSource::StreamNative
+            {
+                let old_url = slot.url.clone();
+                let mut mirrors = sub.mirror_urls.clone();
+                if !old_url.is_empty() && old_url != sub.url && !mirrors.contains(&old_url) {
+                    mirrors.push(old_url);
+                }
+                for m in &slot.mirror_urls {
+                    if m != &sub.url && !mirrors.contains(m) && mirrors.len() < 4 {
+                        mirrors.push(m.clone());
+                    }
+                }
+                *slot = sub;
+                slot.mirror_urls = mirrors;
+            } else {
+                if sub.url != slot.url
+                    && !slot.mirror_urls.contains(&sub.url)
+                    && slot.mirror_urls.len() < 4
+                {
+                    slot.mirror_urls.push(sub.url);
+                }
+                for m in sub.mirror_urls {
+                    if m != slot.url && !slot.mirror_urls.contains(&m) && slot.mirror_urls.len() < 4
+                    {
+                        slot.mirror_urls.push(m);
+                    }
+                }
+            }
+        } else {
+            let idx = info.subtitles.len();
+            existing_idx.insert(sub.code.clone(), idx);
+            info.subtitles.push(sub);
+        }
+    };
     if let Some(ref z_info) = zoko_res {
         for sub in &z_info.subtitles {
-            if !sub.url.is_empty() && !existing_codes.contains(&sub.code) {
-                existing_codes.insert(sub.code.clone());
-                info.subtitles.push(sub.clone());
-            }
+            merge_sub(sub.clone());
         }
     }
     for (hi_info, _) in &combined_hls_provs {
         for sub in &hi_info.subtitles {
-            if !sub.url.is_empty() && !existing_codes.contains(&sub.code) {
-                existing_codes.insert(sub.code.clone());
-                info.subtitles.push(sub.clone());
-            }
+            merge_sub(sub.clone());
         }
     }
-    // Merge external community subtitles (OpenSubtitles) into the stream's subtitle list
+    // Merge verified external community subtitles (IMDb-locked Stremio/OpenSubtitles) into pool
     for ext in ext_subs {
-        if !existing_codes.contains(&ext.code) {
-            existing_codes.insert(ext.code.clone());
-            info.subtitles.push(ext);
-        }
+        merge_sub(ext);
     }
 
-    prioritize_subtitles(&mut info.subtitles);
+    // 3-Gate Verified Subtitle Truth Detector:
+    // Live-probes reachability, script authenticity, and <20ms sync-proof against the stream's
+    // 0ms StreamNative anchor — pre-baking passing tracks to 0.000ms and DROPPING any unverified track!
+    let verified_subs = crate::services::subsync::verify_and_prebake_subtitles(
+        &client,
+        identity.anilist_id,
+        episode,
+        info.subtitles,
+    )
+    .await;
+    info.subtitles = verified_subs;
     SubtitleOption::ensure_none_option_first(&mut info.subtitles);
 
     let mut all_subtitles = info.subtitles.clone();
@@ -1911,7 +1983,10 @@ async fn parse_megaplay_embed(
             let mut seen = HashSet::new();
             for item in arr {
                 let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                if !kind.is_empty() && kind != "captions" {
+                if !kind.is_empty()
+                    && !kind.eq_ignore_ascii_case("captions")
+                    && !kind.eq_ignore_ascii_case("subtitles")
+                {
                     continue;
                 }
                 let src = item.get("file").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1926,6 +2001,8 @@ async fn parse_megaplay_embed(
                         name: name.clone(),
                         stream_label: if label.is_empty() { name } else { label.to_string() },
                         url: src.to_string(),
+                        source: SubtitleSource::StreamNative,
+                        mirror_urls: Vec::new(),
                     });
                 }
             }
@@ -2526,12 +2603,193 @@ struct StremioSubtitleItem {
 struct OpenSubtitlesItem {
     #[serde(rename = "SubLanguageID")]
     sub_language_id: Option<String>,
+    #[serde(rename = "SeriesSeason")]
+    series_season: Option<String>,
     #[serde(rename = "SeriesEpisode")]
     series_episode: Option<String>,
+    #[serde(rename = "SeriesIMDBParent")]
+    series_imdb_parent: Option<String>,
+    #[serde(rename = "IDMovieImdb")]
+    id_movie_imdb: Option<String>,
+    #[serde(rename = "MovieName")]
+    movie_name: Option<String>,
+    #[serde(rename = "MovieReleaseName")]
+    movie_release_name: Option<String>,
     #[serde(rename = "SubFileName")]
     sub_file_name: Option<String>,
     #[serde(rename = "SubDownloadLink")]
     sub_download_link: Option<String>,
+    #[serde(rename = "SubDownloadsCnt")]
+    sub_downloads_cnt: Option<String>,
+    #[serde(rename = "SubFormat")]
+    sub_format: Option<String>,
+}
+
+/// Normalize an IMDb ID string (`"tt15483602"`, `"015483602"`, `"15483602"`) to canonical digits.
+pub fn normalize_imdb_digits(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("tt")
+        .trim_start_matches("TT")
+        .trim_start_matches('0');
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract an explicit season number from a subtitle filename (e.g. `S02E01`, `Season 2`, `2nd Season`).
+fn extract_explicit_season_from_filename(filename: &str) -> Option<u32> {
+    let lower = filename.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b's' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'e' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                    if let Ok(s) = lower[i + 1..j].parse::<u32>() {
+                        if (1..=30).contains(&s) {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (needle, s) in [
+        ("season 1", 1), ("1st season", 1),
+        ("season 2", 2), ("2nd season", 2),
+        ("season 3", 3), ("3rd season", 3),
+        ("season 4", 4), ("4th season", 4),
+        ("season 5", 5), ("5th season", 5),
+    ] {
+        if lower.contains(needle) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Extract distinctive non-generic title tokens so shared anime phrases ("Reincarnated as a",
+/// "Tensei Shitara", "Season 2") never cross-match different series (e.g. Slime vs Sword).
+fn distinctive_title_tokens(title: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "a", "an", "of", "in", "on", "to", "as", "is", "are", "was", "my", "no", "wa",
+        "ga", "ni", "de", "wo", "to", "that", "time", "got", "i", "reincarnated", "tensei",
+        "shitara", "datta", "deshita", "season", "part", "cour", "2nd", "3rd", "4th", "ii",
+        "iii", "iv", "s1", "s2", "s3", "s4", "tv", "ova", "movie", "anime", "sub", "dub",
+        "world", "life", "another", "story", "chronicles",
+    ];
+    title
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3 && !w.chars().all(|c| c.is_ascii_digit()) && !STOP.contains(w))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// Strict Identity-Lock verifier for external OpenSubtitles items.
+/// Prevents cross-anime contamination (e.g. Slime S02E13 leaking into Sword S02E01) and wrong-season leaks.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_external_subtitle_candidate(
+    expected_imdb_digits: Option<&str>,
+    expected_season: u32,
+    expected_ep: u32,
+    expected_abs_ep: u32,
+    allowed_titles: &[String],
+    item_imdb_parent: Option<&str>,
+    item_imdb_movie: Option<&str>,
+    item_season: Option<&str>,
+    item_episode: Option<&str>,
+    item_movie_name: Option<&str>,
+    item_filename: &str,
+) -> bool {
+    let parent_digits = item_imdb_parent.and_then(normalize_imdb_digits);
+    let movie_digits = item_imdb_movie.and_then(normalize_imdb_digits);
+    let imdb_verified = match expected_imdb_digits {
+        Some(exp) => {
+            if let Some(ref p) = parent_digits {
+                if p != exp {
+                    // Explicit different parent series IMDb -> HARD REJECT (e.g. Slime != Sword)
+                    return false;
+                }
+                true
+            } else if let Some(ref m) = movie_digits {
+                m == exp
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+
+    // Season consistency check
+    let parsed_item_season = item_season
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&s| s > 0);
+    let filename_season = extract_explicit_season_from_filename(item_filename);
+    let item_ep_num = item_episode.and_then(|e| e.trim().parse::<u32>().ok());
+    let is_abs_match = expected_abs_ep != expected_ep
+        && (item_ep_num == Some(expected_abs_ep) || matches_episode(item_episode.unwrap_or(""), item_filename, expected_abs_ep));
+
+    if let Some(s) = parsed_item_season {
+        if s != expected_season && !(imdb_verified && is_abs_match) {
+            return false;
+        }
+    }
+    if let Some(fs) = filename_season {
+        if fs != expected_season && !(imdb_verified && is_abs_match) {
+            return false;
+        }
+    }
+
+    // Episode consistency check
+    let ep_matched = if expected_season >= 2 && expected_abs_ep != expected_ep {
+        let exact_s_e = matches_episode(item_episode.unwrap_or(""), item_filename, expected_ep)
+            && (parsed_item_season == Some(expected_season)
+                || filename_season == Some(expected_season)
+                || imdb_verified);
+        exact_s_e || (is_abs_match && (imdb_verified || parsed_item_season != Some(1)))
+    } else {
+        matches_episode(item_episode.unwrap_or(""), item_filename, expected_ep)
+    };
+    if !ep_matched {
+        return false;
+    }
+
+    // If IMDb parent matched strictly, identity is already cryptographically guaranteed
+    if imdb_verified {
+        return true;
+    }
+
+    // Otherwise require distinctive franchise title anchor overlap (blocks Slime vs Sword!)
+    let mut anchors: HashSet<String> = HashSet::new();
+    for t in allowed_titles {
+        for tok in distinctive_title_tokens(t) {
+            anchors.insert(tok);
+        }
+    }
+    if anchors.is_empty() {
+        return false;
+    }
+    let hay = format!(
+        "{} {}",
+        item_movie_name.unwrap_or(""),
+        item_filename
+    )
+    .to_ascii_lowercase();
+    let hay_tokens: HashSet<String> = hay
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_string())
+        .collect();
+
+    anchors.iter().any(|a| hay_tokens.contains(a))
 }
 
 /// Matches an episode number against SeriesEpisode tag or common anime fansub filename conventions.
@@ -2580,8 +2838,9 @@ pub fn matches_episode(series_ep: &str, filename: &str, target_ep: u32) -> bool 
     false
 }
 
-/// Fetch community multi-language subtitle tracks for an anime episode via AniZip mapping,
-/// Stremio OpenSubtitles v3 addon, and direct OpenSubtitles REST search across English and Romaji titles.
+/// Fetch verified community multi-language subtitle tracks via AniZip mapping,
+/// Stremio OpenSubtitles v3 (exact IMDb+Season+Episode), and IMDb-locked OpenSubtitles REST.
+/// Never allows cross-anime or wrong-season contamination and preserves up to 3 mirrors per language.
 pub async fn fetch_external_subtitles(
     client: &reqwest::Client,
     anilist_id: i64,
@@ -2596,10 +2855,31 @@ pub async fn fetch_external_subtitles(
         return Vec::new();
     };
 
-    let mut options = Vec::new();
-    let mut seen = HashSet::new();
+    let mut options: Vec<SubtitleOption> = Vec::new();
+    let mut code_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut push_candidate = |code: String, name: String, url: String, source: SubtitleSource| {
+        if url.is_empty() {
+            return;
+        }
+        if let Some(&idx) = code_to_idx.get(&code) {
+            let slot = &mut options[idx];
+            if slot.url != url && !slot.mirror_urls.contains(&url) && slot.mirror_urls.len() < 3 {
+                slot.mirror_urls.push(url);
+            }
+        } else {
+            let idx = options.len();
+            code_to_idx.insert(code.clone(), idx);
+            options.push(SubtitleOption {
+                code,
+                name: name.clone(),
+                stream_label: name,
+                url,
+                source,
+                mirror_urls: Vec::new(),
+            });
+        }
+    };
 
-    // 1. Stremio OpenSubtitles v3 addon via IMDb ID (if available)
     let mut mapped_season = 1u32;
     let mut mapped_ep = episode;
     let mut mapped_abs_ep = episode;
@@ -2609,44 +2889,19 @@ pub async fn fetch_external_subtitles(
         mapped_abs_ep = ep_info.absolute_episode_number.unwrap_or(mapped_ep);
     }
 
-    if let Some(imdb_id) = parsed.mappings.as_ref().and_then(|m| m.imdb_id.clone()).filter(|id| !id.is_empty()) {
-        let is_movie = parsed
-            .mappings
-            .as_ref()
-            .and_then(|m| m.media_type.as_deref())
-            .map(|t| t.eq_ignore_ascii_case("movie"))
-            .unwrap_or(false);
+    let imdb_id = parsed
+        .mappings
+        .as_ref()
+        .and_then(|m| m.imdb_id.clone())
+        .filter(|id| !id.is_empty());
+    let imdb_digits = imdb_id.as_deref().and_then(normalize_imdb_digits);
+    let is_movie = parsed
+        .mappings
+        .as_ref()
+        .and_then(|m| m.media_type.as_deref())
+        .map(|t| t.eq_ignore_ascii_case("movie"))
+        .unwrap_or(false);
 
-        let query_url = if is_movie {
-            format!("https://opensubtitles-v3.strem.io/subtitles/movie/{}.json", imdb_id)
-        } else {
-            format!("https://opensubtitles-v3.strem.io/subtitles/series/{}:{}:{}.json", imdb_id, mapped_season, mapped_ep)
-        };
-
-        if let Ok(sub_resp) = client.get(&query_url).timeout(Duration::from_secs(4)).send().await {
-            if let Ok(sub_data) = sub_resp.json::<StremioSubtitlesPayload>().await {
-                for item in sub_data.subtitles {
-                    let Some(url) = item.url.filter(|u| !u.is_empty()) else {
-                        continue;
-                    };
-                    let lang = item.lang.as_deref().unwrap_or("eng");
-                    let label = item.subtitle_file_name.as_deref().unwrap_or(lang);
-                    let (code, name) = resolve_lang_meta(label, lang);
-
-                    if seen.insert(code.clone()) {
-                        options.push(SubtitleOption {
-                            code,
-                            name: name.clone(),
-                            stream_label: format!("{} [Auto-Synced]", name),
-                            url,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. OpenSubtitles REST search API for Arabic, Russian, Indonesian, and wider community fansubs
     let mut search_titles = Vec::new();
     if !query_title.is_empty() {
         search_titles.push(query_title.to_string());
@@ -2662,15 +2917,49 @@ pub async fn fetch_external_subtitles(
         }
     }
 
+    // 1. Stremio OpenSubtitles v3 addon via exact IMDb + Season + Episode (clean UTF-8 .srt!)
+    if let Some(ref imdb_id_str) = imdb_id {
+        let query_url = if is_movie {
+            format!("https://opensubtitles-v3.strem.io/subtitles/movie/{}.json", imdb_id_str)
+        } else {
+            format!(
+                "https://opensubtitles-v3.strem.io/subtitles/series/{}:{}:{}.json",
+                imdb_id_str, mapped_season, mapped_ep
+            )
+        };
+
+        if let Ok(sub_resp) = client.get(&query_url).timeout(Duration::from_secs(4)).send().await {
+            if let Ok(sub_data) = sub_resp.json::<StremioSubtitlesPayload>().await {
+                for item in sub_data.subtitles {
+                    let Some(url) = item.url.filter(|u| !u.is_empty()) else {
+                        continue;
+                    };
+                    let lang = item.lang.as_deref().unwrap_or("eng");
+                    let label = item.subtitle_file_name.as_deref().unwrap_or(lang);
+                    let (code, name) = resolve_lang_meta(label, lang);
+                    push_candidate(code, name, url, SubtitleSource::ImdbExact);
+                }
+            }
+        }
+    }
+
+    // 2. OpenSubtitles REST API — STRICTLY IMDb + Season + Episode locked (zero fuzzy text guessing!)
     let mut query_urls = Vec::new();
-    for title in &search_titles {
-        for lang_filter in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-ind", ""] {
-            let query_path = if lang_filter.is_empty() {
-                format!("https://rest.opensubtitles.org/search/query-{}", urlencoding::encode(title))
-            } else {
-                format!("https://rest.opensubtitles.org/search/{}/query-{}", lang_filter, urlencoding::encode(title))
-            };
-            query_urls.push(query_path);
+    if let Some(ref digits) = imdb_digits {
+        if is_movie {
+            query_urls.push(format!("https://rest.opensubtitles.org/search/imdbid-{digits}"));
+            for lf in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-spa", "sublanguageid-ind"] {
+                query_urls.push(format!("https://rest.opensubtitles.org/search/imdbid-{digits}/{lf}"));
+            }
+        } else {
+            query_urls.push(format!(
+                "https://rest.opensubtitles.org/search/episode-{mapped_ep}/imdbid-{digits}/season-{mapped_season}"
+            ));
+            for lf in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-spa", "sublanguageid-fra", "sublanguageid-ind"] {
+                query_urls.push(format!(
+                    "https://rest.opensubtitles.org/search/episode-{mapped_ep}/imdbid-{digits}/season-{mapped_season}/{lf}"
+                ));
+            }
         }
     }
 
@@ -2691,45 +2980,73 @@ pub async fn fetch_external_subtitles(
         }
     });
 
-    let ql = query_title.to_ascii_lowercase();
-    let is_split_sequel = mapped_season >= 2
-        || mapped_abs_ep > episode
-        || ql.contains("cour 2")
-        || ql.contains("part 2")
-        || ql.contains("2nd season");
+    let mut all_items: Vec<OpenSubtitlesItem> = futures_util::future::join_all(search_futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
 
-    for items in futures_util::future::join_all(search_futs).await {
-        for it in items {
-            let sep = it.series_episode.as_deref().unwrap_or("");
-            let fn_str = it.sub_file_name.as_deref().unwrap_or("");
-            let Some(dl_url) = it.sub_download_link.filter(|u| !u.is_empty()) else {
-                continue;
-            };
+    // Rank highest-downloaded and cleanest formats (.srt/.vtt before heavy .ass) first
+    all_items.sort_by_key(|it| {
+        let fmt_bonus: i64 = match it.sub_format.as_deref().unwrap_or("") {
+            "srt" | "vtt" => 10_000,
+            _ => 0,
+        };
+        let dl_cnt = it
+            .sub_downloads_cnt
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        std::cmp::Reverse(dl_cnt + fmt_bonus)
+    });
 
-            let matched = if is_split_sequel && mapped_abs_ep != episode {
-                matches_episode(sep, fn_str, mapped_abs_ep)
-                    || (matches_episode(sep, fn_str, mapped_ep)
-                        && (fn_str.to_ascii_lowercase().contains("cour 2")
-                            || fn_str.to_ascii_lowercase().contains("part 2")
-                            || fn_str.to_ascii_lowercase().contains("s02")))
-            } else {
-                matches_episode(sep, fn_str, episode)
-            };
+    let src_tier = if imdb_digits.is_some() {
+        SubtitleSource::ImdbExact
+    } else {
+        SubtitleSource::ExternalVerified
+    };
 
-            if matched {
-                let lang_id = it.sub_language_id.as_deref().unwrap_or("eng");
-                let (code, name) = resolve_lang_meta(fn_str, lang_id);
-
-                if seen.insert(code.clone()) {
-                    options.push(SubtitleOption {
-                        code,
-                        name: name.clone(),
-                        stream_label: format!("{} [Auto-Synced]", name),
-                        url: dl_url,
-                    });
-                }
-            }
+    for it in all_items {
+        let fn_str = it.sub_file_name.as_deref().unwrap_or("");
+        let Some(dl_url) = it.sub_download_link.filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let ok = if is_movie {
+            imdb_digits.is_some()
+                || verify_external_subtitle_candidate(
+                    imdb_digits.as_deref(),
+                    1,
+                    1,
+                    1,
+                    &search_titles,
+                    it.series_imdb_parent.as_deref(),
+                    it.id_movie_imdb.as_deref(),
+                    Some("1"),
+                    Some("1"),
+                    it.movie_name.as_deref().or(it.movie_release_name.as_deref()),
+                    fn_str,
+                )
+        } else {
+            verify_external_subtitle_candidate(
+                imdb_digits.as_deref(),
+                mapped_season,
+                mapped_ep,
+                mapped_abs_ep,
+                &search_titles,
+                it.series_imdb_parent.as_deref(),
+                it.id_movie_imdb.as_deref(),
+                it.series_season.as_deref(),
+                it.series_episode.as_deref(),
+                it.movie_name.as_deref().or(it.movie_release_name.as_deref()),
+                fn_str,
+            )
+        };
+        if !ok {
+            continue;
         }
+        let lang_id = it.sub_language_id.as_deref().unwrap_or("eng");
+        let (code, name) = resolve_lang_meta(fn_str, lang_id);
+        push_candidate(code, name, dl_url, src_tier);
     }
 
     prioritize_subtitles(&mut options);
@@ -3041,21 +3358,77 @@ pub fn resolve_lang_meta(label: &str, lang: &str) -> (String, String) {
     } else if l_lower.contains("slov") || lang_lower == "slv" || lang_lower == "slo" {
         ("slv".to_string(), "Slovenian (Slovenščina)".to_string())
     } else {
-        // Fallback: Never drop a valid subtitle track!
-        let code = if !lang_lower.is_empty() {
+        // Fallback: Never drop a valid subtitle track, but sanitize scraped anime filenames
+        // (e.g. "That Time I Got Reincarnated as a Slime...") so the language picker stays clean.
+        let code = if !lang_lower.is_empty() && lang_lower.len() <= 8 {
             lang_lower
         } else {
             let filtered: String = l_lower.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
             if filtered.is_empty() { "sub".to_string() } else { filtered }
         };
-        let display_name = if !label.is_empty() {
-            label.to_string()
-        } else if !lang.is_empty() {
-            lang.to_string()
+        let trimmed_label = label.trim();
+        let looks_like_episode_title = trimmed_label.len() > 26
+            && trimmed_label.split_whitespace().count() >= 4;
+        let display_name = if !trimmed_label.is_empty() && !looks_like_episode_title {
+            trimmed_label.to_string()
+        } else if !lang.trim().is_empty() && lang.trim().len() <= 16 {
+            lang.trim().to_string()
         } else {
-            "Subtitle Track".to_string()
+            "External Sub".to_string()
         };
         (code, display_name)
+    }
+}
+
+/// Normalize any user-facing language label or code into a standard 3-letter ISO-639-2 code
+/// suitable for `ffmpeg -metadata:s:s:0 language=...` track tagging in MKV/MP4 containers.
+pub fn iso639_2_for_lang(lang: &str) -> &'static str {
+    let lower = lang.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return "und";
+    }
+    if lower.starts_with("en") || lower.contains("english") {
+        "eng"
+    } else if lower.starts_with("ar") || lower.contains("arab") || lang.contains("العربية") {
+        "ara"
+    } else if lower.starts_with("ru") || lower.contains("russ") || lang.contains("Русский") {
+        "rus"
+    } else if lower.starts_with("ja") || lower.starts_with("jp") || lower.contains("japan") {
+        "jpn"
+    } else if lower.starts_with("es") || lower.starts_with("sp") || lower.contains("span") || lower.contains("españ") {
+        "spa"
+    } else if lower.starts_with("fr") || lower.contains("fren") || lower.contains("franç") {
+        "fra"
+    } else if lower.starts_with("de") || lower.starts_with("ger") || lower.contains("germ") || lower.contains("deut") {
+        "deu"
+    } else if lower.starts_with("pt") || lower.starts_with("por") || lower.contains("portug") {
+        "por"
+    } else if lower.starts_with("id") || lower.starts_with("ind") || lower.contains("indon") {
+        "ind"
+    } else if lower.starts_with("it") || lower.contains("ital") {
+        "ita"
+    } else if lower.starts_with("tr") || lower.starts_with("tur") || lower.contains("turk") || lower.contains("türk") {
+        "tur"
+    } else if lower.starts_with("zh") || lower.starts_with("chi") || lower.starts_with("zho") || lower.contains("chin") {
+        "zho"
+    } else if lower.starts_with("vi") || lower.contains("viet") {
+        "vie"
+    } else if lower.starts_with("th") || lower.contains("thai") {
+        "tha"
+    } else if lower.starts_with("ko") || lower.contains("kore") {
+        "kor"
+    } else if lower.starts_with("pl") || lower.starts_with("pol") || lower.contains("poli") {
+        "pol"
+    } else if lower.starts_with("nl") || lower.starts_with("dut") || lower.starts_with("nld") || lower.contains("dutc") {
+        "nld"
+    } else if lower.starts_with("uk") || lower.contains("ukra") {
+        "ukr"
+    } else if lower.starts_with("he") || lower.contains("hebr") {
+        "heb"
+    } else if lower.starts_with("fa") || lower.starts_with("per") || lower.starts_with("fas") || lower.contains("pers") {
+        "fas"
+    } else {
+        "und"
     }
 }
 
@@ -3079,6 +3452,8 @@ fn map_subtitles(subs: &[serde_json::Value]) -> Vec<SubtitleOption> {
                 name: name.clone(),
                 stream_label: if !label.is_empty() { label.to_string() } else { name },
                 url: src.to_string(),
+                source: SubtitleSource::StreamNative,
+                mirror_urls: Vec::new(),
             });
         }
     }
@@ -3656,6 +4031,8 @@ mod tests {
             name: "Arabic (العربية)".to_string(),
             stream_label: "Arabic".to_string(),
             url: "https://example.com/ar.vtt".to_string(),
+            source: SubtitleSource::StreamNative,
+            mirror_urls: Vec::new(),
         };
         assert_eq!(opt_ara.lang_keyword(), "Arabic");
 
@@ -3664,6 +4041,8 @@ mod tests {
             name: "Spanish (Latin America)".to_string(),
             stream_label: "Spanish (- Latin American)".to_string(),
             url: "https://example.com/es.vtt".to_string(),
+            source: SubtitleSource::StreamNative,
+            mirror_urls: Vec::new(),
         };
         assert_eq!(opt_spa.lang_keyword(), "Spanish");
     }
@@ -3714,12 +4093,12 @@ mod tests {
     #[test]
     fn test_prioritize_subtitles_orders_core_languages_first() {
         let mut subs = vec![
-            SubtitleOption { code: "spa".to_string(), name: "Spanish".to_string(), stream_label: "Spanish".to_string(), url: "spa.vtt".to_string() },
-            SubtitleOption { code: "rus".to_string(), name: "Russian".to_string(), stream_label: "Russian".to_string(), url: "rus.srt".to_string() },
-            SubtitleOption { code: "fre".to_string(), name: "French".to_string(), stream_label: "French".to_string(), url: "fre.vtt".to_string() },
-            SubtitleOption { code: "eng".to_string(), name: "English".to_string(), stream_label: "English".to_string(), url: "eng.vtt".to_string() },
-            SubtitleOption { code: "ind".to_string(), name: "Indonesian".to_string(), stream_label: "Indonesian".to_string(), url: "ind.srt".to_string() },
-            SubtitleOption { code: "ara".to_string(), name: "Arabic".to_string(), stream_label: "Arabic".to_string(), url: "ara.vtt".to_string() },
+            SubtitleOption { code: "spa".to_string(), name: "Spanish".to_string(), stream_label: "Spanish".to_string(), url: "spa.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "rus".to_string(), name: "Russian".to_string(), stream_label: "Russian".to_string(), url: "rus.srt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "fre".to_string(), name: "French".to_string(), stream_label: "French".to_string(), url: "fre.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "eng".to_string(), name: "English".to_string(), stream_label: "English".to_string(), url: "eng.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "ind".to_string(), name: "Indonesian".to_string(), stream_label: "Indonesian".to_string(), url: "ind.srt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "ara".to_string(), name: "Arabic".to_string(), stream_label: "Arabic".to_string(), url: "ara.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
         ];
 
         prioritize_subtitles(&mut subs);
@@ -3900,6 +4279,8 @@ mod tests {
                 name: "Arabic".into(),
                 stream_label: "Arabic".into(),
                 url: "https://example.com/ar.vtt".into(),
+                source: SubtitleSource::StreamNative,
+                mirror_urls: Vec::new(),
             },
         ];
         assert_eq!(
@@ -4070,5 +4451,74 @@ index-f1.m3u8
 
         sort_providers_for_sub_lang(&mut provs, "eng");
         assert_eq!(provs[0].id, "vidmoly");
+    }
+
+    #[test]
+    fn test_verify_external_subtitle_blocks_slime_s02e13_for_sword_s02e01() {
+        let titles = vec![
+            "Reincarnated as a Sword Season 2".to_string(),
+            "Reincarnated as a Sword II".to_string(),
+            "tenken s2".to_string(),
+        ];
+
+        // Real-world contamination case: Slime S02E13 MUST be rejected even with matching abs_ep=13
+        assert!(!verify_external_subtitle_candidate(
+            Some("15483602"),
+            2,
+            1,
+            13,
+            &titles,
+            Some("9054364"), // Slime's parent IMDb
+            None,
+            Some("2"),
+            Some("13"),
+            Some("\"That Time I Got Reincarnated as a Slime\" The Visitor"),
+            "[Judas] Tensei Shitara Slime Datta Ken - S02E13.ass",
+        ));
+
+        // Even WITHOUT IMDb ID, Slime S02E13 MUST be rejected by distinctive title anchor lock!
+        assert!(!verify_external_subtitle_candidate(
+            None,
+            2,
+            1,
+            13,
+            &titles,
+            None,
+            None,
+            Some("2"),
+            Some("13"),
+            Some("\"That Time I Got Reincarnated as a Slime\" The Visitor"),
+            "[Judas] Tensei Shitara Slime Datta Ken - S02E13.ass",
+        ));
+
+        // Season 1 Ep 1 of Sword MUST be rejected when searching Season 2 Ep 1!
+        assert!(!verify_external_subtitle_candidate(
+            Some("15483602"),
+            2,
+            1,
+            13,
+            &titles,
+            Some("15483602"),
+            None,
+            Some("1"),
+            Some("1"),
+            Some("\"Reincarnated as a Sword\" Catgirl Meets Sword"),
+            "[HiDive] Reincarnated as a Sword S01E01.ass",
+        ));
+
+        // Real Sword S02E01 MUST be accepted!
+        assert!(verify_external_subtitle_candidate(
+            Some("15483602"),
+            2,
+            1,
+            13,
+            &titles,
+            Some("15483602"),
+            None,
+            Some("2"),
+            Some("1"),
+            Some("\"Reincarnated as a Sword\" Sora ni Ukanderu no wa Shima Deshita"),
+            "Reincarnated as a Sword - S02E01.en.srt",
+        ));
     }
 }

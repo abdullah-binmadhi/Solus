@@ -11,56 +11,198 @@ use ratatui::{
 use std::collections::HashMap;
 
 use crate::{
-    config::{WatchStatus, WatchlistTarget},
+    config::{HomeRows, PosterSize, WatchStatus, WatchlistTarget},
     db::{cache::Anime, user::WatchlistSource},
     services::tailored::clean_synopsis_single_line,
-    state::{AppState, CategoryRow, Screen, WatchlistPickerChoice},
-    ui::components::{
-        cover::HalfblockCover,
-        dock::{build_dock_row_plan, DockChip, DockRowPlan},
-    },
+    state::{AppState, CategoryRow, HomeHeroHit, Screen, WatchlistPickerChoice},
+    ui::components::cover::HalfblockCover,
 };
 
-/// Width of each anime card in the row (chars)
+/// Default width of each anime card in the row (chars)
 pub const CARD_WIDTH: u16 = 18;
-/// Height of the rounded thumbnail frame (rows, enclosing 16x11 portrait art)
+/// Default height of the rounded thumbnail frame (rows, enclosing 16x11 portrait art)
 pub const CARD_FRAME_HEIGHT: u16 = 13;
-/// Total height of each anime card (13-row portrait frame + 2 caption rows below)
+/// Default total height of each anime card (13-row portrait frame + 2 caption rows below)
 pub const CARD_HEIGHT: u16 = 15;
 /// Gap between cards
 pub const CARD_GAP: u16 = 2;
 /// Height of the top glass navigation bar
 pub const TOP_BAR_HEIGHT: u16 = 1;
-/// Height of the widescreen hero stage
-pub const HERO_HEIGHT: u16 = 10;
-/// Default height of each shelf tier
-#[allow(dead_code)]
-pub const ROW_HEIGHT: u16 = 17;
-/// Height of the 2-row bottom command dock (1 top divider + 2 balanced rows)
-pub const FOOTER_HEIGHT: u16 = 3;
+/// Height of the compact 5-row Savage Command Deck spotlight (3 inner lines + top/bottom border)
+pub const HERO_HEIGHT: u16 = 5;
+/// Minimum readable card height (1 top border + 6 art rows + 1 bottom border + 2 caption rows)
+const MIN_CARD_HEIGHT: u16 = 10;
+/// Maximum card height so posters stay sharp and balanced on ultrawide displays
+const MAX_CARD_HEIGHT: u16 = 21;
 
-/// Interactive actions exposed by clicking pills in the Home Bottom Command Dock.
+/// Dynamic hero deck height for the current terminal height (collapses gracefully on tiny screens).
+pub fn hero_height_for(term_h: u16) -> u16 {
+    if term_h < 22 {
+        3
+    } else {
+        HERO_HEIGHT
+    }
+}
+
+/// Aspect-preserving card dimensions solved for a terminal canvas, `PosterSize`, and `HomeRows`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HomeFooterAction {
-    Search,
-    Queue,
-    Calendar,
-    Wizard,
-    Analytics,
-    Remote,
-    Profile,
-    Theme,
-    Login,
-    StopPlayback,
-    UpdateNow,
-    OpenDetail,
-    Resume,
-    Watchlist,
-    Remove,
-    Refresh,
-    Settings,
-    Help,
-    Quit,
+pub struct CardGeometry {
+    pub min_card_w: u16,
+    pub max_card_w: u16,
+    pub card_h: u16,
+    pub frame_h: u16,
+    pub visible_rows: usize,
+    pub row_gap: u16,
+}
+
+impl CardGeometry {
+    /// Standard default geometry matching classic Solus 18×15 proportions.
+    pub const fn standard() -> Self {
+        Self {
+            min_card_w: CARD_WIDTH,
+            max_card_w: 21,
+            card_h: CARD_HEIGHT,
+            frame_h: CARD_FRAME_HEIGHT,
+            visible_rows: 2,
+            row_gap: 1,
+        }
+    }
+}
+
+/// Derive crisp `~2:3` anime poster width bounds from a card's inner art height (in ~1:2 terminal cells).
+fn width_bounds_for_art_h(art_h: u16) -> (u16, u16) {
+    let min_w = (((art_h as u32) * 142 / 100) as u16 + 2).clamp(13, 24);
+    let max_w = (min_w + 3).min(28);
+    (min_w, max_w)
+}
+
+/// Solve aspect-preserving card geometry for either Sprout 2D Gallery or Savage Multi-Shelf Deck.
+/// Guarantees captions never clip, proportions stay true ~2:3 portrait, and bottom voids disappear.
+pub fn solve_card_geometry(
+    avail_h: u16,
+    poster_size: PosterSize,
+    home_rows: HomeRows,
+    is_sprout: bool,
+) -> CardGeometry {
+    if avail_h < MIN_CARD_HEIGHT {
+        let card_h = avail_h.max(6);
+        let frame_h = card_h.saturating_sub(2).max(4);
+        let art_h = frame_h.saturating_sub(2).max(2);
+        let (min_card_w, max_card_w) = width_bounds_for_art_h(art_h);
+        return CardGeometry {
+            min_card_w,
+            max_card_w,
+            card_h,
+            frame_h,
+            visible_rows: 1,
+            row_gap: 0,
+        };
+    }
+
+    let preset_target_h: Option<u16> = match poster_size {
+        PosterSize::Auto => None,
+        PosterSize::Compact => Some(12),
+        PosterSize::Standard => Some(15),
+        PosterSize::Large => Some(18),
+    };
+
+    // Per-row chrome overhead: Savage tiers need 1-2 rows (header or Bento border), Sprout uses 0-1 gap
+    let min_row_pitch = if is_sprout { MIN_CARD_HEIGHT } else { MIN_CARD_HEIGHT + 1 };
+    let max_readable_rows = ((avail_h + if is_sprout { 1 } else { 0 }) / min_row_pitch)
+        .clamp(1, 3) as usize;
+
+    let visible_rows = match home_rows.count() {
+        Some(requested) => requested.min(max_readable_rows).max(1),
+        None => match preset_target_h {
+            Some(target_h) => {
+                let desired_pitch = target_h + if is_sprout { 1 } else { 2 };
+                ((avail_h + if is_sprout { 1 } else { 0 }) / desired_pitch)
+                    .clamp(1, 3) as usize
+            }
+            None => {
+                // Auto size + Auto rows: pack 2 lush rows on standard terminals (28-46 rows) and 3 on tall displays
+                if avail_h >= 49 {
+                    3
+                } else if avail_h >= 27 {
+                    2
+                } else {
+                    1
+                }
+            }
+        },
+    };
+
+    let row_gap: u16 = if is_sprout {
+        let min_needed_with_gap =
+            (visible_rows as u16) * MIN_CARD_HEIGHT + (visible_rows.saturating_sub(1) as u16);
+        if visible_rows > 1 && avail_h >= min_needed_with_gap + 2 {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let max_fit_card_h = if is_sprout {
+        let total_gaps = (visible_rows.saturating_sub(1) as u16) * row_gap;
+        (avail_h.saturating_sub(total_gaps) / visible_rows as u16).clamp(MIN_CARD_HEIGHT, MAX_CARD_HEIGHT)
+    } else {
+        let tier_slot = avail_h / visible_rows as u16;
+        // Reserve 2 rows per tier so BentoSplit borders (2 rows) and Single header+breath always fit cleanly
+        let oh = if tier_slot >= MIN_CARD_HEIGHT + 2 { 2 } else { 1 };
+        tier_slot.saturating_sub(oh).clamp(MIN_CARD_HEIGHT, MAX_CARD_HEIGHT)
+    };
+
+    let card_h = match preset_target_h {
+        Some(target_h) => target_h.min(max_fit_card_h).clamp(MIN_CARD_HEIGHT, MAX_CARD_HEIGHT),
+        None => max_fit_card_h.clamp(12, 20),
+    };
+    let frame_h = card_h.saturating_sub(2);
+    let art_h = frame_h.saturating_sub(2).max(6);
+    let (min_card_w, max_card_w) = width_bounds_for_art_h(art_h);
+
+    CardGeometry {
+        min_card_w,
+        max_card_w,
+        card_h,
+        frame_h,
+        visible_rows,
+        row_gap,
+    }
+}
+
+/// Live terminal layout preview string shown inside Settings Contextual Inspector.
+pub fn preview_layout_summary(
+    term_w: u16,
+    term_h: u16,
+    is_sprout: bool,
+    poster_size: PosterSize,
+    home_rows: HomeRows,
+) -> String {
+    let avail_h = if is_sprout {
+        term_h.saturating_sub(TOP_BAR_HEIGHT + 2)
+    } else {
+        term_h.saturating_sub(TOP_BAR_HEIGHT + hero_height_for(term_h))
+    };
+    let geom = solve_card_geometry(avail_h, poster_size, home_rows, is_sprout);
+    let usable_w = if is_sprout {
+        term_w.saturating_sub(6)
+    } else {
+        term_w.saturating_sub(2)
+    };
+    let (cols, card_w) = compute_row_card_metrics_for_geom(usable_w, geom);
+    let row_noun = if is_sprout {
+        if geom.visible_rows == 1 { "row" } else { "rows" }
+    } else if geom.visible_rows == 1 {
+        "shelf"
+    } else {
+        "shelves"
+    };
+    format!(
+        "{}×{} terminal -> {} {} · ~{} cards/row ({}×{} cells)",
+        term_w, term_h, geom.visible_rows, row_noun, cols, card_w, geom.card_h
+    )
 }
 
 /// A single vertical tier on the Home screen.
@@ -80,16 +222,24 @@ pub fn is_bento_split(data: &HomeData, width: u16) -> bool {
         && width >= 96
 }
 
-/// Width of the left Bento container for 1-2 Continue Watching cards.
-pub fn bento_left_width(cw_count: usize) -> u16 {
+/// Width of the left Bento container for 1-2 Continue Watching cards using dynamic card width.
+pub fn bento_left_width_for(cw_count: usize, card_w: u16) -> u16 {
     let count = cw_count.clamp(1, 2) as u16;
-    count * CARD_WIDTH + count.saturating_sub(1) * CARD_GAP + 4
+    count * card_w + count.saturating_sub(1) * CARD_GAP + 4
+}
+
+/// Width of the left Bento container for 1-2 Continue Watching cards (standard width).
+pub fn bento_left_width(cw_count: usize) -> u16 {
+    bento_left_width_for(cw_count, CARD_WIDTH)
 }
 
 /// Compute centered modal bounds matching overlays so underlying Home artwork doesn't bleed through.
 fn active_modal_rect(frame_area: Rect, state: &AppState) -> Option<Rect> {
     if state.exit_confirm_open {
         return Some(exit_confirm_modal_rect(frame_area));
+    }
+    if state.mode_picker_open {
+        return Some(crate::ui::help::mode_picker_rect(frame_area));
     }
     let (pct_x, pct_y) = if state.watchlist_target_prompt.is_some() {
         watchlist_modal_pct(frame_area)
@@ -166,11 +316,10 @@ pub fn build_shelf_tiers(data: &HomeData, width: u16) -> Vec<ShelfTier> {
     tiers
 }
 
-/// Compute `(visible_cards, card_width)` for a horizontal strip of `usable_w` columns
-/// so cards expand/pack cleanly edge-to-edge without leaving ~15-20 col voids on the right.
-pub fn compute_row_card_metrics(usable_w: u16) -> (usize, u16) {
-    let min_card_w: u16 = CARD_WIDTH;
-    let max_card_w: u16 = 21;
+/// Compute `(visible_cards, card_width)` for a horizontal strip of `usable_w` columns using `geom`.
+pub fn compute_row_card_metrics_for_geom(usable_w: u16, geom: CardGeometry) -> (usize, u16) {
+    let min_card_w: u16 = geom.min_card_w;
+    let max_card_w: u16 = geom.max_card_w;
     let gap = CARD_GAP;
     let vis_n = ((usable_w + gap) / (min_card_w + gap)).max(1) as usize;
     let gaps_total = (vis_n.saturating_sub(1)) as u16 * gap;
@@ -178,66 +327,85 @@ pub fn compute_row_card_metrics(usable_w: u16) -> (usize, u16) {
     (vis_n, card_w)
 }
 
-/// Compute `(visible_cards, card_width)` for a specific shelf row.
-/// `ContinueWatching` always uses fixed `CARD_WIDTH` (`22`) so all thumbnails match standard Trending card proportions.
-pub fn row_card_metrics_for(row: &CategoryRow, usable_w: u16) -> (usize, u16) {
+/// Compute `(visible_cards, card_width)` for a horizontal strip of `usable_w` columns (standard geometry).
+pub fn compute_row_card_metrics(usable_w: u16) -> (usize, u16) {
+    compute_row_card_metrics_for_geom(usable_w, CardGeometry::standard())
+}
+
+/// Compute `(visible_cards, card_width)` for a specific shelf row using `geom`.
+pub fn row_card_metrics_for_geom(row: &CategoryRow, usable_w: u16, geom: CardGeometry) -> (usize, u16) {
     if *row == CategoryRow::ContinueWatching {
-        let vis_n = ((usable_w + CARD_GAP) / (CARD_WIDTH + CARD_GAP)).max(1) as usize;
-        (vis_n, CARD_WIDTH.min(usable_w))
+        let vis_n = ((usable_w + CARD_GAP) / (geom.min_card_w + CARD_GAP)).max(1) as usize;
+        (vis_n, geom.min_card_w.min(usable_w))
     } else {
-        compute_row_card_metrics(usable_w)
+        compute_row_card_metrics_for_geom(usable_w, geom)
     }
 }
 
-/// Compute `(start_idx, row_heights)` so visible tiers pack cleanly into `avail_h`
-/// without dropping an extra shelf to small 1–3 row boundary differences.
-pub fn compute_shelf_layout(
+/// Compute `(visible_cards, card_width)` for a specific shelf row (standard geometry).
+#[cfg(test)]
+pub fn row_card_metrics_for(row: &CategoryRow, usable_w: u16) -> (usize, u16) {
+    row_card_metrics_for_geom(row, usable_w, CardGeometry::standard())
+}
+
+/// Compute `(start_idx, row_heights)` using dynamic `CardGeometry` so visible tiers fill `avail_h`
+/// cleanly with zero wasted bottom void and zero clipped cards.
+pub fn compute_shelf_layout_with_geom(
     tiers: &[ShelfTier],
     avail_h: u16,
     active_tier_idx: usize,
+    geom: CardGeometry,
 ) -> (usize, Vec<u16>) {
     if tiers.is_empty() || avail_h == 0 {
         return (0, Vec::new());
     }
 
-    let min_tier_h: u16 = CARD_HEIGHT + 1; // 1 header + 15-row portrait card
-    let max_fit = (avail_h / min_tier_h).max(1) as usize;
+    let min_tier_h: u16 = geom.card_h + 1;
+    let max_fit = ((avail_h / min_tier_h).max(1) as usize).min(geom.visible_rows.max(1));
     let visible_rows = tiers.len().min(max_fit);
     let start_idx = active_tier_idx.saturating_sub(visible_rows.saturating_sub(1));
 
     let visible_slice: Vec<&ShelfTier> = tiers.iter().skip(start_idx).take(visible_rows).collect();
+    let max_tier_h = geom.card_h + 2;
     if visible_slice.len() == 1 {
-        let cap = match visible_slice[0] {
-            ShelfTier::BentoSplit => CARD_HEIGHT + 2,
-            ShelfTier::Single(_) => CARD_HEIGHT + 2,
-        };
-        return (start_idx, vec![avail_h.min(cap)]);
+        return (start_idx, vec![avail_h.min(max_tier_h)]);
     }
 
     let mut heights = vec![min_tier_h; visible_slice.len()];
     let mut rem = avail_h.saturating_sub(min_tier_h * visible_slice.len() as u16);
 
-    // 1. Ensure BentoSplit gets +1 row (17 total: 2 borders + 15-row card) first
+    // 1. Ensure BentoSplit gets +1 row (2 borders + card_h) first
     for (idx, tier) in visible_slice.iter().enumerate() {
         if matches!(tier, ShelfTier::BentoSplit) {
-            let add = rem.min((CARD_HEIGHT + 2).saturating_sub(heights[idx]));
+            let add = rem.min(max_tier_h.saturating_sub(heights[idx]));
             heights[idx] += add;
             rem -= add;
         }
     }
 
-    // 2. Distribute any remaining breathing rows (up to CARD_HEIGHT + 2 per tier) evenly
+    // 2. Distribute any remaining breathing rows (up to card_h + 2 per tier) evenly
     for h in &mut heights {
         if rem == 0 {
             break;
         }
-        if *h < CARD_HEIGHT + 2 {
+        if *h < max_tier_h {
             *h += 1;
             rem -= 1;
         }
     }
 
     (start_idx, heights)
+}
+
+/// Compute `(start_idx, row_heights)` using default standard geometry.
+pub fn compute_shelf_layout(
+    tiers: &[ShelfTier],
+    avail_h: u16,
+    active_tier_idx: usize,
+) -> (usize, Vec<u16>) {
+    let mut geom = CardGeometry::standard();
+    geom.visible_rows = 3;
+    compute_shelf_layout_with_geom(tiers, avail_h, active_tier_idx, geom)
 }
 
 /// Compute the starting index for a row viewport so scrolling to the end never leaves blank slots.
@@ -304,101 +472,173 @@ pub fn top_bar_shelf_at(data: &HomeData, width: u16, mx: u16) -> Option<Category
     None
 }
 
-/// Render the full home screen.
+/// Render the full home screen (distinct Sprout Poster Gallery vs Savage Command Deck & Bento Wall).
 pub fn render(frame: &mut Frame, state: &mut AppState, categories: &HomeData) {
     let area = frame.area();
+    state.last_terminal_size = (area.width, area.height);
+    state.home_hero_hitboxes.clear();
     let banner_anime = active_banner_anime(state, categories).or(categories.featured.as_ref());
 
+    if state.is_sprout_mode() {
+        // Sprout Mode: 0 Hero, 0 Bottom Bar — 95% pure spacious multi-row anime poster gallery!
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(TOP_BAR_HEIGHT), // Clean Sprout Navigation + Help [?]
+                Constraint::Min(0),                 // Full-canvas 2D Poster Gallery
+            ])
+            .split(area);
+        render_top_bar(frame, chunks[0], state, categories);
+        render_sprout_gallery(frame, chunks[1], state, categories);
+        return;
+    }
+
+    // Savage Mode: Top Bar + Compact 5-Row Command Deck + Zero-Void Multi-Shelf Bento Grid
+    let hero_h = hero_height_for(area.height);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(TOP_BAR_HEIGHT), // Glass navigation & shelf bar
-            Constraint::Length(HERO_HEIGHT),    // 3-Zone Widescreen Hero Stage
-            Constraint::Min(0),                 // Smart Bento Shelf Grid
-            Constraint::Length(FOOTER_HEIGHT),  // 2-Row Balanced Command Dock
+            Constraint::Length(TOP_BAR_HEIGHT), // Glass navigation, status & Help [?]
+            Constraint::Length(hero_h),         // Compact 5-row Savage Command Deck + Telemetry
+            Constraint::Min(0),                 // Dynamic Multi-Shelf Bento Grid
         ])
         .split(area);
 
     render_top_bar(frame, chunks[0], state, categories);
+    if let Some(hero) = banner_anime {
+        state.queue_cover_if_needed(hero, crate::state::CoverPriority::Focused);
+    }
     render_featured(frame, chunks[1], state, banner_anime, categories);
     render_rows(frame, chunks[2], state, categories);
-    render_footer(frame, chunks[3], state);
 }
 
-/// Top 1-line Glass Navigation Bar with brand badge, interactive shelf pills, and telemetry.
-fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState, data: &HomeData) {
+/// Top 1-line Glass Navigation Bar with brand badge, clickable shelf pills, and always-visible `Help [?]`.
+fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &HomeData) {
+    state.home_top_hitboxes.clear();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
     let theme = state.theme();
+    let is_sprout = state.is_sprout_mode();
+    let emerald = Color::Rgb(52, 211, 153);
+
+    let brand_label = if is_sprout {
+        "  SOLUS · Sprout "
+    } else {
+        "  SOLUS "
+    };
+    let brand_fg = if is_sprout { emerald } else { theme.primary };
+    let brand_w = brand_label.chars().count() as u16;
+    state.home_top_hitboxes.push((
+        Rect::new(area.x, area.y, brand_w, 1),
+        crate::state::HomeTopHit::ToggleMode,
+    ));
+
     let mut spans = vec![
         Span::styled(
-            "  SOLUS ",
+            brand_label,
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
+                .fg(brand_fg)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
     ];
+    let mut used_width: u16 = brand_w + 2;
 
-    let mut used_width: u16 = 11;
-
-    // Reserve space for right-side status badges
-    let user_badge = match (state.auth.has_anilist(), state.auth.has_mal()) {
-        (true, true) => {
-            let al = state.auth.anilist.username.as_deref().unwrap_or("AL");
-            let mal = state.auth.mal.username.as_deref().unwrap_or("MAL");
-            format!("󰄬 AL:{al} · MAL:{mal}")
+    // Build right-side clickable pills (always ending with a crisp, unmistakable `Help [?]`)
+    let mut right_pills: Vec<(String, Style, crate::state::HomeTopHit)> = Vec::new();
+    if is_sprout {
+        if !state.queue.is_empty() {
+            right_pills.push((
+                format!(" ◆ {} ", state.queue.len()),
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+                crate::state::HomeTopHit::Help,
+            ));
         }
-        (true, false) => format!(
-            "󰄬 AL:{}",
-            state.auth.anilist.username.as_deref().unwrap_or("AniList")
-        ),
-        (false, true) => format!(
-            "󰄬 MAL:{}",
-            state.auth.mal.username.as_deref().unwrap_or("MAL")
-        ),
-        (false, false) => "󰍂 Guest".to_string(),
-    };
-    let queue_badge = if state.queue.is_empty() {
-        String::new()
+        right_pills.push((
+            " [/] Search ".to_string(),
+            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+            crate::state::HomeTopHit::Search,
+        ));
+        right_pills.push((
+            " [s] Settings ".to_string(),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            crate::state::HomeTopHit::Settings,
+        ));
     } else {
-        format!("◆ Queue: {}  ·  ", state.queue.len())
-    };
-    let net_badge = if state.network_mode.is_congested() {
-        format!("[ {} ]  ·  ", state.network_mode.short_tag())
-    } else {
-        String::new()
-    };
-    let profile_badge = format!(
-        "{} {} [P]",
-        state.active_profile_icon, state.active_profile_name
-    );
-    let right_text = format!(
-        "{}{}{}{}  ·  {}  ·  ◈ {} ",
-        queue_badge,
-        net_badge,
-        profile_badge,
-        "",
-        user_badge,
-        theme.name
-    );
-    let right_width = right_text.chars().count() as u16 + 2;
+        let user_badge = match (state.auth.has_anilist(), state.auth.has_mal()) {
+            (true, true) => " ✓ AL+MAL ".to_string(),
+            (true, false) => format!(
+                " ✓ AL:{} ",
+                state.auth.anilist.username.as_deref().unwrap_or("AniList")
+            ),
+            (false, true) => format!(
+                " ✓ MAL:{} ",
+                state.auth.mal.username.as_deref().unwrap_or("MAL")
+            ),
+            (false, false) => " [L] Login ".to_string(),
+        };
+        let auth_color = if state.auth.is_authenticated() {
+            Color::Rgb(80, 250, 123)
+        } else {
+            theme.text_dim
+        };
+        if area.width >= 110 {
+            right_pills.push((
+                format!(" {} {} ", state.active_profile_icon, state.active_profile_name),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                crate::state::HomeTopHit::Profile,
+            ));
+            right_pills.push((
+                user_badge,
+                Style::default().fg(auth_color).add_modifier(Modifier::BOLD),
+                crate::state::HomeTopHit::Login,
+            ));
+        }
+        right_pills.push((
+            " [/] Search ".to_string(),
+            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+            crate::state::HomeTopHit::Search,
+        ));
+    }
+
+    // Always-visible clickable `Help [?]` pill anchored on the far right (Pure Ink & Frame)
+    right_pills.push((
+        " ? Help [?] ".to_string(),
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+        crate::state::HomeTopHit::Help,
+    ));
+
+    let right_width: u16 = right_pills
+        .iter()
+        .map(|(lbl, _, _)| lbl.chars().count() as u16 + 1)
+        .sum::<u16>()
+        .saturating_add(1);
 
     for (num, row, label) in top_bar_shelves(data) {
         let is_active = state.active_row == row;
-        let pill_text = format!(" {}:{} ", num, label);
+        let pill_text = if is_active {
+            format!("[{}:{}]", num, label)
+        } else {
+            format!(" {}:{} ", num, label)
+        };
         let pill_w = pill_text.chars().count() as u16;
         if used_width + pill_w + right_width >= area.width {
             break;
         }
+        state.home_top_hitboxes.push((
+            Rect::new(area.x + used_width, area.y, pill_w, 1),
+            crate::state::HomeTopHit::Shelf(row.clone()),
+        ));
         let style = if is_active {
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
+                .fg(if is_sprout { emerald } else { theme.primary })
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default()
-                .fg(theme.text_dim)
-                .bg(theme.border_idle)
+            Style::default().fg(theme.text_dim)
         };
         spans.push(Span::styled(pill_text, style));
         spans.push(Span::raw(" "));
@@ -410,503 +650,254 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState, data: &HomeDa
         spans.push(Span::raw(" ".repeat(remaining)));
     }
 
-    if area.width >= used_width + right_width {
-        let auth_color = if state.auth.is_authenticated() {
-            Color::Rgb(80, 250, 123)
-        } else {
-            theme.text_dim
-        };
-        if !queue_badge.is_empty() {
-            spans.push(Span::styled(
-                format!("◆ Queue: {}", state.queue.len()),
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled("  ·  ", Style::default().fg(theme.divider)));
+    let mut rx = area.x + area.width.saturating_sub(right_width);
+    for (lbl, style, hit) in right_pills {
+        let w = lbl.chars().count() as u16;
+        if rx + w <= area.x + area.width {
+            state
+                .home_top_hitboxes
+                .push((Rect::new(rx, area.y, w, 1), hit));
+            spans.push(Span::styled(lbl, style));
+            spans.push(Span::raw(" "));
+            rx = rx.saturating_add(w + 1);
         }
-        if state.network_mode.is_congested() {
-            let net_fg = match state.network_mode {
-                crate::config::NetworkMode::CongestedWifi => Color::Rgb(245, 185, 66),
-                crate::config::NetworkMode::UltraSaver => Color::Rgb(80, 220, 145),
-                crate::config::NetworkMode::Normal => theme.text_dim,
-            };
-            spans.push(Span::styled(
-                format!("[ {} ]", state.network_mode.short_tag()),
-                Style::default().fg(net_fg).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled("  ·  ", Style::default().fg(theme.divider)));
-        }
-        spans.push(Span::styled(
-            profile_badge,
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled("  ·  ", Style::default().fg(theme.divider)));
-        spans.push(Span::styled(
-            user_badge,
-            Style::default().fg(auth_color).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled("  ·  ", Style::default().fg(theme.divider)));
-        spans.push(Span::styled(
-            format!("◈ {} ", theme.name),
-            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
-        ));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn build_footer_dock_rows(state: &AppState, width: usize) -> (DockRowPlan<HomeFooterAction>, DockRowPlan<HomeFooterAction>) {
-    let theme = state.theme();
-    let emerald = Color::Rgb(80, 250, 123);
-
-    // ── Row 1: Discovery & System Features + Account / Theme / Live Status ─────
-    let mut explore_left = vec![
-        DockChip {
-            icon: "",
-            key: "[/]",
-            label: "Search".to_string(),
-            key_color: theme.primary,
-            label_color: theme.text,
-            priority: 0,
-            bg: None,
-            action: Some(HomeFooterAction::Search),
-        },
-        DockChip {
-            icon: "◆",
-            key: "[Q]",
-            label: if state.queue.is_empty() {
-                "Queue".to_string()
-            } else {
-                format!("Queue ({})", state.queue.len())
-            },
-            key_color: theme.accent,
-            label_color: theme.text,
-            priority: 2,
-            bg: None,
-            action: Some(HomeFooterAction::Queue),
-        },
-        DockChip {
-            icon: "󰃭",
-            key: "[c]",
-            label: "Calendar".to_string(),
-            key_color: emerald,
-            label_color: theme.text,
-            priority: 1,
-            bg: None,
-            action: Some(HomeFooterAction::Calendar),
-        },
-        DockChip {
-            icon: "󰋽",
-            key: "[w]",
-            label: "Wizard".to_string(),
-            key_color: theme.accent,
-            label_color: theme.text,
-            priority: 2,
-            bg: None,
-            action: Some(HomeFooterAction::Wizard),
-        },
-        DockChip {
-            icon: "",
-            key: "[a]",
-            label: if width >= 156 { "Analytics" } else { "Stats" }.to_string(),
-            key_color: theme.secondary,
-            label_color: theme.text,
-            priority: 4,
-            bg: None,
-            action: Some(HomeFooterAction::Analytics),
-        },
-        DockChip {
-            icon: "◎",
-            key: "[m]",
-            label: "Remote".to_string(),
-            key_color: theme.secondary,
-            label_color: theme.text,
-            priority: 5,
-            bg: None,
-            action: Some(HomeFooterAction::Remote),
-        },
-    ];
-
-    // If room permits cleanly, include Update chip inside Row 1 status or Remote right cluster
-    let mut explore_right: Vec<DockChip<HomeFooterAction>> = Vec::new();
-    if let Some(ref track) = state.now_playing {
-        let short_track: String = track.chars().take(18).collect();
-        explore_right.push(DockChip {
-            icon: "󰐊",
-            key: "[X]",
-            label: format!("Stop ({})", short_track),
-            key_color: Color::Black,
-            label_color: Color::Black,
-            priority: 1,
-            bg: Some(theme.accent),
-            action: Some(HomeFooterAction::StopPlayback),
-        });
-    } else if let Some((_, ep, pct, ref _spd)) = state.active_download {
-        explore_right.push(DockChip {
-            icon: "󰇚",
-            key: "",
-            label: format!("Ep {}: {:.0}%", ep, pct),
-            key_color: Color::Rgb(139, 233, 253),
-            label_color: Color::Rgb(139, 233, 253),
-            priority: 1,
-            bg: None,
-            action: None,
-        });
-    } else if let Some((pct, ref _spd)) = state.update_progress {
-        explore_right.push(DockChip {
-            icon: "󰚰",
-            key: "",
-            label: format!("Updating {:.0}%", pct),
-            key_color: emerald,
-            label_color: emerald,
-            priority: 1,
-            bg: None,
-            action: None,
-        });
-    } else if let Some(ref update) = state.available_update {
-        explore_right.push(DockChip {
-            icon: "󰚰",
-            key: "[U]",
-            label: format!("Update ({})", update.latest_version),
-            key_color: Color::Black,
-            label_color: Color::Black,
-            priority: 1,
-            bg: Some(emerald),
-            action: Some(HomeFooterAction::UpdateNow),
-        });
+/// Airy, full-canvas 2D Anime Poster Gallery exclusive to **Sprout Mode**.
+/// Displays 2–3 full rows of crisp posters for the active category with zero Hero/Telemetry noise.
+fn render_sprout_gallery(frame: &mut Frame, area: Rect, state: &mut AppState, data: &HomeData) {
+    if area.width < 24 || area.height < 10 {
+        return;
     }
-
-    let profile_chip_label: String = state.active_profile_name.chars().take(10).collect();
-    explore_right.push(DockChip {
-        icon: "◈",
-        key: "[P]",
-        label: if profile_chip_label.is_empty() {
-            "Profile".to_string()
-        } else {
-            profile_chip_label
-        },
-        key_color: theme.accent,
-        label_color: theme.text,
-        priority: 4,
-        bg: None,
-        action: Some(HomeFooterAction::Profile),
-    });
-    explore_right.push(DockChip {
-        icon: "◈",
-        key: "[T]",
-        label: theme.name.to_string(),
-        key_color: theme.secondary,
-        label_color: theme.text,
-        priority: 3,
-        bg: None,
-        action: Some(HomeFooterAction::Theme),
-    });
-    explore_right.push(DockChip {
-        icon: "󰄬",
-        key: "[L]",
-        label: match (state.auth.has_anilist(), state.auth.has_mal()) {
-            (true, true) => "AL+MAL".to_string(),
-            (true, false) => state
-                .auth
-                .anilist
-                .username
-                .as_deref()
-                .unwrap_or("AniList")
-                .to_string(),
-            (false, true) => format!(
-                "MAL:{}",
-                state.auth.mal.username.as_deref().unwrap_or("MAL")
-            ),
-            (false, false) => "Login".to_string(),
-        },
-        key_color: if state.auth.is_authenticated() { emerald } else { theme.primary },
-        label_color: if state.auth.is_authenticated() { emerald } else { theme.text },
-        priority: 2,
-        bg: None,
-        action: Some(HomeFooterAction::Login),
-    });
-
-    // If nothing dynamic is playing/downloading/updating and width is narrow, shrink Priority 6 quietly
-    let _ = &mut explore_left;
-
-    let row1 = build_dock_row_plan(
-        " EXPLORE ",
-        theme.primary,
-        theme.border_idle,
-        explore_left,
-        explore_right,
-        width,
-    );
-
-    // ── Row 2: Card & Navigation Controls + Settings / Help / Quit ─────────────
-    let mut actions_left = vec![
-        DockChip {
-            icon: "▸",
-            key: "[hjkl]",
-            label: "Move".to_string(),
-            key_color: theme.secondary,
-            label_color: theme.text_dim,
-            priority: 3,
-            bg: None,
-            action: None,
-        },
-        DockChip {
-            icon: "",
-            key: "[1-6]",
-            label: "Shelf".to_string(),
-            key_color: theme.secondary,
-            label_color: theme.text_dim,
-            priority: 6,
-            bg: None,
-            action: None,
-        },
-        DockChip {
-            icon: "󰘳",
-            key: "[Enter]",
-            label: "Watch".to_string(),
-            key_color: Color::White,
-            label_color: theme.text,
-            priority: 0,
-            bg: None,
-            action: Some(HomeFooterAction::OpenDetail),
-        },
-        DockChip {
-            icon: "",
-            key: "[r]",
-            label: "Resume".to_string(),
-            key_color: theme.primary,
-            label_color: theme.text,
-            priority: 1,
-            bg: None,
-            action: Some(HomeFooterAction::Resume),
-        },
-        DockChip {
-            icon: "󰋜",
-            key: "[+]",
-            label: "Watchlist".to_string(),
-            key_color: theme.accent,
-            label_color: theme.text,
-            priority: 2,
-            bg: None,
-            action: Some(HomeFooterAction::Watchlist),
-        },
-    ];
-
-    if state.active_row == CategoryRow::ContinueWatching || state.active_row == CategoryRow::Watchlist {
-        actions_left.push(DockChip {
-            icon: "󰅖",
-            key: "[x]",
-            label: "Remove".to_string(),
-            key_color: Color::Rgb(255, 85, 85),
-            label_color: Color::Rgb(255, 130, 130),
-            priority: 4,
-            bg: None,
-            action: Some(HomeFooterAction::Remove),
-        });
-    }
-
-    actions_left.push(DockChip {
-        icon: "↺",
-        key: "[R]",
-        label: "Refresh".to_string(),
-        key_color: theme.text_dim,
-        label_color: theme.text_dim,
-        priority: 5,
-        bg: None,
-        action: Some(HomeFooterAction::Refresh),
-    });
-
-    let actions_right = vec![
-        DockChip {
-            icon: "󰒓",
-            key: "[s]",
-            label: "Settings".to_string(),
-            key_color: theme.primary,
-            label_color: theme.text,
-            priority: 2,
-            bg: None,
-            action: Some(HomeFooterAction::Settings),
-        },
-        DockChip {
-            icon: "",
-            key: "[?]",
-            label: "Help".to_string(),
-            key_color: theme.accent,
-            label_color: theme.text,
-            priority: 0,
-            bg: None,
-            action: Some(HomeFooterAction::Help),
-        },
-        DockChip {
-            icon: "󰈆",
-            key: "[q]",
-            label: "Quit".to_string(),
-            key_color: theme.text_dim,
-            label_color: theme.text_dim,
-            priority: 1,
-            bg: None,
-            action: Some(HomeFooterAction::Quit),
-        },
-    ];
-
-    let row2 = build_dock_row_plan(
-        " ACTIONS ",
-        theme.secondary,
-        theme.border_idle,
-        actions_left,
-        actions_right,
-        width,
-    );
-
-    (row1, row2)
-}
-
-/// Hit-test a left-click inside the 2-row Home Command Dock (`FOOTER_HEIGHT = 3`).
-pub fn footer_action_at(state: &AppState, width: u16, height: u16, mx: u16, my: u16) -> Option<HomeFooterAction> {
-    let dock_top = height.saturating_sub(FOOTER_HEIGHT);
-    if my <= dock_top || my >= height {
-        return None;
-    }
-    let (row1, row2) = build_footer_dock_rows(state, width as usize);
-    let target = if my == dock_top + 1 { &row1 } else { &row2 };
-    target
-        .hitboxes
-        .iter()
-        .find(|(x0, x1, _)| mx >= *x0 && mx < *x1)
-        .map(|(_, _, act)| *act)
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = state.theme();
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(theme.divider));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let emerald = Color::Rgb(52, 211, 153);
 
-    let (row1, row2) = build_footer_dock_rows(state, inner.width as usize);
-    frame.render_widget(Paragraph::new(vec![row1.line, row2.line]), inner);
-}
-
-/// 3-Zone Widescreen Hero Stage at the top: Cover Frame + Editorial Info + Telemetry HUD.
-fn render_featured(frame: &mut Frame, area: Rect, state: &mut AppState, anime: Option<&Anime>, data: &HomeData) {
-    let theme = state.theme();
-
-    let banner = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.primary))
-        .title(Span::styled(
-            "  FEATURED SPOTLIGHT ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
-                .add_modifier(Modifier::BOLD),
-        ));
-    let inner = banner.inner(area);
-    frame.render_widget(banner, area);
-
-    let Some(anime) = anime else {
-        let msg = vec![
-            Line::from(Span::styled(
-                " 󰑮 Syncing Anime Library...",
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Fetching trending anime and episode updates from AniList...",
-                Style::default().fg(theme.text_dim),
-            )),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(" [/] Live Search", Style::default().fg(theme.secondary)),
-                Span::styled("   ·   ", Style::default().fg(theme.divider)),
-                Span::styled(format!("󰃭 [T] Theme: {}", theme.name), Style::default().fg(theme.text_dim)),
-            ]),
-        ];
-        frame.render_widget(Paragraph::new(msg).wrap(ratatui::widgets::Wrap { trim: true }), inner);
+    // Pick a guaranteed non-empty active shelf
+    let active_row = if !row_items(&state.active_row, data).is_empty() {
+        state.active_row.clone()
+    } else if let Some((_, first_row, _)) = top_bar_shelves(data).into_iter().next() {
+        state.active_row = first_row.clone();
+        first_row
+    } else {
+        let empty = Paragraph::new("Loading your anime library…")
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(theme.text_dim));
+        frame.render_widget(empty, area);
         return;
     };
 
-    let show_hud = inner.width >= 104;
-    let cols = if show_hud {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(11), // Glove-fit 9x6 Portrait Cover Frame
-                Constraint::Length(2),  // Breathing spacer
-                Constraint::Min(0),     // Editorial Metadata & CTA Deck
-                Constraint::Length(30), // Right Telemetry HUD (29 inner cols, zero clipping)
-            ])
-            .split(inner)
-    } else {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(11), // Glove-fit 9x6 Portrait Cover Frame
-                Constraint::Length(2),  // Breathing spacer
-                Constraint::Min(0),     // Editorial Metadata & CTA Deck
-            ])
-            .split(inner)
-    };
-
-    // ── Zone 1: Portrait Cover Frame ─────────────────────────────────────────
-    let cover_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_idle));
-    let cover_inner = cover_block.inner(cols[0]);
-    frame.render_widget(cover_block, cols[0]);
-
-    let cover_occluded = active_modal_rect(frame.area(), state)
-        .is_some_and(|m| m.intersects(cover_inner));
-    if state.has_image_support() && !cover_occluded {
-        if let Some(cover) = state
-            .banner_cache
-            .get_mut(&anime.id)
-            .or_else(|| state.anime_banners.get_mut(&anime.id))
-        {
-            frame.render_stateful_widget(
-                crate::ui::components::cover::hd_image_widget(),
-                cover_inner,
-                cover,
-            );
-        } else {
-            let label = if state.cover_failed_anime_id == Some(anime.id) {
-                if cover_inner.width < 18 { "N/A" } else { "Cover unavailable" }
-            } else if cover_inner.width < 18 {
-                "󰑮 ..."
-            } else {
-                "󰑮 Loading cover..."
-            };
-            let loading = Paragraph::new(label)
-                .style(Style::default().fg(theme.text_dim))
-                .alignment(Alignment::Center);
-            frame.render_widget(loading, cover_inner);
-        }
-    } else {
-        frame.render_widget(
-            HalfblockCover {
-                anime_id: anime.id,
-                title: anime.display_title(),
-            },
-            cover_inner,
-        );
+    let (row_key, _short, title, _badge) = row_meta(&active_row);
+    let items = row_items(&active_row, data);
+    if items.is_empty() {
+        return;
     }
 
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Hairline divider
+            Constraint::Length(1), // Clean category header + page counter
+            Constraint::Min(8),    // 2D multi-row poster grid
+        ])
+        .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(chunks[0].width as usize),
+            Style::default().fg(theme.border_idle),
+        )),
+        chunks[0],
+    );
+
+    let grid_area = Rect::new(
+        chunks[2].x.saturating_add(2),
+        chunks[2].y,
+        chunks[2].width.saturating_sub(4),
+        chunks[2].height,
+    );
+    let has_sb = chunks[2].width >= 44;
+    let usable_w = grid_area.width.saturating_sub(if has_sb { 2 } else { 0 });
+
+    let geom = solve_card_geometry(grid_area.height, state.poster_size, state.home_rows, true);
+    let (cols, card_w) = compute_row_card_metrics_for_geom(usable_w, geom);
+    let cols = cols.max(1);
+    state.sprout_grid_cols = cols;
+
+    let row_gap = geom.row_gap;
+    let row_pitch = geom.card_h + row_gap;
+    let visible_rows = geom.visible_rows.max(1);
+    let total_rows = items.len().div_ceil(cols);
+
+    let cursor = state.row_offset(row_key).min(items.len().saturating_sub(1));
+    state.row_offsets.insert(row_key.to_string(), cursor);
+    let cursor_row = cursor / cols;
+
+    let mut scroll_row = *state.sprout_grid_scroll.get(row_key).unwrap_or(&0);
+    if cursor_row < scroll_row {
+        scroll_row = cursor_row;
+    } else if cursor_row >= scroll_row + visible_rows {
+        scroll_row = cursor_row + 1 - visible_rows;
+    }
+    scroll_row = scroll_row.min(total_rows.saturating_sub(visible_rows));
+    state.sprout_grid_scroll.insert(row_key.to_string(), scroll_row);
+
+    let start_idx = scroll_row * cols;
+    let end_idx = (start_idx + visible_rows * cols).min(items.len());
+
+    // Header row: clean category title + subtle navigation hint + counter
+    let left_hdr = format!("  {} ({})", title, items.len());
+    let right_hdr = format!(
+        "Tab / 1–6 Switch Shelf  ·  [{}-{} / {}]  ",
+        start_idx + 1,
+        end_idx,
+        items.len()
+    );
+    let pad = (chunks[1].width as usize)
+        .saturating_sub(left_hdr.chars().count() + right_hdr.chars().count());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(left_hdr, Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(right_hdr, Style::default().fg(theme.text_dim)),
+        ])),
+        chunks[1],
+    );
+
+    // Queue next-row lookahead thumbnails proactively
+    let prefetch_end = (end_idx + cols).min(items.len());
+    for anime in &items[end_idx..prefetch_end] {
+        state.queue_cover_if_needed(anime, crate::state::CoverPriority::Prefetch);
+    }
+
+    let ranked = matches!(active_row, CategoryRow::Trending | CategoryRow::Popular | CategoryRow::TopRated);
+    for (slot, idx) in (start_idx..end_idx).enumerate() {
+        let r = slot / cols;
+        let c = slot % cols;
+        let anime = &items[idx];
+        let x = grid_area.x + (c as u16) * (card_w + CARD_GAP);
+        let y = grid_area.y + (r as u16) * row_pitch;
+        let card_h = geom.card_h.min(grid_area.bottom().saturating_sub(y));
+        if card_h < 6 || x + card_w > grid_area.right() {
+            continue;
+        }
+        let rect = Rect::new(x, y, card_w, card_h);
+        let selected = idx == cursor;
+        let progress = data.progress_labels.get(&anime.id).map(String::as_str);
+        let rank = if ranked { Some(idx + 1) } else { None };
+        let src_tag = if active_row == CategoryRow::Watchlist {
+            data.watchlist_sources.get(&anime.id).copied()
+        } else {
+            None
+        };
+        let w_status = if active_row == CategoryRow::Watchlist {
+            data.watchlist_statuses.get(&anime.id).copied()
+        } else {
+            None
+        };
+        state.ui_hitboxes.push((
+            rect,
+            crate::state::ContextTarget::HomeAnime {
+                anime: anime.clone(),
+                row: active_row.clone(),
+                index: idx,
+            },
+        ));
+        render_card_with_source(frame, rect, anime, selected, rank, progress, src_tag, w_status, state);
+    }
+
+    // Subtle right-edge scrollbar when category spans multiple vertical rows
+    if has_sb && total_rows > visible_rows && grid_area.height >= 4 {
+        let sb_x = chunks[2].right().saturating_sub(2);
+        let sb_h = grid_area.height as usize;
+        let thumb_h = ((sb_h * visible_rows) / total_rows.max(1)).clamp(2, sb_h);
+        let max_scroll = total_rows.saturating_sub(visible_rows).max(1);
+        let thumb_top = (scroll_row * sb_h.saturating_sub(thumb_h)) / max_scroll;
+        let mut sb_lines = Vec::with_capacity(sb_h);
+        for row_y in 0..sb_h {
+            if row_y >= thumb_top && row_y < thumb_top + thumb_h {
+                sb_lines.push(Line::from(Span::styled("█", Style::default().fg(emerald))));
+            } else {
+                sb_lines.push(Line::from(Span::styled("│", Style::default().fg(theme.border_idle))));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(sb_lines),
+            Rect::new(sb_x, grid_area.y, 1, grid_area.height),
+        );
+    }
+}
+
+/// Compact 5-row Savage Command Deck: Editorial Identity + Clickable Actions + Live Telemetry HUD.
+/// Eliminates redundant mini-cover and blank filler rows so 2–3 full shelves fit cleanly below.
+fn render_featured(frame: &mut Frame, area: Rect, state: &mut AppState, anime: Option<&Anime>, data: &HomeData) {
+    let theme = state.theme();
+
+    let Some(anime) = anime else {
+        let banner = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border_idle))
+            .title(Span::styled(
+                " ✦ SAVAGE DECK ",
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            ));
+        let inner = banner.inner(area);
+        frame.render_widget(banner, area);
+        let msg = vec![Line::from(vec![
+            Span::styled(" 󰑮 Syncing Anime Library… ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" ·  ", Style::default().fg(theme.divider)),
+            Span::styled(" [/] Live Search", Style::default().fg(theme.secondary)),
+            Span::styled("  ·  ", Style::default().fg(theme.divider)),
+            Span::styled(format!("◈ [T] Theme: {}", theme.name), Style::default().fg(theme.text_dim)),
+        ])];
+        frame.render_widget(Paragraph::new(msg), inner);
+        return;
+    };
+
     // ── Shared Metadata Preparation ──────────────────────────────────────────
-    let (_, _, _, badge_word) = row_meta(&state.active_row);
-    let active_idx = {
-        let (key, _, _, _) = row_meta(&state.active_row);
-        state.row_offset(key) + 1
-    };
+    let (row_key, _, _, badge_word) = row_meta(&state.active_row);
+    let active_idx = state.row_offset(row_key) + 1;
     let focus_chip = match state.active_row {
-        CategoryRow::Trending | CategoryRow::TopRated => format!(" {} #{} ", badge_word, active_idx),
-        _ => format!(" {} ", badge_word),
+        CategoryRow::Trending | CategoryRow::TopRated | CategoryRow::Popular => {
+            format!("{} #{}", badge_word, active_idx)
+        }
+        _ => badge_word.to_string(),
     };
+
+    let show_hud = area.width >= 106 && area.height >= 5;
+    let mut banner = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.primary))
+        .title(Line::from(vec![
+            Span::styled(
+                " ✦ SAVAGE DECK ",
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("· ", Style::default().fg(theme.divider)),
+            Span::styled(
+                format!("{} ", focus_chip),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    if show_hud {
+        banner = banner.title(
+            Line::from(Span::styled(
+                " ◈ TELEMETRY ",
+                Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
+    let inner = banner.inner(area);
+    frame.render_widget(banner, area);
+
+    if inner.width < 20 || inner.height == 0 {
+        return;
+    }
 
     let fmt = anime.format.as_deref().unwrap_or("TV");
     let year = anime.season_year.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string());
@@ -914,7 +905,6 @@ fn render_featured(frame: &mut Frame, area: Rect, state: &mut AppState, anime: O
     let status = anime.status.as_deref().unwrap_or("UNKNOWN");
     let title = anime.display_title();
     let native = anime.title_native.as_deref().unwrap_or("");
-
     let watched = state
         .banner_progress
         .filter(|(anime_id, _)| *anime_id == anime.id)
@@ -922,179 +912,235 @@ fn render_featured(frame: &mut Frame, area: Rect, state: &mut AppState, anime: O
         .unwrap_or(0);
     let in_watchlist = data.watchlist.iter().any(|item| item.id == anime.id);
 
-    let play_label = if let Some(next_ep) = data.resume_next.get(&anime.id) {
-        format!("  Continue E{} ", next_ep)
+    // Ultra-compact 1-line inner mode for short terminals (height < 22 -> hero_h = 3)
+    if inner.height < 3 {
+        let score_s = anime
+            .score
+            .map(|s| format!(" {:.1}", s as f32 / 10.0))
+            .unwrap_or_else(|| " --".to_string());
+        let line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                truncate_chars(title, (inner.width as usize).saturating_sub(36)),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(theme.divider)),
+            Span::styled(format!("{} {} · {}", fmt, year, eps), Style::default().fg(theme.text_dim)),
+            Span::styled("  ·  ", Style::default().fg(theme.divider)),
+            Span::styled(score_s, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        ]);
+        frame.render_widget(Paragraph::new(line), inner);
+        return;
+    }
+
+    let cols = if show_hud {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(0),     // Left: Editorial Identity + Synopsis + Clickable Actions
+                Constraint::Length(42), // Right: Live Compact 3-Row Telemetry HUD (zero clipping)
+            ])
+            .split(inner)
     } else {
-        "  Start E1 ".to_string()
-    };
-    let watchlist_label = if in_watchlist {
-        " 󰄬 In Watchlist "
-    } else {
-        " + Watchlist "
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0)])
+            .split(inner)
     };
 
-    // ── Zone 2: Editorial Metadata (Strictly 8 lines — zero clipping) ─────────
-    let center_w = cols[2].width as usize;
+    // ── Left Zone (3 tight rows, zero dead whitespace) ────────────────────────
+    let left_area = Rect::new(
+        cols[0].x.saturating_add(1),
+        cols[0].y,
+        cols[0].width.saturating_sub(2),
+        cols[0].height,
+    );
+    let center_w = left_area.width as usize;
 
-    // Row 0: Focus Pill + Specs
-    let mut row0_spans = vec![
-        Span::styled(
-            focus_chip,
-            Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("   ", Style::default()),
-        Span::styled(format!("{} {}", fmt, year), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-        Span::styled("  ·  ", Style::default().fg(theme.divider)),
-        Span::styled(eps, Style::default().fg(theme.text)),
-        Span::styled("  ·  ", Style::default().fg(theme.divider)),
-        Span::styled(status, Style::default().fg(theme.text_dim)),
-    ];
-    if !show_hud {
-        if let Some(s) = anime.score {
+    // Row 0: Title + Native + Specs + Inline Genre Chips (strictly display-width budgeted)
+    let specs_str = format!("{} {} · {} · {}", fmt, year, eps, status);
+    let specs_w = crate::ui::bidi::display_width(&specs_str);
+    let mut row0_spans: Vec<Span<'static>> = Vec::new();
+    let mut row0_used = 0usize;
+
+    let max_title_w = center_w.saturating_sub(specs_w + 4).max(16);
+    let title_disp = truncate_chars(title, max_title_w);
+    row0_used += crate::ui::bidi::display_width(&title_disp);
+    row0_spans.push(Span::styled(
+        title_disp,
+        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+    ));
+
+    if !native.is_empty() {
+        let native_w = crate::ui::bidi::display_width(native);
+        if row0_used + native_w + 5 + specs_w + 4 <= center_w {
             row0_spans.push(Span::styled("  ·  ", Style::default().fg(theme.divider)));
             row0_spans.push(Span::styled(
-                format!(" {:.1}", s as f32 / 10.0),
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                native.to_string(),
+                Style::default().fg(theme.text_dim).add_modifier(Modifier::ITALIC),
             ));
+            row0_used += native_w + 5;
         }
     }
 
-    // Row 1: Title + Native Subtitle (single line)
-    let title_budget = center_w.saturating_sub(2);
-    let mut title_spans = Vec::new();
-    if !native.is_empty() && title.chars().count() + native.chars().count() + 5 <= title_budget {
-        title_spans.push(Span::styled(
-            title,
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+    if row0_used + specs_w + 3 <= center_w {
+        row0_spans.push(Span::styled("   ", Style::default()));
+        row0_spans.push(Span::styled(
+            specs_str,
+            Style::default().fg(theme.text_dim),
         ));
-        title_spans.push(Span::styled("  ·  ", Style::default().fg(theme.divider)));
-        title_spans.push(Span::styled(
-            native,
-            Style::default().fg(theme.text_dim).add_modifier(Modifier::ITALIC),
-        ));
-    } else {
-        title_spans.push(Span::styled(
-            truncate_chars(title, title_budget),
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-        ));
+        row0_used += specs_w + 3;
     }
 
-    // Row 2: Curated Genre Pills (max 4, guaranteed single line)
-    let mut genre_spans = Vec::new();
-    let mut g_used = 0usize;
-    for genre in anime.genre_list().into_iter().take(4) {
-        let chip = format!(" {} ", genre);
-        let chip_len = chip.chars().count() + 1;
-        if g_used + chip_len > center_w {
+    if !show_hud {
+        if let Some(s) = anime.score {
+            let sc = format!("   {:.1}", s as f32 / 10.0);
+            let sc_w = crate::ui::bidi::display_width(&sc);
+            if row0_used + sc_w <= center_w {
+                row0_spans.push(Span::styled(
+                    sc,
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ));
+                row0_used += sc_w;
+            }
+        }
+    }
+
+    // Append up to 3 compact genre tags on Row 0 (Pure Ink — colored text, zero bg slabs)
+    let mut genres_added = 0usize;
+    for genre in anime.genre_list().into_iter().take(3) {
+        let sep = if genres_added == 0 { "   " } else { " · " };
+        let chip_w = crate::ui::bidi::display_width(sep) + crate::ui::bidi::display_width(&genre);
+        if row0_used + chip_w > center_w {
             break;
         }
-        genre_spans.push(Span::styled(
-            chip,
-            Style::default().fg(theme.accent).bg(theme.border_idle),
+        row0_spans.push(Span::styled(sep, Style::default().fg(theme.divider)));
+        row0_spans.push(Span::styled(
+            genre,
+            Style::default().fg(theme.accent),
         ));
-        genre_spans.push(Span::raw(" "));
-        g_used += chip_len;
-    }
-    if genre_spans.is_empty() {
-        genre_spans.push(Span::styled(" Anime ", Style::default().fg(theme.text_dim).bg(theme.border_idle)));
+        row0_used += chip_w;
+        genres_added += 1;
     }
 
-    // Rows 4-5: Strictly 2-sentence clean summary (full synopsis lives on Detail screen)
-    let raw_desc = anime
-        .description
-        .as_deref()
-        .unwrap_or("No description available.");
-    let cleaned_desc = clean_synopsis_single_line(raw_desc);
-    let line_budget = center_w.saturating_sub(1);
-    let summary_desc = summarize_two_sentences(&cleaned_desc, line_budget.saturating_mul(2));
-    let (syn_line1, syn_line2) = wrap_two_lines(&summary_desc, line_budget);
-
-    // Row 6: Optional external player launch status OR breathing spacer
+    // Row 1: Active Player Badge (if playing) OR Crisp Single-Line Synopsis
     let launch_status = state
         .last_played
         .as_deref()
         .filter(|_| state.last_played_anime_id == Some(anime.id));
-    let row6 = if let Some(status_msg) = launch_status {
+    let row1 = if let Some(status_msg) = launch_status {
         Line::from(vec![
             Span::styled(
-                " 󰐊 Player Active ",
+                "[󰐊 Playing]",
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(theme.secondary)
+                    .fg(theme.secondary)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
             Span::styled(
-                truncate_chars(status_msg, center_w.saturating_sub(20)),
+                truncate_chars(status_msg, center_w.saturating_sub(14)),
                 Style::default().fg(theme.text_dim),
             ),
         ])
     } else {
-        Line::from("")
+        let raw_desc = anime
+            .description
+            .as_deref()
+            .unwrap_or("No synopsis available.");
+        let cleaned_desc = clean_synopsis_single_line(raw_desc);
+        Line::from(Span::styled(
+            truncate_chars(&cleaned_desc, center_w),
+            Style::default().fg(theme.text_dim),
+        ))
     };
 
-    // Row 7: Tactile Action Deck (Always Visible)
-    let row7 = Line::from(vec![
-        Span::styled(
+    // Row 2: Clickable Tactile Action Strip with real mouse hitboxes (`HomeHeroHit`, Pure Ink)
+    let play_label = if let Some(next_ep) = data.resume_next.get(&anime.id) {
+        format!("[  Continue E{} ]", next_ep)
+    } else {
+        "[  Start E1 ]".to_string()
+    };
+    let watchlist_label = if in_watchlist {
+        "[ 󰄬 Watchlist ]".to_string()
+    } else {
+        "[ + Watchlist ]".to_string()
+    };
+
+    let action_defs: Vec<(String, Style, HomeHeroHit)> = vec![
+        (
             play_label,
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::White)
+                .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
+            HomeHeroHit::Play,
         ),
-        Span::raw("  "),
-        Span::styled(
+        (
             watchlist_label,
             Style::default()
-                .fg(Color::Black)
-                .bg(if in_watchlist { theme.secondary } else { theme.accent })
+                .fg(if in_watchlist { theme.secondary } else { theme.accent })
                 .add_modifier(Modifier::BOLD),
+            HomeHeroHit::Watchlist,
         ),
-        Span::raw("  "),
-        Span::styled(
-            " 󰘳 [d] Details ",
-            Style::default().fg(theme.text).bg(theme.divider),
+        (
+            "[d] Details".to_string(),
+            Style::default().fg(theme.text),
+            HomeHeroHit::Details,
         ),
-        Span::raw("  "),
-        Span::styled(
-            "  [r] Resume ",
-            Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD),
+        (
+            "[r] Resume".to_string(),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+            HomeHeroHit::Resume,
         ),
-        Span::raw("  "),
-        Span::styled(
-            " 󰋽 [w] Wizard ",
-            Style::default().fg(theme.accent).bg(theme.border_idle),
+        (
+            "[w] Wizard".to_string(),
+            Style::default().fg(theme.accent),
+            HomeHeroHit::Wizard,
         ),
-    ]);
-
-    let center_lines = vec![
-        Line::from(row0_spans),
-        Line::from(title_spans),
-        Line::from(genre_spans),
-        Line::from(""),
-        Line::from(Span::styled(syn_line1, Style::default().fg(theme.text_dim))),
-        Line::from(Span::styled(syn_line2, Style::default().fg(theme.text_dim))),
-        row6,
-        row7,
     ];
-    frame.render_widget(Paragraph::new(center_lines), cols[2]);
 
-    // ── Zone 3: Right Telemetry HUD ──────────────────────────────────────────
+    let action_y = left_area.y.saturating_add(2);
+    let mut ax = left_area.x;
+    let mut row2_spans: Vec<Span<'static>> = Vec::new();
+    for (idx, (lbl, style, hit)) in action_defs.into_iter().enumerate() {
+        let w = crate::ui::bidi::display_width(&lbl) as u16;
+        let gap: u16 = if idx == 0 { 0 } else { 2 };
+        if ax + gap + w > left_area.right() {
+            break;
+        }
+        if gap > 0 {
+            row2_spans.push(Span::raw("  "));
+            ax = ax.saturating_add(gap);
+        }
+        state
+            .home_hero_hitboxes
+            .push((Rect::new(ax, action_y, w, 1), hit));
+        row2_spans.push(Span::styled(lbl, style));
+        ax = ax.saturating_add(w);
+    }
+
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(row0_spans), row1, Line::from(row2_spans)]),
+        left_area,
+    );
+
+    // ── Right Zone: Compact 3-Row Live Telemetry HUD ──────────────────────────
     if show_hud {
         let hud_block = Block::default()
             .borders(Borders::LEFT)
             .border_style(Style::default().fg(theme.divider));
-        let hud_inner = hud_block.inner(cols[3]);
-        frame.render_widget(hud_block, cols[3]);
+        let hud_inner = hud_block.inner(cols[1]);
+        frame.render_widget(hud_block, cols[1]);
 
         let score_val = anime.score.map(|s| s as f32 / 10.0);
         let score_text = score_val
-            .map(|v| format!(" {:.1} / 10", v))
+            .map(|v| format!(" {:.1}", v))
             .unwrap_or_else(|| " N/A".to_string());
-        let score_fill = score_val.map(|v| ((v / 10.0) * 10.0).round() as usize).unwrap_or(0).min(10);
+        let score_fill = score_val
+            .map(|v| ((v / 10.0) * 10.0).round() as usize)
+            .unwrap_or(0)
+            .min(10);
         let score_tier = match anime.score.unwrap_or(0) {
             85..=100 => "Acclaimed",
             75..=84 => "Top Pick",
@@ -1105,9 +1151,9 @@ fn render_featured(frame: &mut Frame, area: Rect, state: &mut AppState, anime: O
 
         let total_eps = anime.episodes.unwrap_or(0).max(0) as usize;
         let prog_text = if total_eps > 0 {
-            format!("{} / {} EPS", watched, total_eps)
+            format!("{:>2}/{}", watched, total_eps)
         } else {
-            format!("{} WATCHED", watched)
+            format!("{} EP", watched)
         };
         let (prog_fill, prog_pct_label) = if total_eps > 0 {
             let pct = ((watched as f32 / total_eps as f32).clamp(0.0, 1.0) * 100.0).round() as usize;
@@ -1116,56 +1162,56 @@ fn render_featured(frame: &mut Frame, area: Rect, state: &mut AppState, anime: O
         } else if watched > 0 {
             (10, "Active".to_string())
         } else {
-            (0, "Unwatched".to_string())
+            (0, "0%".to_string())
         };
 
-        let audio_tag = if anime.has_dub() { "SUB / DUB" } else { "SUB ONLY" };
+        let audio_tag = if anime.has_dub() { "SUB/DUB" } else { "SUB ONLY" };
         let shader_tag = match state.anime4k_mode {
-            crate::config::Anime4KMode::Off => None,
-            crate::config::Anime4KMode::Balanced => Some("◈ A4K 2x"),
-            crate::config::Anime4KMode::Ultra => Some("◈ A4K 4K"),
+            crate::config::Anime4KMode::Off => "A4K:Off",
+            crate::config::Anime4KMode::Balanced => "A4K:2x",
+            crate::config::Anime4KMode::Ultra => "A4K:4K",
         };
-
-        let mut audio_line = vec![
-            Span::styled("  AUDIO  ", Style::default().fg(theme.text_dim)),
-            Span::styled(
-                format!(" {} ", audio_tag),
-                Style::default().fg(theme.text).bg(theme.border_idle).add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if let Some(sh) = shader_tag {
-            audio_line.push(Span::raw(" "));
-            audio_line.push(Span::styled(sh, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)));
-        }
+        let net_tag = state.network_mode.short_tag();
 
         let hud_lines = vec![
-            Line::from(Span::styled(
-                "  TELEMETRY",
-                Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD),
-            )),
             Line::from(vec![
-                Span::styled("  SCORE   ", Style::default().fg(theme.text_dim)),
-                Span::styled(score_text, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
+                Span::styled(" SCORE ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!("{:<6} ", score_text),
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled("█".repeat(score_fill), Style::default().fg(theme.accent)),
                 Span::styled("░".repeat(10usize.saturating_sub(score_fill)), Style::default().fg(theme.divider)),
-                Span::styled(format!("  {}", score_tier), Style::default().fg(theme.text_dim)),
-            ]),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("  WATCH   ", Style::default().fg(theme.text_dim)),
-                Span::styled(prog_text, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" {}", score_tier), Style::default().fg(theme.text_dim)),
             ]),
             Line::from(vec![
-                Span::raw("  "),
+                Span::styled(" WATCH ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!("{:<6} ", prog_text),
+                    Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled("█".repeat(prog_fill), Style::default().fg(theme.primary)),
                 Span::styled("░".repeat(10usize.saturating_sub(prog_fill)), Style::default().fg(theme.divider)),
-                Span::styled(format!("  {}", prog_pct_label), Style::default().fg(theme.text_dim)),
+                Span::styled(format!(" {}", prog_pct_label), Style::default().fg(theme.text_dim)),
             ]),
-            Line::from(""),
-            Line::from(audio_line),
+            Line::from(vec![
+                Span::styled(" AUDIO ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    audio_tag,
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · ", Style::default().fg(theme.divider)),
+                Span::styled(
+                    shader_tag,
+                    Style::default().fg(if matches!(state.anime4k_mode, crate::config::Anime4KMode::Off) {
+                        theme.text_dim
+                    } else {
+                        theme.secondary
+                    }),
+                ),
+                Span::styled(" · ", Style::default().fg(theme.divider)),
+                Span::styled(net_tag, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            ]),
         ];
         frame.render_widget(Paragraph::new(hud_lines), hud_inner);
     }
@@ -1259,7 +1305,8 @@ fn render_rows(frame: &mut Frame, area: Rect, state: &mut AppState, data: &HomeD
         })
         .unwrap_or(0);
 
-    let (start_idx, heights) = compute_shelf_layout(&tiers, area.height, active_tier_idx);
+    let geom = solve_card_geometry(area.height, state.poster_size, state.home_rows, false);
+    let (start_idx, heights) = compute_shelf_layout_with_geom(&tiers, area.height, active_tier_idx, geom);
     let constraints: Vec<Constraint> = heights.iter().map(|&h| Constraint::Length(h)).collect();
 
     let tier_areas = Layout::default()
@@ -1272,16 +1319,16 @@ fn render_rows(frame: &mut Frame, area: Rect, state: &mut AppState, data: &HomeD
             break;
         }
         match tier {
-            ShelfTier::BentoSplit => render_bento_split(frame, tier_areas[i], state, data),
-            ShelfTier::Single(row) => render_single_row(frame, tier_areas[i], state, row, data),
+            ShelfTier::BentoSplit => render_bento_split(frame, tier_areas[i], state, data, geom),
+            ShelfTier::Single(row) => render_single_row(frame, tier_areas[i], state, row, data, geom),
         }
     }
 }
 
 /// Render Continue Watching (1-2 cards) docked side-by-side with My Watchlist in one Bento tier.
-fn render_bento_split(frame: &mut Frame, area: Rect, state: &mut AppState, data: &HomeData) {
+fn render_bento_split(frame: &mut Frame, area: Rect, state: &mut AppState, data: &HomeData, geom: CardGeometry) {
     let theme = state.theme();
-    let left_w = bento_left_width(data.continue_watching.len());
+    let left_w = bento_left_width_for(data.continue_watching.len(), geom.min_card_w);
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -1296,18 +1343,20 @@ fn render_bento_split(frame: &mut Frame, area: Rect, state: &mut AppState, data:
     let cw_active = state.active_row == CategoryRow::ContinueWatching;
     let cw_border = if cw_active { theme.primary } else { theme.border_idle };
     let cw_title_style = if cw_active {
-        Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)
+    };
+    let cw_title = if left_w < 28 {
+        format!("  Continue ({}) ", data.continue_watching.len())
+    } else {
+        format!("  Continue Watching ({}) ", data.continue_watching.len())
     };
     let cw_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(cw_border))
-        .title(Span::styled(
-            format!("  Continue Watching ({}) ", data.continue_watching.len()),
-            cw_title_style,
-        ));
+        .title(Span::styled(cw_title, cw_title_style));
     let cw_inner = cw_block.inner(cols[0]);
     frame.render_widget(cw_block, cols[0]);
 
@@ -1315,12 +1364,12 @@ fn render_bento_split(frame: &mut Frame, area: Rect, state: &mut AppState, data:
     let cw_vis_n = data.continue_watching.len().min(2);
     let cw_start = row_view_start(cw_offset, data.continue_watching.len(), cw_vis_n);
     for (i, anime) in data.continue_watching.iter().skip(cw_start).take(cw_vis_n).enumerate() {
-        let x = cw_inner.x + 1 + i as u16 * (CARD_WIDTH + CARD_GAP);
+        let x = cw_inner.x + 1 + i as u16 * (geom.min_card_w + CARD_GAP);
         let rect = Rect {
             x,
             y: cw_inner.y,
-            width: CARD_WIDTH,
-            height: CARD_HEIGHT.min(cw_inner.height),
+            width: geom.min_card_w,
+            height: geom.card_h.min(cw_inner.height),
         };
         if rect.x + rect.width <= cw_inner.x + cw_inner.width {
             let progress = data.progress_labels.get(&anime.id).map(String::as_str);
@@ -1341,7 +1390,7 @@ fn render_bento_split(frame: &mut Frame, area: Rect, state: &mut AppState, data:
     let wl_active = state.active_row == CategoryRow::Watchlist;
     let wl_border = if wl_active { theme.primary } else { theme.border_idle };
     let wl_title_style = if wl_active {
-        Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)
     };
@@ -1371,15 +1420,16 @@ fn render_bento_split(frame: &mut Frame, area: Rect, state: &mut AppState, data:
     frame.render_widget(wl_block, cols[2]);
 
     let wl_usable_w = wl_inner.width.saturating_sub(2);
-    let slots = compute_watchlist_slots(
+    let slots = compute_watchlist_slots_for(
         wl_inner.x + 1,
         wl_inner.y,
         wl_usable_w,
         wl_inner.height,
         wl_offset,
         data,
+        geom,
     );
-    render_watchlist_slots_widgets(frame, &slots, wl_inner.height, wl_active, wl_offset, state, data);
+    render_watchlist_slots_widgets(frame, &slots, wl_inner.height, wl_active, wl_offset, state, data, geom);
 }
 
 /// A layout slot inside a Watchlist panel (either a source divider pillar or an anime card).
@@ -1489,16 +1539,16 @@ fn count_watchlist_dividers(start: usize, count: usize, show_dividers: bool, dat
     divs
 }
 
-/// Solve `(card_count, card_width)` starting at `start` after subtracting exact divider widths
-/// so cards expand edge-to-edge without leaving an empty right-side void.
-fn fit_watchlist_slice(
+/// Solve `(card_count, card_width)` starting at `start` using dynamic `geom`.
+fn fit_watchlist_slice_for(
     start: usize,
     usable_w: u16,
     show_dividers: bool,
     data: &HomeData,
+    geom: CardGeometry,
 ) -> (usize, u16) {
-    let min_card_w: u16 = CARD_WIDTH;
-    let max_card_w: u16 = 21;
+    let min_card_w: u16 = geom.min_card_w;
+    let max_card_w: u16 = geom.max_card_w;
     let avail = data.watchlist.len().saturating_sub(start);
     if avail == 0 || usable_w < min_card_w {
         return (1.min(avail), usable_w.min(max_card_w));
@@ -1524,14 +1574,15 @@ fn fit_watchlist_slice(
     (best_n, card_w)
 }
 
-/// Deterministically lay out Watchlist source dividers + cards so focused item is always visible.
-pub fn compute_watchlist_slots(
+/// Deterministically lay out Watchlist source dividers + cards using dynamic `geom`.
+pub fn compute_watchlist_slots_for(
     x_start: u16,
     y: u16,
     usable_w: u16,
     height: u16,
     offset: usize,
     data: &HomeData,
+    geom: CardGeometry,
 ) -> Vec<WatchlistRenderSlot> {
     if data.watchlist.is_empty() || usable_w < 10 {
         return Vec::new();
@@ -1540,7 +1591,7 @@ pub fn compute_watchlist_slots(
     let clamped_offset = offset.min(data.watchlist.len().saturating_sub(1));
     let show_dividers = !data.watchlist_sources.is_empty() && usable_w >= 30;
 
-    let (first_fit, _) = fit_watchlist_slice(0, usable_w, show_dividers, data);
+    let (first_fit, _) = fit_watchlist_slice_for(0, usable_w, show_dividers, data, geom);
     let mut start = if clamped_offset < first_fit {
         0
     } else {
@@ -1548,14 +1599,14 @@ pub fn compute_watchlist_slots(
     };
 
     while start < clamped_offset {
-        let (fit_n, _) = fit_watchlist_slice(start, usable_w, show_dividers, data);
+        let (fit_n, _) = fit_watchlist_slice_for(start, usable_w, show_dividers, data, geom);
         if clamped_offset < start + fit_n.max(1) {
             break;
         }
         start += 1;
     }
 
-    let (fit_n, card_w) = fit_watchlist_slice(start, usable_w, show_dividers, data);
+    let (fit_n, card_w) = fit_watchlist_slice_for(start, usable_w, show_dividers, data, geom);
 
     let mut slots = Vec::new();
     let mut x = x_start;
@@ -1584,7 +1635,7 @@ pub fn compute_watchlist_slots(
                 x,
                 y,
                 width: card_w,
-                height: CARD_HEIGHT.min(height),
+                height: geom.card_h.min(height),
             },
         });
         x += card_w + CARD_GAP;
@@ -1592,6 +1643,18 @@ pub fn compute_watchlist_slots(
     }
 
     slots
+}
+
+/// Deterministically lay out Watchlist source dividers + cards (standard geometry).
+pub fn compute_watchlist_slots(
+    x_start: u16,
+    y: u16,
+    usable_w: u16,
+    height: u16,
+    offset: usize,
+    data: &HomeData,
+) -> Vec<WatchlistRenderSlot> {
+    compute_watchlist_slots_for(x_start, y, usable_w, height, offset, data, CardGeometry::standard())
 }
 
 /// Hit-test mouse clicks inside a rendered Watchlist shelf container across divider pillars.
@@ -1603,8 +1666,14 @@ pub fn watchlist_card_index_at(
     mx: u16,
     my: u16,
 ) -> Option<usize> {
+    let geom = solve_card_geometry(
+        state.last_terminal_size.1.saturating_sub(TOP_BAR_HEIGHT + hero_height_for(state.last_terminal_size.1)),
+        state.poster_size,
+        state.home_rows,
+        false,
+    );
     let (x_start, y_start, usable_w, h) = if is_bento {
-        let left_w = bento_left_width(data.continue_watching.len());
+        let left_w = bento_left_width_for(data.continue_watching.len(), geom.min_card_w);
         let wl_x = area.x + left_w + 1;
         let wl_w = area.width.saturating_sub(left_w + 1);
         let inner = Rect {
@@ -1619,7 +1688,7 @@ pub fn watchlist_card_index_at(
     };
 
     let offset = state.row_offset("watchlist");
-    for slot in compute_watchlist_slots(x_start, y_start, usable_w, h, offset, data) {
+    for slot in compute_watchlist_slots_for(x_start, y_start, usable_w, h, offset, data, geom) {
         if let WatchlistRenderSlot::Card { anime_idx, rect, .. } = slot {
             if mx >= rect.x && mx < rect.x + rect.width && my >= rect.y && my < rect.y + rect.height
             {
@@ -1683,6 +1752,7 @@ fn render_watchlist_divider(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_watchlist_slots_widgets(
     frame: &mut Frame,
     slots: &[WatchlistRenderSlot],
@@ -1691,6 +1761,7 @@ fn render_watchlist_slots_widgets(
     wl_offset: usize,
     state: &mut AppState,
     data: &HomeData,
+    geom: CardGeometry,
 ) {
     let theme = state.theme();
     for slot in slots {
@@ -1703,7 +1774,7 @@ fn render_watchlist_slots_widgets(
                         _ => None,
                     })
                     .unwrap_or(0);
-                render_watchlist_divider(frame, *x, y, *width, CARD_HEIGHT.min(height), *source, &theme);
+                render_watchlist_divider(frame, *x, y, *width, geom.card_h.min(height), *source, &theme);
             }
             WatchlistRenderSlot::Card {
                 anime_idx,
@@ -1748,7 +1819,7 @@ fn render_watchlist_slots_widgets(
 }
 
 /// Render a full-width horizontal category shelf with active section rail, pagination dots, and cards.
-fn render_single_row(frame: &mut Frame, area: Rect, state: &mut AppState, row: &CategoryRow, data: &HomeData) {
+fn render_single_row(frame: &mut Frame, area: Rect, state: &mut AppState, row: &CategoryRow, data: &HomeData, geom: CardGeometry) {
     let theme = state.theme();
     let (key, _, label, _) = row_meta(row);
     let items = row_items(row, data);
@@ -1798,20 +1869,28 @@ fn render_single_row(frame: &mut Frame, area: Rect, state: &mut AppState, row: &
 
     let card_area = chunks[1];
     if *row == CategoryRow::Watchlist {
-        let slots = compute_watchlist_slots(
+        let slots = compute_watchlist_slots_for(
             card_area.x,
             card_area.y,
             card_area.width,
             card_area.height,
             offset,
             data,
+            geom,
         );
-        render_watchlist_slots_widgets(frame, &slots, card_area.height, is_active, offset, state, data);
+        render_watchlist_slots_widgets(frame, &slots, card_area.height, is_active, offset, state, data, geom);
         return;
     }
 
-    let (visible_n, card_w) = row_card_metrics_for(row, card_area.width);
+    let (visible_n, card_w) = row_card_metrics_for_geom(row, card_area.width, geom);
     let view_start = row_view_start(offset, items.len(), visible_n);
+
+    // Proactively prefetch next 4 cards off-screen horizontally for smooth scrolling
+    let prefetch_start = (view_start + visible_n).min(items.len());
+    let prefetch_end = (prefetch_start + 4).min(items.len());
+    for anime in &items[prefetch_start..prefetch_end] {
+        state.queue_cover_if_needed(anime, crate::state::CoverPriority::Prefetch);
+    }
 
     for (i, anime) in items.iter().skip(view_start).take(visible_n).enumerate() {
         let x = card_area.x + i as u16 * (card_w + CARD_GAP);
@@ -1819,7 +1898,7 @@ fn render_single_row(frame: &mut Frame, area: Rect, state: &mut AppState, row: &
             x,
             y: card_area.y,
             width: card_w,
-            height: CARD_HEIGHT.min(card_area.height),
+            height: geom.card_h.min(card_area.height),
         };
         if rect.x + rect.width <= card_area.x + card_area.width {
             let progress = data.progress_labels.get(&anime.id).map(String::as_str);
@@ -1867,6 +1946,16 @@ fn render_card_with_source(
         return;
     }
 
+    // Viewport-driven priority cover load (fixes un-selected placeholder thumbnails permanently)
+    state.queue_cover_if_needed(
+        anime,
+        if selected {
+            crate::state::CoverPriority::Focused
+        } else {
+            crate::state::CoverPriority::Visible
+        },
+    );
+
     let theme = state.theme();
 
     let border_color = if selected {
@@ -1888,8 +1977,7 @@ fn render_card_with_source(
         block = block.title(Span::styled(
             badge,
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.border_focus)
+                .fg(theme.border_focus)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if let Some(r) = rank {
@@ -1914,7 +2002,7 @@ fn render_card_with_source(
         );
     }
 
-    let frame_h = area.height.saturating_sub(2).min(CARD_FRAME_HEIGHT);
+    let frame_h = area.height.saturating_sub(2);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -2098,16 +2186,7 @@ fn format_pagination_dots(offset: usize, total: usize) -> String {
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        text.to_string()
-    } else {
-        let t: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{}…", t)
-    }
+    crate::ui::bidi::truncate_to_width(text, max_chars)
 }
 
 /// Word-wrap `text` into at most 2 lines of `width` chars, clamping any overflow with `…`.
@@ -2235,9 +2314,6 @@ pub fn render_watchlist_target_modal(frame: &mut Frame, state: &AppState) {
         ])
         .split(vert[1])[1];
 
-    let bg = Color::Rgb(15, 16, 25);
-    let card_bg = Color::Rgb(24, 27, 43);
-    let pill_bg = Color::Rgb(28, 31, 48);
     let emerald = Color::Rgb(80, 250, 123);
     let cyan = Color::Rgb(103, 232, 249);
     let mal_blue = Color::Rgb(108, 160, 255);
@@ -2246,18 +2322,15 @@ pub fn render_watchlist_target_modal(frame: &mut Frame, state: &AppState) {
     let muted = Color::Rgb(150, 156, 185);
 
     frame.render_widget(Clear, modal);
-    frame.render_widget(Block::default().style(Style::default().bg(bg)), modal);
 
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary))
-        .style(Style::default().bg(bg))
         .title(Span::styled(
             " ✦ UPDATE ANIME STATUS & TRACKER LIST ",
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
+                .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
@@ -2353,13 +2426,11 @@ pub fn render_watchlist_target_modal(frame: &mut Frame, state: &AppState) {
         Line::from(line2_spans),
     ];
     frame.render_widget(
-        Paragraph::new(header_lines)
-            .style(Style::default().bg(bg))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(header_lines).wrap(Wrap { trim: false }),
         chunks[0],
     );
 
-    // Target Database Pills Row
+    // Target Database Pills Row (Pure Ink — bracketed colored text, zero bg fills)
     let mut target_spans = vec![Span::raw(" ")];
     for tgt in WatchlistTarget::ALL {
         let active = tgt == prompt.target;
@@ -2370,17 +2441,16 @@ pub fn render_watchlist_target_modal(frame: &mut Frame, state: &AppState) {
             WatchlistTarget::Local => ("•", "Local Only", muted),
         };
         let pill_text = if active {
-            format!(" {icon} {label} ✓ ")
+            format!("[ {icon} {label} ✓ ]")
         } else {
             format!(" {icon} {label} ")
         };
         let style = if active {
             Style::default()
-                .fg(Color::Black)
-                .bg(accent)
+                .fg(accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(muted).bg(pill_bg)
+            Style::default().fg(muted)
         };
         target_spans.push(Span::styled(pill_text, style));
         target_spans.push(Span::raw(" "));
@@ -2388,7 +2458,6 @@ pub fn render_watchlist_target_modal(frame: &mut Frame, state: &AppState) {
     let target_block = Block::default()
         .borders(Borders::BOTTOM)
         .border_style(Style::default().fg(theme.divider))
-        .style(Style::default().bg(bg))
         .title(Span::styled(
             " Where to Save ([Tab / ←→] Switch Target DB) ",
             Style::default().fg(muted),
@@ -2418,35 +2487,31 @@ pub fn render_watchlist_target_modal(frame: &mut Frame, state: &AppState) {
                 false,
             ),
         };
-        let row_bg = if sel { card_bg } else { bg };
         let mut line_spans = vec![
             Span::styled(
-                if sel { " ▶ " } else { "   " },
+                if sel { " ▸ " } else { "   " },
                 Style::default()
                     .fg(theme.primary)
-                    .bg(row_bg)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("[{num}]  {glyph}  "),
                 Style::default()
                     .fg(accent)
-                    .bg(row_bg)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{:<15}", title),
                 Style::default()
                     .fg(if sel { Color::White } else { accent })
-                    .bg(row_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(desc, Style::default().fg(muted).bg(row_bg)),
+            Span::styled(desc, Style::default().fg(if sel { theme.text } else { muted })),
         ];
         if is_curr {
             line_spans.push(Span::styled(
                 "  [CURRENT]",
-                Style::default().fg(emerald).bg(row_bg).add_modifier(Modifier::BOLD),
+                Style::default().fg(emerald).add_modifier(Modifier::BOLD),
             ));
         }
         rows.push(Line::from(line_spans));
@@ -2467,9 +2532,7 @@ pub fn render_watchlist_target_modal(frame: &mut Frame, state: &AppState) {
         Span::styled(" Close", Style::default().fg(muted)),
     ]);
     frame.render_widget(
-        Paragraph::new(footer)
-            .style(Style::default().bg(bg))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(footer).wrap(Wrap { trim: false }),
         chunks[3],
     );
 }
@@ -2483,7 +2546,38 @@ pub fn exit_confirm_modal_rect(area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// Deterministic hit-test rectangles `(cancel_btn, exit_btn)` for the Exit Confirmation modal.
+pub fn exit_confirm_button_rects(frame_area: Rect) -> (Rect, Rect) {
+    let modal = exit_confirm_modal_rect(frame_area);
+    let inner = Rect::new(
+        modal.x.saturating_add(1),
+        modal.y.saturating_add(1),
+        modal.width.saturating_sub(2),
+        modal.height.saturating_sub(2),
+    );
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(2),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(6),
+            Constraint::Percentage(41),
+            Constraint::Percentage(6),
+            Constraint::Percentage(41),
+            Constraint::Percentage(6),
+        ])
+        .split(chunks[1]);
+    (cols[1], cols[3])
+}
+
 /// Render the centered Exit Confirmation popup when `state.exit_confirm_open` is true.
+/// Compact-terminal safe: never clips the prompt or button labels even on short terminals.
 pub fn render_exit_confirm_modal(frame: &mut Frame, state: &AppState) {
     if !state.exit_confirm_open {
         return;
@@ -2491,28 +2585,24 @@ pub fn render_exit_confirm_modal(frame: &mut Frame, state: &AppState) {
 
     let modal = exit_confirm_modal_rect(frame.area());
     let theme = state.theme();
-    let bg = Color::Rgb(15, 16, 25);
-    let card_bg = Color::Rgb(24, 27, 42);
     let emerald = Color::Rgb(80, 250, 123);
-    let crimson = Color::Rgb(230, 57, 70);
+    let crimson = Color::Rgb(239, 68, 68);
     let amber = Color::Rgb(251, 191, 36);
-    let muted = Color::Rgb(150, 156, 185);
+    let muted = theme.text_dim;
 
     frame.render_widget(Clear, modal);
-    frame.render_widget(Block::default().style(Style::default().bg(bg)), modal);
 
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary))
-        .style(Style::default().bg(bg))
         .title(Span::styled(
             " ◈ EXIT SOLUS? ",
             Style::default()
-                .fg(Color::Black)
-                .bg(theme.primary)
+                .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
-        ));
+        ))
+        .title_alignment(Alignment::Center);
     let inner = outer.inner(modal);
     frame.render_widget(outer, modal);
 
@@ -2523,21 +2613,22 @@ pub fn render_exit_confirm_modal(frame: &mut Frame, state: &AppState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(3),    // Prompt message & active-session warning
-            Constraint::Length(2), // Action buttons
+            Constraint::Min(2),    // Prompt message & active-session warning
+            Constraint::Length(3), // Bordered clickable action buttons
             Constraint::Length(1), // Key hints
         ])
         .split(inner);
 
-    let mut prompt_lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "Are you sure you want to close Solus?",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
+    let mut prompt_lines = Vec::new();
+    if chunks[0].height >= 4 {
+        prompt_lines.push(Line::from(""));
+    }
+    prompt_lines.push(Line::from(Span::styled(
+        "Are you sure you want to close Solus?",
+        Style::default()
+            .fg(theme.text)
+            .add_modifier(Modifier::BOLD),
+    )));
     if state.now_playing.is_some() {
         prompt_lines.push(Line::from(Span::styled(
             "✦ Playback is active — exiting will stop the player.",
@@ -2553,57 +2644,58 @@ pub fn render_exit_confirm_modal(frame: &mut Frame, state: &AppState) {
     frame.render_widget(
         Paragraph::new(prompt_lines)
             .alignment(Alignment::Center)
-            .style(Style::default().bg(bg))
             .wrap(Wrap { trim: true }),
         chunks[0],
     );
 
     let cancel_selected = state.exit_confirm_cursor == 0;
     let exit_selected = state.exit_confirm_cursor == 1;
+    let (cancel_rect, exit_rect) = exit_confirm_button_rects(frame.area());
 
-    let cancel_style = if cancel_selected {
-        Style::default()
-            .fg(Color::Black)
-            .bg(emerald)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Rgb(205, 210, 228)).bg(card_bg)
-    };
-    let exit_style = if exit_selected {
-        Style::default()
-            .fg(Color::White)
-            .bg(crimson)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Rgb(205, 210, 228)).bg(card_bg)
-    };
+    let cancel_btn = Paragraph::new("Cancel · Stay")
+        .alignment(Alignment::Center)
+        .style(if cancel_selected {
+            Style::default().fg(emerald).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(if cancel_selected {
+                    emerald
+                } else {
+                    theme.border_idle
+                })),
+        );
+    frame.render_widget(cancel_btn, cancel_rect);
 
-    let buttons = Line::from(vec![
-        Span::styled("  [ Cancel · Stay ]  ", cancel_style),
-        Span::styled("   ", Style::default().bg(bg)),
-        Span::styled("  [ Exit Solus ]  ", exit_style),
-    ]);
-    frame.render_widget(
-        Paragraph::new(buttons)
-            .alignment(Alignment::Center)
-            .style(Style::default().bg(bg)),
-        chunks[1],
-    );
+    let exit_btn = Paragraph::new("Exit Solus (y)")
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(crimson).add_modifier(Modifier::BOLD))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(if exit_selected {
+                    crimson
+                } else {
+                    theme.border_idle
+                })),
+        );
+    frame.render_widget(exit_btn, exit_rect);
 
     let hints = Line::from(vec![
         Span::styled("[←/→]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-        Span::styled(" Select  ", Style::default().fg(muted)),
-        Span::styled("[Enter]", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
-        Span::styled(" Confirm  ", Style::default().fg(muted)),
+        Span::styled(" Select · ", Style::default().fg(muted)),
         Span::styled("[Y]", Style::default().fg(crimson).add_modifier(Modifier::BOLD)),
-        Span::styled(" Exit  ", Style::default().fg(muted)),
+        Span::styled(" Exit · ", Style::default().fg(muted)),
         Span::styled("[N/Esc]", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
         Span::styled(" Cancel", Style::default().fg(muted)),
     ]);
     frame.render_widget(
-        Paragraph::new(hints)
-            .alignment(Alignment::Center)
-            .style(Style::default().bg(bg)),
+        Paragraph::new(hints).alignment(Alignment::Center),
         chunks[2],
     );
 }
@@ -2645,33 +2737,65 @@ mod tests {
     }
 
     #[test]
-    fn test_home_footer_dock_never_truncates_or_clips_help() {
+    fn test_home_top_bar_shows_clickable_help_and_removes_bottom_bar() {
         use ratatui::{backend::TestBackend, Terminal};
-        for width in [148u16, 126u16, 96u16] {
-            let mut state = AppState::new();
-            state.auth.anilist.username = Some("abdullah3".to_string());
-            let backend = TestBackend::new(width, 38);
-            let mut terminal = Terminal::new(backend).unwrap();
-            let area = Rect::new(0, 35, width, FOOTER_HEIGHT);
-            terminal
-                .draw(|f| render_footer(f, area, &state))
-                .expect("footer dock should render");
+        let mut data = HomeData::empty();
+        for id in 1..=8 {
+            let mut a = Anime::default();
+            a.id = id;
+            a.title_romaji = format!("Anime Show {id}");
+            a.cover_url = Some(format!("https://example.com/{id}.jpg"));
+            data.popular.push(a);
+        }
+        data.featured = data.popular.first().cloned();
 
-            let buf = terminal.backend().buffer();
-            let mut rendered = String::new();
-            for y in area.y..area.y + area.height {
-                for x in 0..width {
-                    rendered.push_str(buf[(x, y)].symbol());
+        for mode in [crate::config::UiMode::Sprout, crate::config::UiMode::Savage] {
+            for width in [148u16, 126u16, 96u16] {
+                let mut state = AppState::new();
+                state.ui_mode = mode;
+                state.active_row = CategoryRow::Popular;
+                let backend = TestBackend::new(width, 38);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|f| render(f, &mut state, &data))
+                    .expect("home screen should render cleanly");
+
+                let buf = terminal.backend().buffer();
+                let mut rendered = String::new();
+                for y in 0..38 {
+                    for x in 0..width {
+                        rendered.push_str(buf[(x, y)].symbol());
+                    }
+                    rendered.push('\n');
                 }
-                rendered.push('\n');
+                assert!(!rendered.contains("EXPLORE"), "bottom bar EXPLORE leaked in {:?}", mode);
+                assert!(!rendered.contains("ACTIONS"), "bottom bar ACTIONS leaked in {:?}", mode);
+                assert!(rendered.contains("Help [?]"), "missing Help [?] pill at w={width}");
+                assert!(
+                    state
+                        .home_top_hitboxes
+                        .iter()
+                        .any(|(_, h)| *h == crate::state::HomeTopHit::Help),
+                    "missing clickable Help hitbox at w={width}"
+                );
+                if mode.is_lite() {
+                    assert!(
+                        !rendered.contains("SAVAGE DECK"),
+                        "Sprout mode must not render Savage Command Deck"
+                    );
+                } else {
+                    assert!(
+                        rendered.contains("SAVAGE DECK"),
+                        "Savage mode must render Savage Command Deck"
+                    );
+                }
+                // All visible un-selected cards must be queued for viewport loading!
+                assert!(
+                    state.pending_cover_requests.len() >= 4,
+                    "expected visible cards queued automatically, got {}",
+                    state.pending_cover_requests.len()
+                );
             }
-            assert!(rendered.contains("EXPLORE"), "missing EXPLORE badge at w={}", width);
-            assert!(rendered.contains("ACTIONS"), "missing ACTIONS badge at w={}", width);
-            assert!(rendered.contains("Search"), "missing Search at w={}", width);
-            assert!(rendered.contains("Calendar"), "missing Calendar at w={}", width);
-            assert!(rendered.contains("Help"), "missing full Help label at w={}", width);
-            assert!(rendered.contains("Quit"), "missing full Quit label at w={}", width);
-            assert!(rendered.contains("Settings"), "missing Settings at w={}", width);
         }
     }
 
@@ -2687,6 +2811,7 @@ mod tests {
         data.featured = Some(Anime::default());
 
         let mut state = AppState::new();
+        state.ui_mode = crate::config::UiMode::Savage;
         let backend = TestBackend::new(148, 48);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -2701,9 +2826,23 @@ mod tests {
             }
             rendered.push('\n');
         }
-        assert!(rendered.contains("Continue Watching"), "missing row 1");
+        assert!(
+            rendered.contains("Continue (1)") || rendered.contains("Continue Watching"),
+            "missing row 1"
+        );
         assert!(rendered.contains("Trending Now"), "missing row 2");
-        assert!(rendered.contains("ACTIONS"), "missing bottom command dock");
+        assert!(rendered.contains("Help [?]"), "missing top-right Help [?] pill");
+        assert!(!rendered.contains("ACTIONS"), "bottom command dock should be removed");
+        // Verify Pure Ink & Frame: zero colored bg slabs in Top Bar (row 0) and Savage Deck (rows 1..=5)
+        for y in 0..=5 {
+            for x in 0..148 {
+                assert_eq!(
+                    buf[(x, y)].bg,
+                    Color::Reset,
+                    "Pure Ink Home chrome must use transparent bg at ({x},{y})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2756,6 +2895,7 @@ mod tests {
         data.featured = Some(both_show.clone());
 
         let mut state = AppState::new();
+        state.ui_mode = crate::config::UiMode::Savage;
         state.auth.anilist.username = Some("al_me".into());
         state.auth.mal.username = Some("mal_me".into());
 
@@ -2854,6 +2994,7 @@ mod tests {
         data.popular.push(Anime::default());
 
         let mut state = AppState::new();
+        state.ui_mode = crate::config::UiMode::Savage;
         state.active_profile_name = "Brother".to_string();
         state.active_profile_icon = "✦".to_string();
 
@@ -2861,7 +3002,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let area = Rect::new(0, 0, 140, 1);
         terminal
-            .draw(|f| render_top_bar(f, area, &state, &data))
+            .draw(|f| render_top_bar(f, area, &mut state, &data))
             .unwrap();
 
         let buf = terminal.backend().buffer();
@@ -2869,11 +3010,12 @@ mod tests {
         for x in 0..140 {
             row0.push_str(buf[(x, 0)].symbol());
         }
-        assert!(row0.contains("✦ Brother [P]  ·  "));
-        assert!(!row0.contains("[P]Guest"));
+        assert!(row0.contains("✦ Brother"));
+        assert!(row0.contains("Help [?]"));
         assert!(!row0.contains("SOLUSTrending"));
 
-        // Non-empty queue renders Queue pill with explicit divider spacing
+        // Non-empty queue renders cleanly in Sprout mode too
+        state.ui_mode = crate::config::UiMode::Sprout;
         state.queue.enqueue_back(crate::services::queue::QueueItem::new(
             1,
             None,
@@ -2887,14 +3029,16 @@ mod tests {
             "mpv".to_string(),
         ));
         terminal
-            .draw(|f| render_top_bar(f, area, &state, &data))
+            .draw(|f| render_top_bar(f, area, &mut state, &data))
             .unwrap();
         let buf2 = terminal.backend().buffer();
         let mut row0_q = String::new();
         for x in 0..140 {
             row0_q.push_str(buf2[(x, 0)].symbol());
         }
-        assert!(row0_q.contains("◆ Queue: 1  ·  ✦ Brother [P]"));
+        assert!(row0_q.contains("SOLUS · Sprout"));
+        assert!(row0_q.contains("◆ 1"));
+        assert!(row0_q.contains("Help [?]"));
     }
 
     #[test]
@@ -2944,7 +3088,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hero_hud_does_not_clip_anime4k_tag() {
+    fn test_savage_command_deck_compact_5_rows_and_clickable_actions() {
         use ratatui::{backend::TestBackend, Terminal};
 
         let mut data = HomeData::empty();
@@ -2952,7 +3096,7 @@ mod tests {
             id: 7,
             title_romaji: "Aoashi Season 2".to_string(),
             description: Some(
-                "Aoi Ashito earns a spot on the A team. Practices with elite teammates push him to his limits. A third sentence should not appear in Spotlight."
+                "Aoi Ashito earns a spot on the A team and faces intense competition from elite youth teammates."
                     .to_string(),
             ),
             score: Some(81),
@@ -2961,26 +3105,60 @@ mod tests {
         });
 
         let mut state = AppState::new();
+        state.ui_mode = crate::config::UiMode::Savage;
         state.active_row = CategoryRow::Trending;
         state.anime4k_mode = crate::config::Anime4KMode::Balanced;
 
-        let backend = TestBackend::new(148, 12);
+        let backend = TestBackend::new(148, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         let featured = data.trending[0].clone();
         terminal
-            .draw(|f| render_featured(f, Rect::new(0, 0, 148, 10), &mut state, Some(&featured), &data))
+            .draw(|f| render_featured(f, Rect::new(0, 0, 148, HERO_HEIGHT), &mut state, Some(&featured), &data))
             .unwrap();
 
         let buf = terminal.backend().buffer();
         let mut rendered = String::new();
-        for y in 0..10 {
+        for y in 0..HERO_HEIGHT {
             for x in 0..148 {
-                rendered.push_str(buf[(x, y)].symbol());
+                let sym = buf[(x, y)].symbol();
+                for ch in sym.chars() {
+                    let cp = ch as u32;
+                    assert!(!(0x1F300..=0x1FAFF).contains(&cp), "Color emoji leaked in Savage Deck: {ch}");
+                }
+                rendered.push_str(sym);
             }
             rendered.push('\n');
         }
-        assert!(rendered.contains("◈ A4K 2x"), "Anime4K badge was clipped: {rendered}");
-        assert!(rendered.contains("push him to his limits."));
-        assert!(!rendered.contains("third sentence"));
+        assert!(rendered.contains("SAVAGE DECK"), "missing Savage Deck title: {rendered}");
+        assert!(rendered.contains("A4K:2x"), "Anime4K badge clipped: {rendered}");
+        assert!(rendered.contains("Aoashi Season 2"));
+        assert!(rendered.contains("Start E1"));
+        assert_eq!(state.home_hero_hitboxes.len(), 5, "all 5 Savage Deck buttons must be clickable");
+    }
+
+    #[test]
+    fn test_card_geometry_packs_two_shelves_on_155x39_and_clamps_safely() {
+        // Reproduces user's 155x39 terminal: TopBar(1) + SavageDeck(5) = 33 rows for shelves
+        let avail_h = 39 - TOP_BAR_HEIGHT - hero_height_for(39);
+        let geom = solve_card_geometry(avail_h, PosterSize::Auto, HomeRows::Auto, false);
+        assert_eq!(geom.visible_rows, 2, "155x39 Savage must fit 2 full shelves with zero bottom void");
+        assert!(geom.card_h >= 13 && geom.card_h <= 16, "got card_h={}", geom.card_h);
+
+        // Verify all (PosterSize, HomeRows) combinations stay sane across standard and short terminals
+        for (term_h, is_sprout) in [(26u16, false), (39, false), (48, false), (39, true), (48, true)] {
+            let ah = if is_sprout {
+                term_h.saturating_sub(TOP_BAR_HEIGHT + 2)
+            } else {
+                term_h.saturating_sub(TOP_BAR_HEIGHT + hero_height_for(term_h))
+            };
+            for &ps in &PosterSize::ALL {
+                for &hr in &HomeRows::ALL {
+                    let g = solve_card_geometry(ah, ps, hr, is_sprout);
+                    assert!(g.card_h >= MIN_CARD_HEIGHT, "card too short for {ps:?}/{hr:?}: {g:?}");
+                    assert!(g.min_card_w >= 13 && g.max_card_w >= g.min_card_w);
+                    assert!(g.visible_rows >= 1 && g.visible_rows <= 3);
+                }
+            }
+        }
     }
 }

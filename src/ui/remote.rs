@@ -91,7 +91,7 @@ pub fn render_remote_modal(frame: &mut Frame, state: &AppState) {
     for l in qr_text.lines() {
         qr_lines.push(Line::from(Span::styled(
             l,
-            Style::default().fg(Color::Rgb(245, 242, 222)).bg(Color::Rgb(10, 12, 18)),
+            Style::default().fg(Color::Rgb(245, 242, 222)),
         )));
     }
 
@@ -102,7 +102,7 @@ pub fn render_remote_modal(frame: &mut Frame, state: &AppState) {
     let url_spans = vec![
         Line::from(vec![
             Span::styled("  ◈ Direct URL: ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" {} ", state.remote_url), Style::default().fg(Color::Black).bg(Color::Rgb(240, 240, 245)).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {} ", state.remote_url), Style::default().fg(Color::Rgb(240, 240, 245)).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
             Span::styled("  ❖ Network Status: ", Style::default().fg(Color::Rgb(140, 140, 160))),

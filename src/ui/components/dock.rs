@@ -52,7 +52,7 @@ impl<A: Copy + Eq> DockChip<A> {
                 text,
                 Style::default()
                     .fg(self.key_color)
-                    .bg(bg_col)
+                    
                     .add_modifier(Modifier::BOLD),
             ));
             return;
@@ -171,7 +171,7 @@ pub fn build_dock_row_plan<A: Copy + Eq>(
         badge_text.to_string(),
         Style::default()
             .fg(badge_fg)
-            .bg(badge_bg)
+            
             .add_modifier(Modifier::BOLD),
     ));
     cursor_x += badge_w;

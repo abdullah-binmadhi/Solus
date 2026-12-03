@@ -374,7 +374,7 @@ fn render_identity_crest(
         Span::styled(" · ", Style::default().fg(Color::Rgb(75, 80, 105))),
         Span::styled(
             format!(" {} ", spotlight_tag),
-            Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
     ];

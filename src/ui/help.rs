@@ -1,634 +1,715 @@
-//! Contextual Bento command matrix & keybinding overlay (`?`).
+//! Redesigned Interactive Solus Shortcut Guide (`?`) for both Sprout & Savage modes,
+//! Sprout/Savage Mode Picker modal, and Toast Banner.
 
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
     Frame,
 };
 
-use crate::{
-    state::{AppState, Screen},
-    ui::theme::ThemePalette,
-};
+use crate::state::{AppState, HelpCategory, HelpHit};
+use crate::ui::theme::ThemePalette;
 
-const BG_MODAL: Color = Color::Rgb(15, 16, 25);
-const BG_CARD: Color = Color::Rgb(19, 20, 32);
-const BG_CARD_ACTIVE: Color = Color::Rgb(24, 24, 40);
-const BG_KEYCAP: Color = Color::Rgb(30, 32, 50);
-const BG_KEYCAP_ACTIVE: Color = Color::Rgb(42, 36, 68);
-const FG_PRIMARY: Color = Color::Rgb(235, 238, 250);
-const FG_MUTED: Color = Color::Rgb(150, 155, 180);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HelpSection {
-    Browsing,
-    Playback,
-    Features,
-    System,
-}
-
-struct BindingRow {
+struct ShortcutEntry {
     key: &'static str,
     desc: &'static str,
 }
 
-struct SectionSpec {
-    section: HelpSection,
+struct GuideSection {
+    category: HelpCategory,
     title: &'static str,
-    subtitle: &'static str,
-    bindings: &'static [BindingRow],
+    entries: &'static [ShortcutEntry],
 }
 
-const BROWSING_BINDINGS: &[BindingRow] = &[
-    BindingRow { key: "Enter/Click", desc: "Open anime detail stage" },
-    BindingRow { key: "h / j / k / l", desc: "Navigate shelves & posters" },
-    BindingRow { key: "1 - 6", desc: "Jump directly to shelf row" },
-    BindingRow { key: "r", desc: "Resume next unwatched ep" },
-    BindingRow { key: "/", desc: "Instant anime search" },
-    BindingRow { key: "+ / x", desc: "Status picker / Remove entry" },
-    BindingRow { key: "R", desc: "Refresh AniList & MAL shelves" },
-    BindingRow { key: "q / Esc", desc: "Back or quit confirmation" },
+const SPROUT_BROWSING_ENTRIES: &[ShortcutEntry] = &[
+    ShortcutEntry { key: "h / j / k / l", desc: "Move across the 2D Sprout poster gallery (Arrows & Mouse Wheel supported)" },
+    ShortcutEntry { key: "1 – 6 / Tab", desc: "Switch between Resume, Watchlist, Trending, Popular, Top Rated & Seasonal" },
+    ShortcutEntry { key: "Enter / Click", desc: "Open anime details, episode browser, and recommendations" },
+    ShortcutEntry { key: "/", desc: "Open Grid & Split AniList Search Engine (Format, Status, Season, Genre & Sort)" },
+    ShortcutEntry { key: "Right-Click", desc: "Open quick context menu on any poster, episode, search item, calendar, or queue row" },
+    ShortcutEntry { key: "+", desc: "Add or update watchlist status (Local + AniList + MyAnimeList)" },
+    ShortcutEntry { key: "r / R", desc: "Resume next episode immediately  ·  [R] Refresh AniList & tracker catalogs" },
+    ShortcutEntry { key: "s / t", desc: "Open clean Sprout Settings (`s`) or cycle color theme (`t`)" },
 ];
 
-const PLAYBACK_BINDINGS: &[BindingRow] = &[
-    BindingRow { key: "Enter/Space", desc: "Launch highlighted episode" },
-    BindingRow { key: "e / E", desc: "Enqueue / Batch range queue" },
-    BindingRow { key: "p / D", desc: "Stream opts / Offline download" },
-    BindingRow { key: "v / Tab", desc: "Grid view / Switch detail pane" },
-    BindingRow { key: "w", desc: "Mark highlighted ep watched" },
-    BindingRow { key: "n / +", desc: "Next aired ep / Status picker" },
-    BindingRow { key: "c / m", desc: "LAN Cast Deck / QR remote" },
-    BindingRow { key: "Esc / q", desc: "Return to previous screen" },
+const SAVAGE_BROWSING_ENTRIES: &[ShortcutEntry] = &[
+    ShortcutEntry { key: "h / j / k / l", desc: "Move across Savage Bento shelves and Spotlight cards (Arrows & Mouse Wheel supported)" },
+    ShortcutEntry { key: "1 – 6 / Click", desc: "Jump directly to Resume, Watchlist, Trending, Popular, Top Rated, or Seasonal" },
+    ShortcutEntry { key: "Enter / Click", desc: "Open anime details, episode browser, and 'More Like This' recommendations" },
+    ShortcutEntry { key: "/", desc: "Open Grid & Split AniList Search Engine (Format, Status, Season, Genre & Sort)" },
+    ShortcutEntry { key: "Right-Click", desc: "Open contextual action menu with keybind parity on any card, episode, or queue item" },
+    ShortcutEntry { key: "+ / x", desc: "Add/update watchlist status (`+`) or drop from Continue Watching (`x`)" },
+    ShortcutEntry { key: "r / R", desc: "Resume next episode directly (`r`) or refresh AniList & tracker catalogs (`R`)" },
+    ShortcutEntry { key: "s / t", desc: "Open full 6-tab Control Hub v2 (`s`) or cycle color theme (`t`)" },
 ];
 
-const FEATURES_BINDINGS: &[BindingRow] = &[
-    BindingRow { key: "Q / Ctrl+Q", desc: "Queue & Playlist editor" },
-    BindingRow { key: "a", desc: "Taste Analytics Bento Hub" },
-    BindingRow { key: "w (Home)", desc: "Tailored recommendation wizard" },
-    BindingRow { key: "c / C", desc: "Airing calendar / Cast Deck" },
-    BindingRow { key: "m", desc: "Mobile phone QR remote control" },
-    BindingRow { key: "L", desc: "AniList & MAL Auth & Merge Hub" },
-    BindingRow { key: "t / T", desc: "Cycle UI visual theme" },
-    BindingRow { key: "Tab / Arrows", desc: "Move focus inside overlays" },
+const SHARED_SECTIONS: &[GuideSection] = &[
+    GuideSection {
+        category: HelpCategory::Detail,
+        title: "DETAIL & EPISODE BROWSER",
+        entries: &[
+            ShortcutEntry { key: "Enter / Cover Click", desc: "Stream the highlighted episode (or left-click cover artwork to launch immediately)" },
+            ShortcutEntry { key: "o / p", desc: "Open Playback Options (Resolution, Subtitles, Sub/Dub audio, Engine & Mirror)" },
+            ShortcutEntry { key: "d", desc: "Toggle original Japanese audio (Sub) vs English Dub for this anime" },
+            ShortcutEntry { key: "v", desc: "Switch between compact episode list and 16:9 thumbnail card view" },
+            ShortcutEntry { key: "Tab / w", desc: "Jump between episodes & 'More Like This' (`Tab`) · Toggle watched (`w`)" },
+        ],
+    },
+    GuideSection {
+        category: HelpCategory::Playback,
+        title: "IN-PLAYER MPV CONTROLS",
+        entries: &[
+            ShortcutEntry { key: "Space / ← / →", desc: "Pause/resume or scrub ±5s with zero post-seek audio lag" },
+            ShortcutEntry { key: "Tab / n", desc: "Skip OP/ED via AniSkip (`Tab`) or advance to the next episode (`n`)" },
+            ShortcutEntry { key: "y / S", desc: "Zero-Delay v6 WebRTC VAD Subtitle Auto-Sync (`y`) or fine delay bar (`S`)" },
+            ShortcutEntry { key: "p / P", desc: "Toggle Floating Picture-in-Picture (`p`) or cycle PiP corner & size (`P`)" },
+            ShortcutEntry { key: "i / I / a / f", desc: "Toggle/pin Telemetry HUD (`i`/`I`), cycle Anime4K (`a`), or fullscreen (`f`)" },
+        ],
+    },
+    GuideSection {
+        category: HelpCategory::QueueDownloads,
+        title: "WATCH QUEUE & OFFLINE DOWNLOADS",
+        entries: &[
+            ShortcutEntry { key: "Q", desc: "Open Watch Queue & Saved Playlists Hub (create, reorder, import/export JSON)" },
+            ShortcutEntry { key: "e / E", desc: "Queue current episode (`e`) or Batch Quick-Queue a range with bulk Sub/Dub (`E`)" },
+            ShortcutEntry { key: "Shift+D", desc: "Open 2-Step Offline Downloader (Scope, Resolution, MP4/MKV, Sub/Dub & Subs)" },
+        ],
+    },
+    GuideSection {
+        category: HelpCategory::TrackersTools,
+        title: "TRACKERS, COMPANION & SYSTEM",
+        entries: &[
+            ShortcutEntry { key: "L", desc: "Connected Trackers & Sync Hub (AniList & MyAnimeList OAuth / Username / Merge)" },
+            ShortcutEntry { key: "c / a", desc: "7-Day Release Calendar (`c`) and Personal Anime Wrapped Analytics (`a`)" },
+            ShortcutEntry { key: "w", desc: "Tailored Discovery Wizard & interactive taste constellation" },
+            ShortcutEntry { key: "m / P", desc: "Mobile Phone LAN Remote QR (`m`) and Local User Profile Switcher (`P`)" },
+            ShortcutEntry { key: "u / q / Esc", desc: "Check Updates & Community Shoutouts (`u`) · Back (`Esc`) · Quit (`q`)" },
+        ],
+    },
 ];
 
-const SYSTEM_BINDINGS: &[BindingRow] = &[
-    BindingRow { key: "P", desc: "Switch or manage user profiles" },
-    BindingRow { key: "s", desc: "Open Settings Control Hub" },
-    BindingRow { key: "N", desc: "Cycle network mode (Full/WiFi/Eco)" },
-    BindingRow { key: "!", desc: "System Doctor & shader pipeline" },
-    BindingRow { key: "U", desc: "Check or install self-update" },
-    BindingRow { key: "X", desc: "Stop active player process" },
-    BindingRow { key: "? / Esc", desc: "Toggle or dismiss this matrix" },
-    BindingRow { key: "Ctrl+C", desc: "Immediate emergency exit" },
-];
-
-/// Returns the responsive modal `(percent_x, percent_y)` matching `Home` backdrop clearing.
-pub fn modal_pct(area: Rect) -> (u16, u16) {
-    let rect = help_modal_rect(area);
-    let px = ((rect.width as u32 * 100) / area.width.max(1) as u32).clamp(50, 98) as u16;
-    let py = ((rect.height as u32 * 100) / area.height.max(1) as u32).clamp(50, 98) as u16;
-    (px, py)
+enum GuideRow {
+    Spacer,
+    Heading(&'static str),
+    Entry(&'static str, &'static str),
 }
 
-/// Content-fitted centered modal rectangle eliminating clipping, concatenation, and dead space.
-fn help_modal_rect(area: Rect) -> Rect {
-    let target_w = if area.width >= 96 {
-        area.width.saturating_sub(4).min(118)
-    } else {
-        area.width.saturating_sub(2).max(20)
+fn build_guide_rows(category: HelpCategory, is_sprout: bool) -> Vec<GuideRow> {
+    let mut rows = Vec::new();
+    let mut push_sec = |title: &'static str, entries: &'static [ShortcutEntry]| {
+        if !rows.is_empty() {
+            rows.push(GuideRow::Spacer);
+        }
+        rows.push(GuideRow::Heading(title));
+        for e in entries {
+            rows.push(GuideRow::Entry(e.key, e.desc));
+        }
     };
-    let top_h = BROWSING_BINDINGS.len().max(PLAYBACK_BINDINGS.len()) as u16 + 2;
-    let bot_h = FEATURES_BINDINGS.len().max(SYSTEM_BINDINGS.len()) as u16 + 2;
-    let player_bar_h: u16 = if area.height >= 28 { 4 } else { 0 };
-    let desired_h = 2 + 2 + top_h + bot_h + player_bar_h + 2; // borders + header + cards + player + dock
-    let target_h = desired_h.min(area.height.saturating_sub(2)).max(12);
 
-    let x = area.x + area.width.saturating_sub(target_w) / 2;
-    let y = area.y + area.height.saturating_sub(target_h) / 2;
-    Rect {
-        x,
-        y,
-        width: target_w.min(area.width),
-        height: target_h.min(area.height),
+    if category == HelpCategory::All || category == HelpCategory::Browsing {
+        if is_sprout {
+            push_sec("BROWSING & SPROUT POSTER GALLERY", SPROUT_BROWSING_ENTRIES);
+        } else {
+            push_sec("BROWSING & SAVAGE COMMAND DECK", SAVAGE_BROWSING_ENTRIES);
+        }
+    }
+    for sec in SHARED_SECTIONS {
+        if category == HelpCategory::All || sec.category == category {
+            push_sec(sec.title, sec.entries);
+        }
+    }
+    rows
+}
+
+fn wrap_description(text: &str, max_w: usize) -> Vec<String> {
+    let w = max_w.max(12);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let wlen = crate::ui::bidi::display_width(word);
+        let clen = crate::ui::bidi::display_width(&cur);
+        if cur.is_empty() {
+            cur.push_str(word);
+        } else if clen + 1 + wlen <= w {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            out.push(cur);
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+pub fn modal_pct(area: Rect) -> (u16, u16) {
+    if area.width < 94 || area.height < 26 {
+        (96, 92)
+    } else {
+        (84, 84)
     }
 }
 
-fn active_section(screen: &Screen) -> HelpSection {
-    match screen {
-        Screen::Home | Screen::Search => HelpSection::Browsing,
-        Screen::Detail
-        | Screen::PlaybackQuery
-        | Screen::PlaybackOptions
-        | Screen::Playback => HelpSection::Playback,
-        Screen::TasteAnalytics
-        | Screen::TailoredWizard
-        | Screen::TailoredSummary
-        | Screen::TailoredResults
-        | Screen::Calendar
-        | Screen::CastModal
-        | Screen::CastDeck
-        | Screen::RemoteModal => HelpSection::Features,
-        Screen::Settings
-        | Screen::Setup
-        | Screen::UpdateModal
-        | Screen::AniListLogin
-        | Screen::ProfileModal
-        | Screen::QueueModal
-        | Screen::Help => HelpSection::System,
-    }
+pub fn mode_picker_rect(area: Rect) -> Rect {
+    let w = (area.width * 78 / 100).clamp(54.min(area.width), 96.min(area.width));
+    let h = (area.height * 64 / 100).clamp(18.min(area.height), 26.min(area.height));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
 }
 
-fn context_label(screen: &Screen) -> &'static str {
-    match screen {
-        Screen::Home => "HOME EXPLORE",
-        Screen::Search => "SEARCH",
-        Screen::Detail => "ANIME DETAIL",
-        Screen::PlaybackQuery | Screen::PlaybackOptions | Screen::Playback => "PLAYBACK ENGINE",
-        Screen::TasteAnalytics => "TASTE ANALYTICS",
-        Screen::TailoredWizard | Screen::TailoredSummary | Screen::TailoredResults => "TAILORED PICKS",
-        Screen::Calendar => "RELEASE CALENDAR",
-        Screen::CastModal | Screen::CastDeck => "LAN CASTING",
-        Screen::RemoteModal => "MOBILE REMOTE",
-        Screen::Settings => "SETTINGS HUB",
-        Screen::Setup => "SYSTEM DOCTOR",
-        Screen::UpdateModal => "SELF-UPDATE",
-        Screen::AniListLogin => "ANILIST AUTH",
-        Screen::ProfileModal => "PROFILE SWITCHER",
-        Screen::QueueModal => "QUEUE & PLAYLISTS",
-        Screen::Help => "COMMAND MATRIX",
-    }
+fn help_modal_rect(area: Rect) -> Rect {
+    let (px, py) = modal_pct(area);
+    let w = (area.width * px / 100).max(44.min(area.width));
+    let h = (area.height * py / 100).max(16.min(area.height));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
 }
 
-/// Render the contextual 2x2 Bento command matrix modal overlay.
-pub fn render_overlay(frame: &mut Frame, state: &AppState) {
+/// Render the redesigned Transparent Ink & Frame Solus Shortcut Guide & Quick-Launch Hub (`?`).
+pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
+    state.help_hitboxes.clear();
     let area = help_modal_rect(frame.area());
     frame.render_widget(Clear, area);
 
     let theme = state.theme();
-    let context_screen = if state.screen == Screen::Help {
-        &state.overlay_base
+    let emerald = Color::Rgb(52, 211, 153);
+    let is_sprout = state.is_sprout_mode();
+    let inner_w_est = area.width.saturating_sub(4) as usize;
+    let key_col_w: usize = if inner_w_est >= 84 { 21 } else { 17 };
+    let desc_col_w = inner_w_est.saturating_sub(key_col_w + 6).max(20);
+
+    let raw_rows = build_guide_rows(state.help_category, is_sprout);
+    let mut rendered_lines: Vec<Line<'static>> = Vec::new();
+    for row in raw_rows {
+        match row {
+            GuideRow::Spacer => rendered_lines.push(Line::raw("")),
+            GuideRow::Heading(h) => {
+                rendered_lines.push(Line::from(Span::styled(
+                    format!(" ▸ {h}"),
+                    Style::default()
+                        .fg(theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            GuideRow::Entry(k, desc) => {
+                let wrapped = wrap_description(desc, desc_col_w);
+                for (wi, seg) in wrapped.into_iter().enumerate() {
+                    let key_txt = if wi == 0 {
+                        format!("  {k:<w$} ", w = key_col_w)
+                    } else {
+                        format!("  {:<w$} ", "", w = key_col_w)
+                    };
+                    rendered_lines.push(Line::from(vec![
+                        Span::styled(
+                            key_txt,
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("│ ", Style::default().fg(theme.divider)),
+                        Span::styled(seg, Style::default().fg(theme.text)),
+                    ]));
+                }
+            }
+        }
+    }
+
+    let list_h = area.height.saturating_sub(9).max(3) as usize;
+    let total_lines = rendered_lines.len();
+    let max_scroll = total_lines.saturating_sub(list_h) as u16;
+    state.help_max_scroll = max_scroll;
+    state.help_scroll = state.help_scroll.min(max_scroll);
+
+    let scroll_badge = if total_lines > list_h {
+        let start = state.help_scroll as usize + 1;
+        let end = (state.help_scroll as usize + list_h).min(total_lines);
+        format!(" {start}-{end} of {total_lines} · Scroll ↑/↓ ")
     } else {
-        &state.screen
+        format!(" {total_lines} shortcuts ")
     };
-    let focused_section = active_section(context_screen);
-    let ctx_name = context_label(context_screen);
+    let mode_lbl = if is_sprout { "Mode: Sprout ⇄" } else { "Mode: Savage ⇄" };
 
     let outer = Block::default()
         .title(Line::from(vec![
             Span::styled(
-                " ◈ SOLUS // COMMAND MATRIX ",
+                " ◈ SOLUS SHORTCUT GUIDE ",
                 Style::default()
                     .fg(theme.primary)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("• CONTEXT: ", Style::default().fg(FG_MUTED)),
+            Span::styled("· ", Style::default().fg(theme.divider)),
             Span::styled(
-                format!("{} ", ctx_name),
+                format!("[{mode_lbl}] "),
                 Style::default()
-                    .fg(theme.accent)
+                    .fg(if is_sprout { emerald } else { theme.accent })
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled("·", Style::default().fg(theme.divider)),
+            Span::styled(scroll_badge, Style::default().fg(theme.text_dim)),
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_focus))
-        .style(Style::default().bg(BG_MODAL));
+        .border_style(Style::default().fg(theme.primary));
+
+    // Register clickable Mode Toggle pill directly on the top border
+    let mode_pill_x = area.x.saturating_add(27);
+    let mode_pill_w = (mode_lbl.chars().count() + 2) as u16;
+    if mode_pill_x + mode_pill_w < area.right() {
+        state.help_hitboxes.push((
+            Rect::new(mode_pill_x, area.y, mode_pill_w, 1),
+            HelpHit::ToggleUiMode,
+        ));
+    }
 
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
-    if inner.width < 12 || inner.height < 6 {
+    if inner.width < 32 || inner.height < 10 {
         return;
     }
 
-    let padded = Rect {
-        x: inner.x + 1,
-        y: inner.y,
-        width: inner.width.saturating_sub(2),
-        height: inner.height,
-    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .horizontal_margin(1)
+        .constraints([
+            Constraint::Length(1), // 0: Category Filter Tabs + Esc Close
+            Constraint::Length(1), // 1: Hairline divider
+            Constraint::Min(4),    // 2: Scrollable Shortcut Table + Scrollbar
+            Constraint::Length(1), // 3: Hairline divider
+            Constraint::Length(3), // 4: 2-Row Clickable Quick Launch Dock
+        ])
+        .split(inner);
 
-    let show_header_rule = padded.height >= 24;
-    let show_dock_rule = padded.height >= 22;
-    let show_player_strip = padded.height >= 26;
-    let header_h = if show_header_rule { 2 } else { 1 };
-    let player_h = if show_player_strip { 4 } else { 0 };
-    let dock_h = if show_dock_rule { 2 } else { 1 };
+    // 0. Category Filter Tabs (clean transparent bracket style)
+    let mut tab_spans: Vec<Span<'static>> = Vec::new();
+    let mut tx = chunks[0].x;
+    let close_lbl = "[Esc Close]";
+    let close_w = close_lbl.len() as u16;
+    let max_tx = chunks[0].right().saturating_sub(close_w + 2);
+    for cat in HelpCategory::ALL {
+        let active = state.help_category == cat;
+        let lbl = if active {
+            format!("[ {} ]", cat.label())
+        } else {
+            format!("  {}  ", cat.label())
+        };
+        let w = crate::ui::bidi::display_width(&lbl) as u16;
+        if tx + w > max_tx {
+            break;
+        }
+        state
+            .help_hitboxes
+            .push((Rect::new(tx, chunks[0].y, w, 1), HelpHit::SelectCategory(cat)));
+        tab_spans.push(Span::styled(
+            lbl,
+            if active {
+                Style::default()
+                    .fg(if is_sprout { emerald } else { theme.primary })
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text_dim)
+            },
+        ));
+        tab_spans.push(Span::raw(" "));
+        tx = tx.saturating_add(w + 1);
+    }
+    let gap = chunks[0].right().saturating_sub(tx + close_w) as usize;
+    if gap > 0 {
+        tab_spans.push(Span::raw(" ".repeat(gap)));
+    }
+    let close_x = chunks[0].right().saturating_sub(close_w);
+    state
+        .help_hitboxes
+        .push((Rect::new(close_x, chunks[0].y, close_w, 1), HelpHit::Close));
+    tab_spans.push(Span::styled(close_lbl, Style::default().fg(theme.text_dim)));
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
 
-    let rows = Layout::default()
+    // 1. Hairline divider
+    let div_str = "─".repeat(chunks[1].width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(div_str.clone(), Style::default().fg(theme.divider))),
+        chunks[1],
+    );
+
+    // 2. Scrollable Shortcut List + Right-edge proportional scrollbar
+    let list_area = chunks[2];
+    let has_sb = total_lines > list_area.height as usize && list_area.width >= 20;
+    let text_area = Rect::new(
+        list_area.x,
+        list_area.y,
+        list_area.width.saturating_sub(if has_sb { 2 } else { 0 }),
+        list_area.height,
+    );
+    let visible: Vec<Line<'static>> = rendered_lines
+        .into_iter()
+        .skip(state.help_scroll as usize)
+        .take(list_area.height as usize)
+        .collect();
+    frame.render_widget(Paragraph::new(visible), text_area);
+
+    if has_sb && list_area.height >= 2 {
+        let sb_x = list_area.right().saturating_sub(1);
+        let sb_h = list_area.height as usize;
+        let thumb_h = ((sb_h * sb_h) / total_lines.max(1)).clamp(1, sb_h);
+        let max_top = sb_h.saturating_sub(thumb_h);
+        let thumb_top = if max_scroll > 0 {
+            ((state.help_scroll as usize) * max_top) / (max_scroll as usize)
+        } else {
+            0
+        };
+        let mut sb_lines = Vec::with_capacity(sb_h);
+        for row in 0..sb_h {
+            if row >= thumb_top && row < thumb_top + thumb_h {
+                sb_lines.push(Line::from(Span::styled("█", Style::default().fg(theme.primary))));
+            } else {
+                sb_lines.push(Line::from(Span::styled("│", Style::default().fg(theme.divider))));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(sb_lines),
+            Rect::new(sb_x, list_area.y, 1, list_area.height),
+        );
+    }
+
+    // 3. Hairline divider
+    frame.render_widget(
+        Paragraph::new(Span::styled(div_str, Style::default().fg(theme.divider))),
+        chunks[3],
+    );
+
+    // 4. Interactive 2-Row Quick-Launch Dock (replaces the deleted Home bottom bar cleanly!)
+    let dock_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(header_h),
-            Constraint::Min(0),
-            Constraint::Length(player_h),
-            Constraint::Length(dock_h),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
         ])
-        .split(padded);
+        .split(chunks[4]);
 
-    render_header(frame, rows[0], ctx_name, &theme, show_header_rule);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " QUICK LAUNCH ",
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "(Click any button or press its key · [←/→ / Tab] Categories · [j/k / Wheel] Scroll)",
+                Style::default().fg(theme.text_dim),
+            ),
+        ])),
+        dock_rows[0],
+    );
 
-    let sections = [
-        SectionSpec {
-            section: HelpSection::Browsing,
-            title: "Browsing & Discovery",
-            subtitle: "Home shelves & search",
-            bindings: BROWSING_BINDINGS,
-        },
-        SectionSpec {
-            section: HelpSection::Playback,
-            title: "Detail & Playback",
-            subtitle: "Episodes, queue & stream setup",
-            bindings: PLAYBACK_BINDINGS,
-        },
-        SectionSpec {
-            section: HelpSection::Features,
-            title: "Intelligence & Companion",
-            subtitle: "Queue, analytics, calendar & LAN",
-            bindings: FEATURES_BINDINGS,
-        },
-        SectionSpec {
-            section: HelpSection::System,
-            title: "System & Quick Bridges",
-            subtitle: "Hub, profiles, doctor & runtime",
-            bindings: SYSTEM_BINDINGS,
-        },
+    let row1_actions: &[(&str, HelpHit, Color)] = &[
+        ("[/] Search", HelpHit::OpenSearch, theme.primary),
+        ("[Q] Queue", HelpHit::OpenQueue, Color::Rgb(251, 191, 36)),
+        ("[c] Calendar", HelpHit::OpenCalendar, emerald),
+        ("[w] Wizard", HelpHit::OpenWizard, theme.accent),
+        ("[a] Stats", HelpHit::OpenAnalytics, theme.secondary),
+        ("[L] Trackers", HelpHit::OpenLogin, emerald),
+    ];
+    let row2_actions: &[(&str, HelpHit, Color)] = &[
+        ("[m] Remote", HelpHit::OpenRemote, theme.secondary),
+        ("[P] Profile", HelpHit::OpenProfile, Color::Rgb(251, 191, 36)),
+        ("[T] Theme", HelpHit::CycleTheme, theme.accent),
+        ("[s] Settings", HelpHit::OpenSettings, theme.primary),
+        ("[u] Updates", HelpHit::OpenUpdates, emerald),
+        ("[q] Quit", HelpHit::Quit, Color::Rgb(239, 68, 68)),
     ];
 
-    render_bento_cards(frame, rows[1], &sections, focused_section, &theme);
-    if show_player_strip {
-        render_player_strip(frame, rows[2], &theme);
+    for (row_area, actions) in [(dock_rows[1], row1_actions), (dock_rows[2], row2_actions)] {
+        let mut spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+        let mut fx = row_area.x.saturating_add(2);
+        let max_fx = row_area.right();
+        for &(lbl, hit, col) in actions {
+            let w = crate::ui::bidi::display_width(lbl) as u16;
+            if fx + w > max_fx {
+                break;
+            }
+            state
+                .help_hitboxes
+                .push((Rect::new(fx, row_area.y, w, 1), hit));
+            spans.push(Span::styled(
+                lbl,
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw("   "));
+            fx = fx.saturating_add(w + 3);
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), row_area);
     }
-    render_action_dock(frame, rows[3], &theme, show_dock_rule);
 }
 
-fn render_header(
-    frame: &mut Frame,
-    area: Rect,
-    ctx_name: &str,
-    theme: &ThemePalette,
-    show_rule: bool,
-) {
-    let header_rows = if show_rule && area.height >= 2 {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(area)
-    } else {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1)])
-            .split(area)
-    };
+/// Render the startup Sprout & Savage Mode Picker modal (shown on every launch, switchable anytime in Settings or Help).
+pub fn render_mode_picker_modal(frame: &mut Frame, state: &mut AppState) {
+    let theme = state.theme();
+    let area = mode_picker_rect(frame.area());
+    frame.render_widget(Clear, area);
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(header_rows[0]);
-
-    let left = Line::from(vec![
-        Span::styled(" ◆ ", Style::default().fg(theme.accent)),
-        Span::styled("Active Pane Highlighted: ", Style::default().fg(FG_MUTED)),
-        Span::styled(
-            ctx_name,
+    let outer = Block::default()
+        .title(Span::styled(
+            " ◈ WELCOME TO SOLUS — PICK YOUR VIBE ◈ ",
             Style::default()
                 .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    let right = Line::from(vec![
-        Span::styled("Theme: ", Style::default().fg(FG_MUTED)),
-        Span::styled(
-            format!("{} ", theme.name),
-            Style::default()
-                .fg(theme.secondary)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])
-    .alignment(Alignment::Right);
-
-    frame.render_widget(Paragraph::new(left), cols[0]);
-    frame.render_widget(Paragraph::new(right), cols[1]);
-
-    if show_rule && header_rows.len() > 1 {
-        let rule = "─".repeat(area.width as usize);
-        frame.render_widget(
-            Paragraph::new(Span::styled(rule, Style::default().fg(theme.divider))),
-            header_rows[1],
-        );
-    }
-}
-
-fn render_bento_cards(
-    frame: &mut Frame,
-    area: Rect,
-    sections: &[SectionSpec; 4],
-    focused: HelpSection,
-    theme: &ThemePalette,
-) {
-    // 2x2 Bento matrix when horizontal budget avoids label truncation; 1-column fallback on narrow panes.
-    if area.width >= 76 && area.height >= 16 {
-        let top_rows = (sections[0].bindings.len().max(sections[1].bindings.len()) + 2) as u16;
-        let bot_rows = (sections[2].bindings.len().max(sections[3].bindings.len()) + 2) as u16;
-        let grid_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(top_rows.min(area.height / 2)),
-                Constraint::Min(bot_rows.min(area.height.saturating_sub(top_rows.min(area.height / 2)))),
-            ])
-            .split(area);
-
-        let top_cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(grid_rows[0]);
-        let bot_cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(grid_rows[1]);
-
-        let rects = [top_cols[0], top_cols[1], bot_cols[0], bot_cols[1]];
-        for (idx, spec) in sections.iter().enumerate() {
-            render_section_card(frame, rects[idx], spec, spec.section == focused, theme);
-        }
-    } else {
-        let constraints = [
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-        ];
-        let stack = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(constraints)
-            .split(area);
-        for (idx, spec) in sections.iter().enumerate() {
-            render_section_card(frame, stack[idx], spec, spec.section == focused, theme);
-        }
-    }
-}
-
-fn render_section_card(
-    frame: &mut Frame,
-    area: Rect,
-    spec: &SectionSpec,
-    is_active: bool,
-    theme: &ThemePalette,
-) {
-    let card_bg = if is_active { BG_CARD_ACTIVE } else { BG_CARD };
-    let keycap_bg = if is_active {
-        BG_KEYCAP_ACTIVE
-    } else {
-        BG_KEYCAP
-    };
-    let border_fg = if is_active {
-        theme.primary
-    } else {
-        theme.border_idle
-    };
-    let title_fg = if is_active {
-        theme.primary
-    } else {
-        theme.secondary
-    };
-
-    let mut title_spans = vec![Span::styled(
-        format!(" {} ", spec.title),
-        Style::default().fg(title_fg).add_modifier(Modifier::BOLD),
-    )];
-    if is_active {
-        title_spans.push(Span::styled(
-            "◆ ACTIVE ",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    let block = Block::default()
-        .title(Line::from(title_spans))
+        ))
+        .title_alignment(Alignment::Center)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_fg))
-        .style(Style::default().bg(card_bg));
+        .border_style(Style::default().fg(theme.primary));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.width < 8 || inner.height == 0 {
+    if inner.width < 32 || inner.height < 12 {
         return;
     }
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let max_rows = inner.height as usize;
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .horizontal_margin(2)
+        .vertical_margin(1)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
 
-    // Show contextual subtitle only when all 4 cards have extra spare height so rows align evenly.
-    if max_rows > spec.bindings.len() + 1 {
-        lines.push(Line::from(Span::styled(
-            format!("  {}", spec.subtitle),
-            Style::default().fg(theme.text_dim),
-        )));
-    }
-
-    let key_col_width: usize = if inner.width >= 48 { 14 } else { 13 };
-    let key_fg = if is_active {
-        theme.accent
-    } else {
-        theme.primary
-    };
-
-    for row in spec.bindings {
-        if lines.len() >= max_rows {
-            break;
-        }
-        let pill = format!(" {} ", row.key);
-        let pill_chars = pill.chars().count();
-        let pad = key_col_width.saturating_sub(pill_chars) + 2;
-        let desc_budget = (inner.width as usize).saturating_sub(1 + pill_chars + pad);
-        let desc_text = if row.desc.chars().count() > desc_budget {
-            let mut s: String = row.desc.chars().take(desc_budget.saturating_sub(1)).collect();
-            if desc_budget >= 2 {
-                s.push('…');
-            }
-            s
-        } else {
-            row.desc.to_string()
-        };
-
-        lines.push(Line::from(vec![
-            Span::raw(" "),
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
             Span::styled(
-                pill,
+                "Pick your vibe — you can switch anytime in ",
+                Style::default().fg(theme.text_dim),
+            ),
+            Span::styled(
+                "Settings ",
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "[s]",
                 Style::default()
-                    .fg(key_fg)
-                    .bg(keycap_bg)
+                    .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(desc_text, Style::default().fg(FG_PRIMARY)),
-        ]));
-    }
+            Span::styled(" or ", Style::default().fg(theme.text_dim)),
+            Span::styled(
+                "Help [?]",
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(".", Style::default().fg(theme.text_dim)),
+        ]))
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true }),
+        rows[0],
+    );
 
-    frame.render_widget(Paragraph::new(lines), inner);
-}
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Fill(1),
+            Constraint::Length(2),
+            Constraint::Fill(1),
+        ])
+        .split(rows[1]);
+    let sprout_rect = cols[0];
+    let savage_rect = cols[2];
+    state.mode_picker_hitboxes = [Some(sprout_rect), Some(savage_rect)];
 
-fn render_player_chip_row(chips: &[(&str, &str, Color, u8)], max_w: usize) -> Line<'static> {
-    let chip_width = |key: &str, label: &str| key.chars().count() + label.chars().count() + 3;
-    let sep_w = 2usize;
-    let mut include = vec![true; chips.len()];
+    let emerald = Color::Rgb(52, 211, 153);
+    let sky = Color::Rgb(125, 211, 252);
+    let gold = Color::Rgb(251, 191, 36);
+    let dim = Style::default().fg(theme.text_dim);
+    let rule_w = sprout_rect.width.saturating_sub(6) as usize;
+    let divider_str = "─".repeat(rule_w.max(10));
 
-    loop {
-        let mut count = 0usize;
-        let mut total = 0usize;
-        for (idx, (k, l, _, _)) in chips.iter().enumerate() {
-            if include[idx] {
-                if count > 0 {
-                    total += sep_w;
-                }
-                total += chip_width(k, l);
-                count += 1;
-            }
-        }
-        if total <= max_w {
-            break;
-        }
-        if let Some((drop_idx, _)) = chips
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| include[*idx])
-            .max_by_key(|(idx, (_, _, _, prio))| (*prio, *idx))
-        {
-            include[drop_idx] = false;
-        } else {
-            break;
-        }
-    }
-
-    let mut spans = Vec::new();
-    for (idx, (key, label, color, _)) in chips.iter().enumerate() {
-        if !include[idx] {
-            continue;
-        }
-        if !spans.is_empty() {
-            spans.push(Span::raw("  "));
-        }
-        spans.push(dock_pill(key, label, *color));
-    }
-    Line::from(spans).alignment(Alignment::Center)
-}
-
-fn render_player_strip(frame: &mut Frame, area: Rect, theme: &ThemePalette) {
-    let block = Block::default()
+    // Left Card: SPROUT MODE
+    let sprout_selected = state.mode_picker_lite;
+    let sprout_blk = Block::default()
         .title(Span::styled(
-            "  In-Player Controls (Unified libmpv) ",
-            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+            if sprout_selected {
+                " ★ SPROUT MODE (Recommended) "
+            } else {
+                " SPROUT MODE (Recommended) "
+            },
+            Style::default()
+                .fg(if sprout_selected { emerald } else { theme.text })
+                .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_idle))
-        .style(Style::default().bg(BG_CARD));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+        .border_style(Style::default().fg(if sprout_selected {
+            emerald
+        } else {
+            theme.border_idle
+        }))
+        .padding(Padding::new(2, 2, 1, 1));
 
-    let max_w = inner.width as usize;
-    let row1: [(&str, &str, Color, u8); 9] = [
-        ("Space/k", "Pause", theme.primary, 1),
-        ("j/l", "±10s", theme.accent, 2),
-        ("#/Ctrl+a", "Audio", theme.secondary, 1),
-        ("c", "Sub", theme.primary, 3),
-        ("M", "Mute", FG_PRIMARY, 5),
-        ("f", "Full", FG_PRIMARY, 4),
-        ("p/P", "PiP", theme.accent, 4),
-        ("0-9", "Jump%", theme.accent, 7),
-        ("q", "Exit", FG_MUTED, 1),
+    let sprout_kw = Style::default().fg(emerald).add_modifier(Modifier::BOLD);
+    let sprout_lines = vec![
+        Line::from(Span::styled(
+            "Clean, full-canvas anime poster gallery.",
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            divider_str.clone(),
+            Style::default().fg(if sprout_selected { emerald } else { theme.border_idle }),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("◆ ", sprout_kw),
+            Span::styled("2-Row Poster Gallery", sprout_kw),
+            Span::styled(", zero hero clutter", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("◆ ", sprout_kw),
+            Span::styled("Simple ", Style::default().fg(gold).add_modifier(Modifier::BOLD)),
+            Span::styled("Settings, Quality & Anime4K", Style::default().fg(theme.text)),
+        ]),
+        Line::from(vec![
+            Span::styled("◆ ", sprout_kw),
+            Span::styled("AniSkip, SubSync & Downloads", Style::default().fg(sky).add_modifier(Modifier::BOLD)),
+            Span::styled(" ready", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("◆ ", sprout_kw),
+            Span::styled("Click-everything mouse support", sprout_kw),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Best for: ", sprout_kw),
+            Span::styled("chill everyday anime", dim),
+        ]),
     ];
-    let row2: [(&str, &str, Color, u8); 7] = [
-        ("i/I", "HUD", theme.primary, 2),
-        ("Tab", "Skip OP/ED", theme.accent, 1),
-        ("n/N", "Next Ep", theme.secondary, 1),
-        ("y", "Voice Sync", theme.primary, 2),
-        ("S", "Sync Bar", theme.secondary, 3),
-        ("z/x", "Delay", FG_MUTED, 6),
-        ("a/d/m/g", "4K/Deband/24p/Perf", theme.accent, 5),
+    frame.render_widget(
+        Paragraph::new(sprout_lines)
+            .block(sprout_blk)
+            .wrap(Wrap { trim: true }),
+        sprout_rect,
+    );
+
+    // Right Card: SAVAGE MODE
+    let savage_selected = !state.mode_picker_lite;
+    let savage_blk = Block::default()
+        .title(Span::styled(
+            if savage_selected {
+                " ★ SAVAGE MODE "
+            } else {
+                " SAVAGE MODE "
+            },
+            Style::default()
+                .fg(if savage_selected { theme.primary } else { theme.text })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if savage_selected {
+            theme.primary
+        } else {
+            theme.border_idle
+        }))
+        .padding(Padding::new(2, 2, 1, 1));
+
+    let savage_kw = Style::default()
+        .fg(theme.primary)
+        .add_modifier(Modifier::BOLD);
+    let savage_lines = vec![
+        Line::from(Span::styled(
+            "Cinematic Spotlight & full pro deck.",
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            divider_str,
+            Style::default().fg(if savage_selected { theme.primary } else { theme.border_idle }),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("◆ ", savage_kw),
+            Span::styled("Spotlight Hero", savage_kw),
+            Span::styled(" + Live Telemetry HUD", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("◆ ", savage_kw),
+            Span::styled("Full 6-tab Control Hub", Style::default().fg(gold).add_modifier(Modifier::BOLD)),
+            Span::styled(" & 4-col Options", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("◆ ", savage_kw),
+            Span::styled("Network ABR, Deband, Motion & PiP", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("◆ ", savage_kw),
+            Span::styled("Multi-tracker, Tailored & Remote", savage_kw),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Best for: ", savage_kw),
+            Span::styled("power anime fans & tuning", dim),
+        ]),
     ];
+    frame.render_widget(
+        Paragraph::new(savage_lines)
+            .block(savage_blk)
+            .wrap(Wrap { trim: true }),
+        savage_rect,
+    );
 
-    let mut lines = vec![render_player_chip_row(&row1, max_w)];
-    if inner.height >= 2 {
-        lines.push(render_player_chip_row(&row2, max_w));
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("[←/→]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" Choose · ", dim),
+            Span::styled("[Enter / Click Card]", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled(" Start · ", dim),
+            Span::styled("[1] Sprout  [2] Savage", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        ]))
+        .alignment(Alignment::Center),
+        rows[2],
+    );
 }
 
-fn render_action_dock(frame: &mut Frame, area: Rect, theme: &ThemePalette, show_rule: bool) {
-    let rows = if show_rule && area.height >= 2 {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(area)
-    } else {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1)])
-            .split(area)
-    };
-
-    if show_rule && rows.len() > 1 {
-        let rule = "─".repeat(area.width as usize);
-        frame.render_widget(
-            Paragraph::new(Span::styled(rule, Style::default().fg(theme.divider))),
-            rows[0],
-        );
-    }
-
-    let dock_area = if show_rule && rows.len() > 1 {
-        rows[1]
-    } else {
-        rows[0]
-    };
-
-    let theme_label = format!("Theme: {}", theme.name);
-    let dock = Line::from(vec![
-        dock_pill("s", "Settings Hub", theme.primary),
-        Span::raw("   "),
-        dock_pill("t", &theme_label, theme.secondary),
-        Span::raw("   "),
-        dock_pill("!", "System Doctor", theme.accent),
-        Span::raw("   "),
-        dock_pill("?/Esc", "Dismiss", FG_MUTED),
-    ])
-    .alignment(Alignment::Center);
-
-    frame.render_widget(Paragraph::new(dock), dock_area);
-}
-
-fn dock_pill(key: &str, label: &str, accent: Color) -> Span<'static> {
-    Span::styled(
-        format!("[{}] {}", key, label),
-        Style::default().fg(accent).add_modifier(Modifier::BOLD),
-    )
-}
-
-/// Render the toast notification bar at the bottom of the screen.
+/// Render a sleek non-intrusive toast banner near the bottom-right corner.
 pub fn render_toast(frame: &mut Frame, message: &str, theme: &ThemePalette) {
     let area = frame.area();
-    let height = 1u16;
-    let toast_area = Rect {
-        x: area.x,
-        y: area.y + area.height.saturating_sub(height),
-        width: area.width,
-        height,
-    };
-
-    let toast = Paragraph::new(Span::styled(
-        format!("  ✓ {}", message),
+    if area.width < 24 || area.height < 6 {
+        return;
+    }
+    let max_w = (area.width.saturating_sub(6)).min(68);
+    let text = crate::ui::bidi::truncate_to_width(message, max_w.saturating_sub(4) as usize);
+    let w = (crate::ui::bidi::display_width(&text) as u16 + 4).min(max_w).max(16);
+    let toast_rect = Rect::new(
+        area.x + area.width.saturating_sub(w + 2),
+        area.y + area.height.saturating_sub(4),
+        w,
+        3,
+    );
+    frame.render_widget(Clear, toast_rect);
+    let widget = Paragraph::new(Line::from(Span::styled(
+        format!(" {text} "),
         Style::default()
-            .fg(Color::Black)
-            .bg(theme.primary)
+            .fg(theme.text)
             .add_modifier(Modifier::BOLD),
-    ));
-    frame.render_widget(toast, toast_area);
+    )))
+    .alignment(Alignment::Center)
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.primary)),
+    );
+    frame.render_widget(widget, toast_rect);
 }
 
 #[cfg(test)]
@@ -636,92 +717,38 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 
-    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    }
-
     #[test]
-    fn test_command_matrix_renders_all_bento_sections_desktop_and_compact() {
-        for (w, h) in [(140u16, 40u16), (90u16, 28u16)] {
-            let mut state = AppState::default();
-            state.screen = Screen::Help;
-            state.overlay_base = Screen::Home;
-
-            let backend = TestBackend::new(w, h);
-            let mut terminal = Terminal::new(backend).unwrap();
-            terminal
-                .draw(|f| render_overlay(f, &state))
-                .expect("command matrix should render cleanly");
-
-            let text = buffer_text(terminal.backend().buffer());
-            assert!(text.contains("SOLUS // COMMAND MATRIX"), "missing header at {}x{}", w, h);
-            assert!(text.contains("Browsing & Discovery"), "missing browsing card at {}x{}", w, h);
-            assert!(text.contains("Detail & Playback"), "missing playback card at {}x{}", w, h);
-            assert!(
-                text.contains("Intelligence & Companion"),
-                "missing features card at {}x{}",
-                w,
-                h
-            );
-            assert!(
-                text.contains("System & Quick Bridges"),
-                "missing system card at {}x{}",
-                w,
-                h
-            );
-            assert!(text.contains("Settings Hub"), "missing Settings action dock at {}x{}", w, h);
-            assert!(text.contains("System Doctor"), "missing Doctor action dock at {}x{}", w, h);
-            assert!(text.contains("Queue & Playlist editor"), "missing Queue keybind in help matrix");
-            if h >= 32 {
-                assert!(text.contains("In-Player Controls (Unified libmpv)"), "missing player bar");
-                assert!(text.contains("[q] Exit"), "player strip must not clip [q] Exit mid-word at {}x{}", w, h);
-                assert!(text.contains("[#/Ctrl+a] Audio"), "missing audio switch keybind at {}x{}", w, h);
-                assert!(text.contains("[y] Voice Sync"), "missing Voice Sync keybind at {}x{}", w, h);
-                assert!(text.contains("[Tab] Skip OP/ED"), "missing Skip OP/ED keybind at {}x{}", w, h);
-            }
-        }
-    }
-
-    #[test]
-    fn test_command_matrix_highlights_active_overlay_base_context() {
-        let mut state = AppState::default();
-        state.screen = Screen::Help;
-        state.overlay_base = Screen::Detail;
-
-        let backend = TestBackend::new(130, 38);
+    fn test_help_modal_renders_categories_quick_launch_and_mode_toggle() {
+        let backend = TestBackend::new(124, 38);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| render_overlay(f, &state)).unwrap();
-
-        let text = buffer_text(terminal.backend().buffer());
-        assert!(text.contains("CONTEXT: ANIME DETAIL"), "expected ANIME DETAIL badge");
-        assert!(
-            text.contains("Detail & Playback◆ ACTIVE") || text.contains("Detail & Playback ◆ ACTIVE"),
-            "expected Detail & Playback card to carry ACTIVE badge"
-        );
-        assert!(text.contains("[q] Exit"), "player strip must include intact [q] Exit");
+        let mut st = AppState::new();
+        terminal.draw(|f| render_overlay(f, &mut st)).unwrap();
+        assert!(st
+            .help_hitboxes
+            .iter()
+            .any(|(_, h)| *h == HelpHit::SelectCategory(HelpCategory::Playback)));
+        assert!(st
+            .help_hitboxes
+            .iter()
+            .any(|(_, h)| *h == HelpHit::OpenSearch));
+        assert!(st
+            .help_hitboxes
+            .iter()
+            .any(|(_, h)| *h == HelpHit::OpenSettings));
+        assert!(st
+            .help_hitboxes
+            .iter()
+            .any(|(_, h)| *h == HelpHit::ToggleUiMode));
     }
 
     #[test]
-    fn test_command_matrix_handles_narrow_terminal_without_panicking() {
-        let mut state = AppState::default();
-        state.screen = Screen::Help;
-        state.overlay_base = Screen::TasteAnalytics;
-
-        let backend = TestBackend::new(64, 24);
+    fn test_mode_picker_renders_two_hitboxes() {
+        let backend = TestBackend::new(110, 34);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| render_overlay(f, &state))
-            .expect("narrow terminal fallback must not panic");
-
-        let text = buffer_text(terminal.backend().buffer());
-        assert!(text.contains("COMMAND MATRIX"));
-        assert!(text.contains("TASTE ANALYTICS"));
+        let mut st = AppState::new();
+        st.mode_picker_open = true;
+        terminal.draw(|f| render_mode_picker_modal(f, &mut st)).unwrap();
+        assert!(st.mode_picker_hitboxes[0].is_some());
+        assert!(st.mode_picker_hitboxes[1].is_some());
     }
 }

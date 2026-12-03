@@ -173,7 +173,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_focus))
-        .style(Style::default().bg(BG_MODAL));
+        ;
 
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
@@ -245,15 +245,13 @@ fn render_session_queue_pane(
             ),
             Span::styled(
                 if focused { " [ACTIVE] " } else { " [Tab] " },
-                Style::default().fg(if focused { Color::Black } else { FG_MUTED }).bg(
-                    if focused { theme.primary } else { BG_CARD },
-                ),
+                Style::default().fg(if focused { Color::White } else { FG_MUTED }),
             ),
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(pane_border))
-        .style(Style::default().bg(BG_MODAL));
+        ;
 
     let inner = pane.inner(area);
     frame.render_widget(pane, area);
@@ -280,7 +278,7 @@ fn render_session_queue_pane(
         } else {
             theme.border_idle
         }))
-        .style(Style::default().bg(BG_CARD));
+        ;
     let now_inner = now_block.inner(chunks[0]);
     frame.render_widget(now_block, chunks[0]);
 
@@ -347,7 +345,7 @@ fn render_session_queue_pane(
             )),
         ]
     };
-    frame.render_widget(Paragraph::new(now_lines).style(Style::default().bg(BG_CARD)), now_inner);
+    frame.render_widget(Paragraph::new(now_lines), now_inner);
 
     // 2. UP NEXT list
     let list_w = chunks[1].width as usize;
@@ -455,22 +453,22 @@ fn render_session_queue_pane(
                     head_num,
                     Style::default()
                         .fg(if selected { theme.primary } else { FG_MUTED })
-                        .bg(row_bg)
+                        
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("{}{}", clamped_title, ep_tag),
                     Style::default()
                         .fg(Color::White)
-                        .bg(row_bg)
+                        
                         .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
                 ),
-                Span::styled(" ".repeat(spacer_len), Style::default().bg(row_bg)),
+                Span::styled(" ".repeat(spacer_len), Style::default()),
                 Span::styled(
                     badge.to_string(),
-                    Style::default().fg(badge_color).bg(row_bg).add_modifier(Modifier::BOLD),
+                    Style::default().fg(badge_color).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" ", Style::default().bg(row_bg)),
+                Span::styled(" ", Style::default()),
             ]));
 
             let era = AnimeEra::from_year(item.season_year).short_badge();
@@ -494,7 +492,7 @@ fn render_session_queue_pane(
             );
             lines.push(Line::from(Span::styled(
                 clamp_text(&subline, list_w.saturating_sub(1)),
-                Style::default().fg(FG_MUTED).bg(row_bg),
+                Style::default().fg(FG_MUTED),
             )));
         }
 
@@ -568,15 +566,13 @@ fn render_saved_playlists_pane(
             ),
             Span::styled(
                 if focused { " [ACTIVE] " } else { " [Tab] " },
-                Style::default().fg(if focused { Color::Black } else { FG_MUTED }).bg(
-                    if focused { theme.secondary } else { BG_CARD },
-                ),
+                Style::default().fg(if focused { Color::White } else { FG_MUTED }),
             ),
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(pane_border))
-        .style(Style::default().bg(BG_MODAL));
+        ;
 
     let inner = pane.inner(area);
     frame.render_widget(pane, area);
@@ -699,20 +695,20 @@ fn render_saved_playlists_pane(
                     ptr.to_string(),
                     Style::default()
                         .fg(if selected { theme.secondary } else { theme.accent })
-                        .bg(row_bg)
+                        
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     clamped_name,
                     Style::default()
                         .fg(Color::White)
-                        .bg(row_bg)
+                        
                         .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
                 ),
-                Span::styled(" ".repeat(spacer), Style::default().bg(row_bg)),
+                Span::styled(" ".repeat(spacer), Style::default()),
                 Span::styled(
                     format!("{} ", count_tag),
-                    Style::default().fg(theme.accent).bg(row_bg),
+                    Style::default().fg(theme.accent),
                 ),
             ]));
 
@@ -723,7 +719,7 @@ fn render_saved_playlists_pane(
             };
             lines.push(Line::from(Span::styled(
                 clamp_text(&preview, list_w.saturating_sub(1)),
-                Style::default().fg(FG_MUTED).bg(row_bg),
+                Style::default().fg(FG_MUTED),
             )));
         }
 
@@ -796,22 +792,22 @@ fn render_saved_playlists_pane(
                     prefix,
                     Style::default()
                         .fg(if selected { theme.secondary } else { FG_MUTED })
-                        .bg(row_bg)
+                        
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("{}{}", name, ep_tag),
                     Style::default()
                         .fg(Color::White)
-                        .bg(row_bg)
+                        
                         .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
                 ),
-                Span::styled(" ".repeat(gap), Style::default().bg(row_bg)),
+                Span::styled(" ".repeat(gap), Style::default()),
                 Span::styled(
                     format!("{} ", right_meta),
                     Style::default()
                         .fg(if selected { theme.accent } else { FG_MUTED })
-                        .bg(row_bg),
+                        ,
                 ),
             ]));
         }
@@ -842,7 +838,7 @@ pub fn render_playlist_transfer_modal(frame: &mut Frame, state: &AppState) {
     let block = Block::default()
         .title(Line::from(Span::styled(title, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD))))
         .borders(Borders::ALL).border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_focus)).style(Style::default().bg(BG_MODAL));
+        .border_style(Style::default().fg(theme.border_focus));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 24 || inner.height < 8 { return; }
@@ -939,7 +935,7 @@ fn render_save_playlist_prompt(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(EMERALD))
-        .style(Style::default().bg(BG_CARD));
+        ;
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1084,7 +1080,7 @@ pub fn render_batch_queue_modal(frame: &mut Frame, state: &AppState, cfg: &Confi
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary))
-        .style(Style::default().bg(BG_MODAL));
+        ;
 
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
@@ -1120,12 +1116,12 @@ pub fn render_batch_queue_modal(frame: &mut Frame, state: &AppState, cfg: &Confi
         let sel = state.batch_queue_mode == idx;
         let bg = if sel { BG_CARD_ACTIVE } else { BG_MODAL };
         let line = Line::from(vec![
-            Span::styled(if sel { " ▶ " } else { "   " }, Style::default().fg(theme.primary).bg(bg).add_modifier(Modifier::BOLD)),
-            Span::styled(label, Style::default().fg(Color::White).bg(bg).add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() })),
-            Span::styled("  ->  ", Style::default().fg(theme.divider).bg(bg)),
-            Span::styled(desc, Style::default().fg(FG_MUTED).bg(bg)),
+            Span::styled(if sel { " ▶ " } else { "   " }, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(label, Style::default().fg(Color::White).add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() })),
+            Span::styled("  ->  ", Style::default().fg(theme.divider)),
+            Span::styled(desc, Style::default().fg(FG_MUTED)),
         ]);
-        frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), chunks[idx]);
+        frame.render_widget(Paragraph::new(line), chunks[idx]);
     }
 
     let range_sel = state.batch_queue_mode == 4;
@@ -1133,7 +1129,7 @@ pub fn render_batch_queue_modal(frame: &mut Frame, state: &AppState, cfg: &Confi
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if range_sel { EMERALD } else { theme.border_idle }))
-        .style(Style::default().bg(BG_CARD));
+        ;
     let r_inner = range_block.inner(chunks[4]);
     frame.render_widget(range_block, chunks[4]);
     let range_line = Line::from(vec![
@@ -1151,7 +1147,7 @@ pub fn render_batch_queue_modal(frame: &mut Frame, state: &AppState, cfg: &Confi
             Style::default().fg(FG_MUTED),
         ),
     ]);
-    frame.render_widget(Paragraph::new(range_line).style(Style::default().bg(BG_CARD)), r_inner);
+    frame.render_widget(Paragraph::new(range_line), r_inner);
 
     let _ = cfg;
     let dub_note = match state.dub_available {

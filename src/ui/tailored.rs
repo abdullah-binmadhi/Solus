@@ -309,7 +309,7 @@ pub fn render_wizard_modal(frame: &mut Frame, state: &AppState) {
         .border_style(Style::default().fg(theme.primary))
         .title(Span::styled(
             format!(" 󰋽 TASTE WIZARD • STEP {} OF 10 ", state.tailored_step + 1),
-            Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ));
 
     let inner = block.inner(area);
@@ -370,7 +370,7 @@ pub fn render_wizard_modal(frame: &mut Frame, state: &AppState) {
         let number_prefix = format!("{}. ", idx + 1);
 
         let row_style = if is_focused {
-            Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
         } else if is_selected {
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
         } else {
@@ -396,9 +396,9 @@ pub fn render_wizard_modal(frame: &mut Frame, state: &AppState) {
     // Footer hints
     let footer_text = if is_deal_breakers {
         Line::from(vec![
-            Span::styled(" [Space] ", Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" [Space] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             Span::styled(" Toggle Deal-Breaker  ", Style::default().fg(Color::Rgb(200, 200, 210))),
-            Span::styled(" [Enter] ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" [Enter] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled(" Finish & View Constellation  ", Style::default().fg(Color::Rgb(200, 200, 210))),
             Span::styled(" [b] ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             Span::styled(" Back  ", Style::default().fg(Color::Rgb(140, 140, 160))),
@@ -407,9 +407,9 @@ pub fn render_wizard_modal(frame: &mut Frame, state: &AppState) {
         ])
     } else {
         Line::from(vec![
-            Span::styled(" [1-5] ", Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" [1-5] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             Span::styled(" Quick Pick  ", Style::default().fg(Color::Rgb(200, 200, 210))),
-            Span::styled(" [Enter] ", Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" [Enter] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled(" Confirm & Next  ", Style::default().fg(Color::Rgb(200, 200, 210))),
             Span::styled(" [b] ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             Span::styled(" Prev  ", Style::default().fg(Color::Rgb(140, 140, 160))),
@@ -438,7 +438,7 @@ pub fn render_taste_dashboard(frame: &mut Frame, state: &AppState) {
         .border_style(Style::default().fg(persona.primary_color))
         .title(Span::styled(
             " 󰋽 SOLUS TASTE PROFILE • VIEWER SUMMARY ",
-            Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD),
+            Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD),
         ));
 
     let inner = main_block.inner(area);
@@ -479,7 +479,7 @@ pub fn render_taste_dashboard(frame: &mut Frame, state: &AppState) {
     let mut tl_lines = vec![
         Line::from(Span::styled(" ── YOUR VIEWER PROFILE ────────────────────────────────", Style::default().fg(Color::Rgb(140, 140, 160)))),
         Line::from(vec![
-            Span::styled(format!(" {} ", persona.title), Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {} ", persona.title), Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)),
             Span::styled(" ", Style::default()),
             Span::styled(format!("\"{}\"", persona.epithet), Style::default().fg(Color::Rgb(180, 180, 205))),
         ]),
@@ -489,7 +489,7 @@ pub fn render_taste_dashboard(frame: &mut Frame, state: &AppState) {
     for &tag in &persona.resonance_tags {
         res_spans.push(Span::styled(
             format!(" {} ", tag),
-            Style::default().fg(persona.primary_color).bg(Color::Rgb(30, 25, 45)).add_modifier(Modifier::BOLD),
+            Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD),
         ));
         res_spans.push(Span::styled(" ", Style::default()));
     }
@@ -577,13 +577,13 @@ pub fn render_taste_dashboard(frame: &mut Frame, state: &AppState) {
         let active_pill = get_question_active_pill(&state.tailored_answers, idx);
 
         let tile_style = if is_cursor {
-            Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD)
+            Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::White)
         };
 
         let badge = if is_cursor {
-            Span::styled("[Edit 󰏫]  ", Style::default().fg(Color::Black).bg(Color::Rgb(250, 250, 250)).add_modifier(Modifier::BOLD))
+            Span::styled("[Edit 󰏫]  ", Style::default().fg(Color::Rgb(250, 250, 250)).add_modifier(Modifier::BOLD))
         } else {
             Span::styled("[󰄬]     ", Style::default().fg(persona.primary_color))
         };
@@ -617,7 +617,7 @@ pub fn render_taste_dashboard(frame: &mut Frame, state: &AppState) {
         for &note in chunk {
             row_spans.push(Span::styled(
                 format!(" [ {} ] ", note),
-                Style::default().fg(persona.primary_color).bg(Color::Rgb(30, 26, 44)).add_modifier(Modifier::BOLD),
+                Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD),
             ));
             row_spans.push(Span::styled("  ", Style::default()));
         }
@@ -664,9 +664,9 @@ pub fn render_taste_dashboard(frame: &mut Frame, state: &AppState) {
     // Suggest Button (Cursor Index 10)
     let is_suggest_cursor = state.tailored_summary_cursor == 10;
     let suggest_style = if is_suggest_cursor {
-        Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD)
+        Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(persona.primary_color).bg(Color::Rgb(35, 25, 55)).add_modifier(Modifier::BOLD)
+        Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)
     };
 
     br_lines.push(Line::from(""));
@@ -695,9 +695,9 @@ pub fn render_taste_dashboard(frame: &mut Frame, state: &AppState) {
 
     // Footer actions
     let footer_text = Line::from(vec![
-        Span::styled(" [j/k] ", Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD)),
+        Span::styled(" [j/k] ", Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)),
         Span::styled(" Select Attribute  ", Style::default().fg(Color::Rgb(200, 200, 210))),
-        Span::styled(" [Enter] ", Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD)),
+        Span::styled(" [Enter] ", Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)),
         Span::styled(" Quick-Edit Answer / Suggest  ", Style::default().fg(Color::Rgb(200, 200, 210))),
         Span::styled(" [s] ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         Span::styled(" Instant Suggest  ", Style::default().fg(Color::Rgb(200, 200, 210))),
@@ -730,7 +730,7 @@ fn render_quick_edit_overlay(frame: &mut Frame, state: &AppState, step_idx: usiz
         .border_style(Style::default().fg(persona.accent_color))
         .title(Span::styled(
             format!(" 󰏫 EDIT PREFERENCE: {} ", q.title.to_uppercase()),
-            Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD),
+            Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD),
         ));
 
     let inner = block.inner(area);
@@ -771,7 +771,7 @@ fn render_quick_edit_overlay(frame: &mut Frame, state: &AppState, step_idx: usiz
         };
 
         let row_style = if is_cursor {
-            Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD)
+            Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)
         } else if is_selected {
             Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)
         } else {
@@ -793,7 +793,7 @@ fn render_quick_edit_overlay(frame: &mut Frame, state: &AppState, step_idx: usiz
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
     let footer = Line::from(vec![
-        Span::styled(" [Enter/Space] ", Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD)),
+        Span::styled(" [Enter/Space] ", Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)),
         Span::styled(" Save & Recalculate Diagram   ", Style::default().fg(Color::Rgb(200, 200, 210))),
         Span::styled(" [Esc] ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         Span::styled(" Cancel", Style::default().fg(Color::Rgb(140, 140, 160))),
@@ -814,7 +814,7 @@ pub fn render_tailored_results(frame: &mut Frame, state: &mut AppState) {
         .border_style(Style::default().fg(persona.primary_color))
         .title(Span::styled(
             format!(" 󰋽 TAILORED RECOMMENDATIONS • {} MATCHES ", state.tailored_results.len()),
-            Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD),
+            Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD),
         ));
 
     let inner = block.inner(area);
@@ -842,7 +842,7 @@ pub fn render_tailored_results(frame: &mut Frame, state: &mut AppState) {
     // Profile header banner
     let mut banner_spans = vec![
         Span::styled(" Taste Profile: ", Style::default().fg(Color::Rgb(160, 160, 180))),
-        Span::styled(format!(" {} ", persona.title), Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {} ", persona.title), Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)),
         Span::styled(" · ", Style::default().fg(Color::Rgb(80, 80, 100))),
         Span::styled(persona.epithet, Style::default().fg(Color::Rgb(200, 200, 220))),
     ];
@@ -850,7 +850,7 @@ pub fn render_tailored_results(frame: &mut Frame, state: &mut AppState) {
         banner_spans.push(Span::styled("   ", Style::default()));
         banner_spans.push(Span::styled(
             format!(" 󰄬 Similar to: {} ", anchor_title),
-            Style::default().fg(Color::Black).bg(Color::Rgb(139, 233, 253)).add_modifier(Modifier::BOLD),
+            Style::default().fg(Color::Rgb(139, 233, 253)).add_modifier(Modifier::BOLD),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(banner_spans)), chunks[0]);
@@ -899,15 +899,15 @@ pub fn render_tailored_results(frame: &mut Frame, state: &mut AppState) {
             let match_badge = format!(" [{}% MATCH] ", m.match_percentage);
 
             let row_style = if is_focused {
-                Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD)
+                Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
             };
 
             let badge_style = if m.match_percentage >= 90 {
-                Style::default().fg(Color::Black).bg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)
+                Style::default().fg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD)
+                Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)
             };
 
             list_lines.push(Line::from(vec![
@@ -918,7 +918,7 @@ pub fn render_tailored_results(frame: &mut Frame, state: &mut AppState) {
 
             let mut reason_spans = vec![Span::styled("       ", Style::default())];
             for r in &m.reason_tags {
-                reason_spans.push(Span::styled(format!(" {} ", r), Style::default().fg(persona.primary_color).bg(Color::Rgb(30, 28, 42))));
+                reason_spans.push(Span::styled(format!(" {} ", r), Style::default().fg(persona.primary_color)));
                 reason_spans.push(Span::styled(" ", Style::default()));
             }
             list_lines.push(Line::from(reason_spans));
@@ -1014,9 +1014,9 @@ pub fn render_tailored_results(frame: &mut Frame, state: &mut AppState) {
             let match_badge = format!(" [{}% TASTE MATCH] ", match_percentage);
             meta_lines.push(Line::from(""));
             meta_lines.push(Line::from(vec![
-                Span::styled(match_badge, Style::default().fg(Color::Black).bg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)),
+                Span::styled(match_badge, Style::default().fg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)),
                 Span::styled(" ", Style::default()),
-                Span::styled(format!(" {} ", score_str), Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" {} ", score_str), Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("  {} · {} · {}", eps_str, format_str, status_str), Style::default().fg(Color::Rgb(200, 200, 220))),
             ]));
 
@@ -1087,11 +1087,11 @@ pub fn render_tailored_results(frame: &mut Frame, state: &mut AppState) {
     // Footer actions (context-aware: tuner hints when dock is open, browse hints otherwise)
     let footer_text = if state.tuner_open {
         Line::from(vec![
-            Span::styled(" [h/l] ", Style::default().fg(Color::Black).bg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)),
+            Span::styled(" [h/l] ", Style::default().fg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)),
             Span::styled(" Select Pill  ", Style::default().fg(Color::Rgb(200, 200, 210))),
-            Span::styled(" [j/k] ", Style::default().fg(Color::Black).bg(Color::Rgb(139, 233, 253)).add_modifier(Modifier::BOLD)),
+            Span::styled(" [j/k] ", Style::default().fg(Color::Rgb(139, 233, 253)).add_modifier(Modifier::BOLD)),
             Span::styled(" Switch Row  ", Style::default().fg(Color::Rgb(200, 200, 210))),
-            Span::styled(" [Space/Enter] ", Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD)),
+            Span::styled(" [Space/Enter] ", Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)),
             Span::styled(" Toggle (+Boost / -Hide)  ", Style::default().fg(Color::Rgb(200, 200, 210))),
             Span::styled(" [c] ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             Span::styled(" Reset  ", Style::default().fg(Color::Rgb(200, 200, 210))),
@@ -1100,13 +1100,13 @@ pub fn render_tailored_results(frame: &mut Frame, state: &mut AppState) {
         ])
     } else {
         Line::from(vec![
-            Span::styled(" [f] ", Style::default().fg(Color::Black).bg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)),
+            Span::styled(" [f] ", Style::default().fg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)),
             Span::styled(" Live Tuner  ", Style::default().fg(Color::Rgb(80, 250, 123)).add_modifier(Modifier::BOLD)),
-            Span::styled(" [m] ", Style::default().fg(Color::Black).bg(Color::Rgb(139, 233, 253)).add_modifier(Modifier::BOLD)),
+            Span::styled(" [m] ", Style::default().fg(Color::Rgb(139, 233, 253)).add_modifier(Modifier::BOLD)),
             Span::styled(" More Like This  ", Style::default().fg(Color::Rgb(139, 233, 253)).add_modifier(Modifier::BOLD)),
             Span::styled(" [x] ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             Span::styled(" Dismiss  ", Style::default().fg(Color::Rgb(200, 200, 210))),
-            Span::styled(" [Enter] ", Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD)),
+            Span::styled(" [Enter] ", Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)),
             Span::styled(" Play  ", Style::default().fg(Color::Rgb(200, 200, 210))),
             Span::styled(" [d] ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             Span::styled(" Details  ", Style::default().fg(Color::Rgb(200, 200, 210))),
@@ -1169,11 +1169,11 @@ fn render_live_tuner_dock(
         };
         let pill_text = format!(" {}{} ", prefix, label);
         let style = if focused {
-            Style::default().fg(Color::Black).bg(cyan).add_modifier(Modifier::BOLD)
+            Style::default().fg(cyan).add_modifier(Modifier::BOLD)
         } else if is_on {
-            Style::default().fg(Color::Black).bg(emerald).add_modifier(Modifier::BOLD)
+            Style::default().fg(emerald).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Rgb(185, 185, 205)).bg(Color::Rgb(34, 32, 48))
+            Style::default().fg(Color::Rgb(185, 185, 205))
         };
         row0_spans.push(Span::styled(pill_text, style));
         row0_spans.push(Span::raw(" "));
@@ -1190,15 +1190,15 @@ fn render_live_tuner_dock(
             let is_muted = state.tuner_config.muted_tags.contains(tag);
 
             let (prefix, base_style) = if is_boosted {
-                ("+ ", Style::default().fg(Color::Black).bg(emerald).add_modifier(Modifier::BOLD))
+                ("+ ", Style::default().fg(emerald).add_modifier(Modifier::BOLD))
             } else if is_muted {
-                ("- ", Style::default().fg(Color::Black).bg(red).add_modifier(Modifier::BOLD))
+                ("- ", Style::default().fg(red).add_modifier(Modifier::BOLD))
             } else {
-                ("○ ", Style::default().fg(Color::Rgb(185, 185, 205)).bg(Color::Rgb(34, 32, 48)))
+                ("○ ", Style::default().fg(Color::Rgb(185, 185, 205)))
             };
 
             let style = if focused {
-                Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD)
+                Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)
             } else {
                 base_style
             };
@@ -1230,32 +1230,32 @@ fn render_active_tuner_summary(
     let mut spans = vec![Span::styled(" Active Tuners: ", Style::default().fg(Color::Rgb(140, 140, 165)))];
 
     match state.tuner_config.discovery_tier {
-        1 => spans.push(Span::styled(" Hidden Gems ", Style::default().fg(Color::Black).bg(emerald).add_modifier(Modifier::BOLD))),
-        2 => spans.push(Span::styled(" Acclaimed 82%+ ", Style::default().fg(Color::Black).bg(emerald).add_modifier(Modifier::BOLD))),
-        3 => spans.push(Span::styled(" Modern 2022+ ", Style::default().fg(Color::Black).bg(emerald).add_modifier(Modifier::BOLD))),
+        1 => spans.push(Span::styled(" Hidden Gems ", Style::default().fg(emerald).add_modifier(Modifier::BOLD))),
+        2 => spans.push(Span::styled(" Acclaimed 82%+ ", Style::default().fg(emerald).add_modifier(Modifier::BOLD))),
+        3 => spans.push(Span::styled(" Modern 2022+ ", Style::default().fg(emerald).add_modifier(Modifier::BOLD))),
         _ => {}
     }
     if state.tuner_config.finished_only {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(" Finished Only ", Style::default().fg(Color::Black).bg(persona.primary_color).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(" Finished Only ", Style::default().fg(persona.primary_color).add_modifier(Modifier::BOLD)));
     }
     if !state.tuner_config.hide_sequels {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(" Sequels Allowed ", Style::default().fg(Color::Black).bg(persona.accent_color).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(" Sequels Allowed ", Style::default().fg(persona.accent_color).add_modifier(Modifier::BOLD)));
     }
     for t in &state.tuner_config.boosted_tags {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(format!(" +{} ", t), Style::default().fg(Color::Black).bg(emerald).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(format!(" +{} ", t), Style::default().fg(emerald).add_modifier(Modifier::BOLD)));
     }
     for t in &state.tuner_config.muted_tags {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(format!(" -{} ", t), Style::default().fg(Color::Black).bg(red).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(format!(" -{} ", t), Style::default().fg(red).add_modifier(Modifier::BOLD)));
     }
     if !state.tuner_config.dismissed_ids.is_empty() {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             format!(" {} Hidden ", state.tuner_config.dismissed_ids.len()),
-            Style::default().fg(Color::Rgb(180, 180, 200)).bg(Color::Rgb(40, 38, 55)),
+            Style::default().fg(Color::Rgb(180, 180, 200)),
         ));
     }
     spans.push(Span::styled("  ([c] Reset · [f] Tune)", Style::default().fg(Color::Rgb(120, 120, 145))));

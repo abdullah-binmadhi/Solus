@@ -1,13 +1,12 @@
 [package]
 name = "solus"
-version = "1.0.9"
+version = "2.0.0"
 edition = "2021"
-description = "Solus — A high-definition terminal anime theatre, discovery crucible, and AniList companion powered by Ratatui and ani-cli"
+description = "Solus — A high-definition terminal anime theatre, discovery crucible, and AniList companion powered by Ratatui and mpv"
 authors = ["Abdullah Binmadhi", "Logan"]
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/abdullah-binmadhi/Solus"
-homepage = "https://github.com/abdullah-binmadhi/Solus"
 keywords = ["anime", "tui", "terminal", "cli", "solus"]
 categories = ["command-line-utilities"]
 
@@ -56,7 +55,14 @@ earshot       = "1.2.2"
 qrcode = { version = "0.14.1", default-features = false }
 tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
+unicode-bidi  = "0.3"
+unicode-width = "0.1"
 
 [dev-dependencies]
-tokio-test = "0.4"
 tempfile   = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
