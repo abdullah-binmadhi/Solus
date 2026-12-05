@@ -15,6 +15,7 @@ TERMINAL_CHOICE="auto" # auto | ghostty | kitty | none
 TERMINAL_EXPLICIT=0
 NO_TERMINAL_FLAG=0
 DRY_RUN=0
+PATH_UPDATED=0
 TMP_DIR=""
 
 info()  { printf "\033[1;35m▸\033[0m %s\n" "$*"; }
@@ -179,10 +180,62 @@ resolve_terminal_to_install() {
   esac
 }
 
+find_brew_bin() {
+  if need_cmd brew; then
+    command -v brew
+  elif [[ -z "${SOLUS_NO_SYSTEM_BREW_PROBE:-}" && -x /opt/homebrew/bin/brew ]]; then
+    echo "/opt/homebrew/bin/brew"
+  elif [[ -z "${SOLUS_NO_SYSTEM_BREW_PROBE:-}" && -x /usr/local/bin/brew ]]; then
+    echo "/usr/local/bin/brew"
+  fi
+}
+
+persist_brew_shellenv() {
+  local brew_bin="$1"
+  [[ -n "${brew_bin}" && -x "${brew_bin}" ]] || return 0
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    info "[dry-run] Would ensure ${brew_bin} shellenv is in ~/.zshrc"
+    return 0
+  fi
+
+  local brew_dir
+  brew_dir="$(dirname "${brew_bin}")"
+  local line="eval \"\$(${brew_bin} shellenv)\""
+
+  if [[ -f "${HOME}/.zprofile" ]] && grep -Fq "${brew_bin}" "${HOME}/.zprofile"; then
+    :
+  elif [[ -f "${HOME}/.zshrc" ]] && grep -Fq "${brew_bin}" "${HOME}/.zshrc"; then
+    :
+  elif [[ ! -f "${HOME}/.zshrc" ]]; then
+    printf '# Added by Solus installer\n%s\n' "${line}" > "${HOME}/.zshrc"
+    PATH_UPDATED=1
+  else
+    printf '\n# Added by Solus installer\n%s\n' "${line}" >> "${HOME}/.zshrc"
+    PATH_UPDATED=1
+  fi
+
+  case ":${PATH}:" in
+    *":${brew_dir}:"*) ;;
+    *) export PATH="${brew_dir}:${PATH}" ;;
+  esac
+}
+
 install_macos_deps() {
+  # If Homebrew is already installed on disk but not yet loaded into PATH (common on fresh Macs),
+  # load its shellenv first so existing Homebrew formulas are detected and persisted to ~/.zshrc.
+  local brew_bin=""
+  brew_bin="$(find_brew_bin || true)"
+  if [[ -n "${brew_bin}" ]] && ! need_cmd brew; then
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+      eval "$("${brew_bin}" shellenv)"
+      persist_brew_shellenv "${brew_bin}"
+    fi
+  fi
+
+  # Only request formulas that exist in homebrew-core (ani-cli is NOT in homebrew-core
+  # and is installed separately from GitHub so Homebrew never aborts with "Did you mean ai-cli?").
   local formulas=()
   need_cmd mpv     || formulas+=(mpv)
-  need_cmd ani-cli || formulas+=(ani-cli)
   need_cmd ffmpeg  || formulas+=(ffmpeg)
   need_cmd yt-dlp  || formulas+=(yt-dlp)
 
@@ -202,16 +255,22 @@ install_macos_deps() {
     if [[ "${DRY_RUN}" -eq 1 ]]; then
       info "[dry-run] Would install Homebrew"
     else
-      info "Installing Homebrew..."
-      if [[ "${EUID:-$(id -u)}" -ne 0 ]] && need_cmd sudo && [[ -e /dev/tty ]] && ! sudo -n true 2>/dev/null; then
+      info "Homebrew not found — installing Homebrew (this may prompt for your macOS password)..."
+      if [[ "${EUID:-$(id -u)}" -ne 0 ]] && need_cmd sudo && [[ -e /dev/tty && -z "${SOLUS_FORCE_NO_TTY:-}" ]] && ! sudo -n true 2>/dev/null; then
         sudo -v < /dev/tty || true
       fi
-      NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-      if [[ -x /opt/homebrew/bin/brew ]]; then
-        eval "$(/opt/homebrew/bin/brew shellenv)"
-      elif [[ -x /usr/local/bin/brew ]]; then
-        eval "$(/usr/local/bin/brew shellenv)"
+      local brew_install_script=""
+      if ! brew_install_script="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" \
+        || [[ -z "${brew_install_script}" ]] \
+        || ! NONINTERACTIVE=1 /bin/bash -c "${brew_install_script}"; then
+        fail $'Homebrew installation failed.\n  Please install Homebrew manually first:\n    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n  Then add it to your zsh PATH (Apple Silicon):\n    echo '\''eval "$(/opt/homebrew/bin/brew shellenv)"'\'' >> ~/.zshrc && eval "$(/opt/homebrew/bin/brew shellenv)"\n  Then re-run the Solus install command.'
       fi
+      brew_bin="$(find_brew_bin || true)"
+      if [[ -z "${brew_bin}" ]]; then
+        fail $'Homebrew was not found in PATH after installation.\n  Run:\n    echo '\''eval "$(/opt/homebrew/bin/brew shellenv)"'\'' >> ~/.zshrc && eval "$(/opt/homebrew/bin/brew shellenv)"\n  (On Intel Macs use /usr/local/bin/brew), then re-run the Solus install command.'
+      fi
+      eval "$("${brew_bin}" shellenv)"
+      persist_brew_shellenv "${brew_bin}"
     fi
   fi
 
@@ -242,12 +301,15 @@ install_ani_cli_from_git() {
   fi
   local ani_tmp
   ani_tmp="$(mktemp -d)"
-  info "Installing ani-cli..."
-  if git clone --depth 1 https://github.com/pystardust/ani-cli.git "${ani_tmp}/ani-cli" >/dev/null 2>&1; then
+  info "Installing optional ani-cli helper..."
+  if need_cmd git && git clone --depth 1 https://github.com/pystardust/ani-cli.git "${ani_tmp}/ani-cli" >/dev/null 2>&1; then
     mkdir -p "${bin_dir}"
     install -m 755 "${ani_tmp}/ani-cli/ani-cli" "${bin_dir}/ani-cli"
+  elif need_cmd curl && curl -fsSL https://raw.githubusercontent.com/pystardust/ani-cli/master/ani-cli -o "${ani_tmp}/ani-cli-script" >/dev/null 2>&1; then
+    mkdir -p "${bin_dir}"
+    install -m 755 "${ani_tmp}/ani-cli-script" "${bin_dir}/ani-cli"
   else
-    warn "Could not clone ani-cli; install it manually if playback needs it."
+    warn "Could not install optional ani-cli helper (Solus built-in providers still work without it)."
   fi
   rm -rf "${ani_tmp}"
 }
@@ -396,7 +458,7 @@ install_linux_deps() {
     install_linux_terminal_pkg "${pm}" "${sudo_cmd}" "${want_term}"
   fi
 
-  if ! need_cmd ani-cli && need_cmd git; then
+  if ! need_cmd ani-cli; then
     install_ani_cli_from_git "${install_dir}"
   fi
 }
@@ -437,17 +499,20 @@ ensure_path_rc() {
   for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.profile"; do
     if [[ -f "${rc}" ]] && ! grep -Fq "${dir}" "${rc}"; then
       printf '\n# Added by Solus installer\n%s\n' "${line}" >> "${rc}"
+      PATH_UPDATED=1
     fi
   done
 
   if [[ "${OS}" == "Darwin" && ! -f "${HOME}/.zshrc" ]]; then
     printf '# Added by Solus installer\n%s\n' "${line}" >> "${HOME}/.zshrc"
+    PATH_UPDATED=1
   fi
 
   if [[ -d "${HOME}/.config/fish" ]]; then
     local fish_cfg="${HOME}/.config/fish/config.fish"
     if [[ ! -f "${fish_cfg}" ]] || ! grep -Fq "${dir}" "${fish_cfg}"; then
       printf '\n# Added by Solus installer\nfish_add_path "%s"\n' "${dir}" >> "${fish_cfg}"
+      PATH_UPDATED=1
     fi
   fi
 
@@ -484,6 +549,13 @@ verify_sha256_if_available() {
 }
 
 print_launch_hint() {
+  if [[ "${PATH_UPDATED}" -eq 1 && "${DRY_RUN}" -eq 0 ]]; then
+    if [[ "${OS}" == "Darwin" ]]; then
+      printf "\n  \033[1;33mNote:\033[0m Updated ~/.zshrc PATH — open a new terminal window (or run \033[1msource ~/.zshrc\033[0m) first.\n"
+    else
+      printf "\n  \033[1;33mNote:\033[0m Updated your shell PATH — open a new terminal window (or reload your shell config) first.\n"
+    fi
+  fi
   case "${TERMINAL_CHOICE}" in
     ghostty)
       printf "\n  Open \033[1mGhostty\033[0m and run \033[1;36msolus\033[0m to launch.\n\n"
@@ -509,11 +581,16 @@ main() {
   info "Setting up Solus (${OS} ${ARCH}, terminal: ${TERMINAL_CHOICE})..."
 
   local install_dir
-  install_dir="$(pick_install_dir)"
-
   if [[ "${OS}" == "Darwin" ]]; then
+    # Run macOS dependency setup BEFORE pick_install_dir so /opt/homebrew/bin exists
+    # on a fresh Mac instead of falling back to ~/.local/bin.
     install_macos_deps
+    install_dir="$(pick_install_dir)"
+    if ! need_cmd ani-cli; then
+      install_ani_cli_from_git "${install_dir}"
+    fi
   else
+    install_dir="$(pick_install_dir)"
     install_linux_deps "${install_dir}"
   fi
 

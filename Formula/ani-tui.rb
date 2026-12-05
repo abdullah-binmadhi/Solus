@@ -19,7 +19,7 @@ class AniTui < Formula
       ani-tui has evolved into Solus! The binary is available as both `solus` and `ani-tui`.
 
       Dependencies for media playback:
-        brew install mpv ani-cli
+        brew install mpv ffmpeg yt-dlp
     EOS
   end
 

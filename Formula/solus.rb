@@ -9,8 +9,9 @@ class Solus < Formula
     url "https://github.com/abdullah-binmadhi/Solus/releases/download/v1.0.9-rolling/solus-macos-x86_64"
   end
 
-  depends_on "ani-cli"
+  depends_on "ffmpeg"
   depends_on "mpv"
+  depends_on "yt-dlp"
 
   def install
     bin.install Dir["solus-macos-*"].first => "solus"
@@ -18,12 +19,14 @@ class Solus < Formula
 
   def caveats
     <<~EOS
-      Solus requires mpv and ani-cli for media playback:
+      Solus uses mpv, ffmpeg, and yt-dlp for playback and downloads (installed automatically).
+      Optional legacy fallback helper (ani-cli is not in homebrew-core):
+        brew tap pystardust/ani-cli https://github.com/pystardust/ani-cli.git
+        brew install ani-cli
 
-        brew install mpv ani-cli
-
-      For the best experience with full cover art and episode previews, run Solus in Kitty or WezTerm:
-        brew install --cask kitty
+      For the best experience with full cover art and episode previews, run Solus in Ghostty or Kitty:
+        brew install --cask ghostty
+        # or: brew install --cask kitty
 
       In the app:
       - press s for Settings & AniList Sync

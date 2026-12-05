@@ -529,11 +529,11 @@ fn render_remediation_card(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if cfg!(target_os = "macos") {
-        let core_missing = !state.has_ani_cli || !state.has_mpv;
+        let core_missing = !state.has_mpv;
         lines.push(Line::from(vec![
             Span::styled(" $ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             Span::styled(
-                "brew install ani-cli mpv",
+                "brew install mpv ffmpeg yt-dlp",
                 Style::default()
                     .fg(if core_missing { COLOR_WARN } else { FG_PRIMARY })
                     .add_modifier(if core_missing { Modifier::BOLD } else { Modifier::empty() }),

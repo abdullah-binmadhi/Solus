@@ -210,6 +210,7 @@ run_in_sandbox() {
     PATH="${sb}/bin" \
     SOLUS_BASE_URL="https://mock.local/releases" \
     SOLUS_INSTALL_DIR="${sb}/install" \
+    SOLUS_NO_SYSTEM_BREW_PROBE="1" \
     MOCK_FAIL_PKG="${MOCK_FAIL_PKG:-}" \
     MOCK_SUDO_N_EXIT="${MOCK_SUDO_N_EXIT:-0}" \
     SOLUS_FORCE_NO_TTY="${SOLUS_FORCE_NO_TTY:-}" \
@@ -266,6 +267,8 @@ for token in ["[switch]$NoTerminal", "[switch]$DryRun", "Conflicting options", "
 
 # 5. README.md must contain all required separated install/update commands & explanations
 required_readme = [
+    "Homebrew",
+    "/opt/homebrew/bin/brew shellenv",
     "--terminal ghostty",
     "--terminal kitty",
     "--no-terminal",
@@ -409,6 +412,34 @@ mkdir -p "${sb}/home/Applications/Ghostty.app"
 out="$(run_in_sandbox "${sb}" --terminal ghostty 2>&1)"
 trace="$(cat "${sb}/trace.log")"
 assert_not_contains "${trace}" "brew" "macOS skips Ghostty cask when ~/Applications/Ghostty.app exists"
+
+# Factory-reset macOS (with Homebrew + git, NO mpv/ffmpeg/yt-dlp/ani-cli/kitty):
+# Must NEVER pass ani-cli to brew (avoids "No available formula with the name ani-cli / ai-cli"),
+# must install kitty cask, install ani-cli via git, and install solus cleanly.
+sb="$(setup_sandbox macos_fresh_kitty Darwin arm64 "brew,git")"
+out="$(MOCK_FAIL_PKG=ani-cli run_in_sandbox "${sb}" --terminal kitty 2>&1)"
+trace="$(cat "${sb}/trace.log")"
+assert_contains "${trace}" "brew install mpv ffmpeg yt-dlp" "Fresh macOS installs core Homebrew formulas (mpv, ffmpeg, yt-dlp)"
+assert_not_contains "${trace}" "brew install ani-cli" "Fresh macOS never passes ani-cli to brew install"
+assert_not_contains "${trace}" "mpv ani-cli" "Fresh macOS never bundles ani-cli into brew formulas"
+assert_contains "${trace}" "brew install --cask kitty" "Fresh macOS --terminal kitty installs kitty cask"
+assert_eq "ani-cli" "$("${sb}/install/ani-cli")" "Fresh macOS installs ani-cli from GitHub into install_dir"
+assert_eq "solus-binary-solus-macos-aarch64" "$("${sb}/install/solus")" "Fresh macOS installs executable solus binary"
+
+# Fresh macOS without git still installs solus cleanly even when optional ani-cli fails
+sb="$(setup_sandbox macos_fresh_no_git Darwin arm64 "brew")"
+out="$(run_in_sandbox "${sb}" --no-terminal 2>&1)"
+assert_contains "${out}" "Could not install optional ani-cli helper" "macOS warns gracefully when optional ani-cli cannot be fetched"
+assert_eq "solus-binary-solus-macos-aarch64" "$("${sb}/install/solus")" "macOS still installs solus cleanly if optional ani-cli fails"
+
+# Fresh macOS without Homebrew prints clear manual Homebrew + zsh PATH instructions if auto-install fails
+sb="$(setup_sandbox macos_no_brew Darwin arm64 "")"
+if out="$(SOLUS_FORCE_NO_TTY=1 run_in_sandbox "${sb}" --no-terminal 2>&1)"; then
+  fail_test "Fresh macOS with failing Homebrew install should exit non-zero"
+else
+  assert_contains "${out}" "Homebrew/install/HEAD/install.sh" "Missing Homebrew error shows official Homebrew install command"
+  assert_contains "${out}" "/opt/homebrew/bin/brew shellenv" "Missing Homebrew error shows zsh PATH command"
+fi
 
 echo ""
 echo "=== 6. Dry-Run, Checksum Mismatch & Platform Edge Cases ==="

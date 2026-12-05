@@ -53,12 +53,31 @@ https://github.com/user-attachments/assets/a7c6c35f-ac28-49ef-bb0f-fbfc72bc4177
 
 ## Installation & Updates
 
-### macOS & Linux
+Follow the step-by-step instructions for your operating system below so every dependency and shell `PATH` is configured cleanly on the first try.
 
-#### First-Time Install — Pick a Terminal *(Important)*
-> **Why this matters:** Standard built-in terminals make anime posters and episode artwork look blurry or pixelated. Installing **Ghostty** or **Kitty** gives you razor-sharp artwork, smooth scrolling, and clean transparent backgrounds.
+---
 
-Each command below installs your chosen terminal along with Solus and its media player tools (`mpv`, `ffmpeg`, `yt-dlp`, `ani-cli`) automatically.
+### macOS (Apple Silicon & Intel)
+
+> **Why a terminal matters:** The built-in macOS Terminal makes anime posters and episode artwork look blurry or pixelated. Installing **Ghostty** or **Kitty** gives you razor-sharp HD artwork, smooth scrolling, and clean transparent backgrounds.
+
+#### Step 1 — Install Homebrew *(Required on macOS)*
+A fresh or factory-reset Mac does not come with Homebrew pre-installed. Open the built-in **Terminal** app and run:
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+```
+*(Enter your Mac login password when prompted. If macOS asks to install Apple's Xcode Command Line Tools, allow it to finish.)*
+
+#### Step 2 — Add Homebrew to your `zsh` PATH *(Required on Apple Silicon M1–M4)*
+Right after Homebrew finishes installing, add it to your default `zsh` shell so `brew`, `solus`, and `mpv` are always recognized:
+```bash
+echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zshrc
+eval "$(/opt/homebrew/bin/brew shellenv)"
+```
+*(Intel Macs install Homebrew to `/usr/local/bin`, which is usually already in `PATH`. Run `brew --version` to verify Homebrew works before continuing.)*
+
+#### Step 3 — Install Solus & a Recommended Terminal
+Pick **one** option below. The installer automatically installs `mpv`, `ffmpeg`, `yt-dlp`, the optional `ani-cli` helper (from GitHub), your chosen terminal, and `solus`:
 
 **Option A — Install with Ghostty:**
 ```bash
@@ -70,21 +89,76 @@ curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/instal
 curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --terminal kitty
 ```
 
-#### Update Solus *(Already Have a Terminal)*
-Installs or updates Solus and its media tools without reinstalling a terminal:
+**Update Solus *(Already Have a Terminal)*:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --no-terminal
 ```
+
+#### Step 4 — Launch Solus
+Open **Ghostty** or **Kitty** (from Applications / Spotlight) and run:
+```bash
+solus
+```
+*(If your current terminal says `solus: command not found`, open a new terminal window or run `source ~/.zshrc`.)*
+
+---
+
+### Linux (Ubuntu / Debian, Arch, Fedora, openSUSE)
+
+> **Why a terminal matters:** Standard system terminals cannot render crisp HD anime posters. Installing **Ghostty** or **Kitty** unlocks sharp cover art, episode thumbnails, and clean transparency.
+
+#### Step 1 — Make Sure `curl` & `sudo` Are Available
+Most Linux distros include both by default. On a minimal Ubuntu/Debian install, run:
+```bash
+sudo apt update && sudo apt install -y curl git
+```
+*(The Solus installer automatically detects `apt`, `pacman`, `dnf`, or `zypper` and installs `mpv`, `ffmpeg`, `yt-dlp`, `fzf`, `git`, and `ani-cli` for you.)*
+
+#### Step 2 — Install Solus & a Recommended Terminal
+Pick **one** option below (you will be prompted for your `sudo` password to install system media packages):
+
+**Option A — Install with Ghostty:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --terminal ghostty
+```
+*(Note: Ghostty is in Arch's official repos; on Ubuntu/Debian/Fedora where Ghostty isn't in default repos, Solus will still install and link you to [ghostty.org](https://ghostty.org/docs/install/binary), or choose Kitty below for a one-command install.)*
+
+**Option B — Install with Kitty:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --terminal kitty
+```
+
+**Update Solus *(Already Have a Terminal)*:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.sh | bash -s -- --no-terminal
+```
+
+#### Step 3 — Reload PATH & Launch Solus
+Solus installs to `/usr/local/bin` or `~/.local/bin` and automatically updates your shell config (`~/.bashrc`, `~/.zshrc`, or `config.fish`). Open **Ghostty** or **Kitty** (a fresh terminal session automatically picks up the updated `PATH`) and run:
+```bash
+solus
+```
+*(If you stay in the same terminal window and see `solus: command not found`, run `export PATH="$HOME/.local/bin:$PATH"` or `source ~/.bashrc` / `source ~/.zshrc`.)*
 
 ---
 
 ### Windows 10 / 11 (PowerShell)
 
-#### First-Time Install — Pick a Terminal *(Important)*
-> **Why this matters:** The classic Windows Command Prompt cannot display sharp anime cover art or episode thumbnails. Pick any of these three modern Windows terminals for crisp artwork and smooth performance:
+> **Why a terminal matters:** The classic Windows Command Prompt (`cmd.exe`) cannot display sharp anime cover art or episode thumbnails. Pick any of these three modern Windows terminals:
 > - **WezTerm** — Fast, GPU-powered, sharp artwork and rich customization.
 > - **Rio** — Ultra-fast modern terminal with crisp artwork (the closest Windows sibling to Ghostty/Kitty).
 > - **Windows Terminal** — Microsoft's modern terminal with built-in image support and zero setup friction.
+
+#### Step 1 — Open PowerShell *(Standard User — Do NOT Run as Administrator)*
+Press **`Win + X`** and choose **Terminal** or **Windows PowerShell** (standard user mode, **not** Administrator — the Scoop package manager installs to your user folder and blocks Admin shells by default).
+
+If Windows displays a script execution policy error on a fresh PC, allow user scripts once:
+```powershell
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+```
+
+#### Step 2 — Install Solus & a Recommended Terminal
+Pick **one** option below. The installer automatically installs **Scoop**, `git`, `mpv`, `ffmpeg`, `yt-dlp`, `ani-cli`, your chosen terminal, and `solus.exe` (and adds Solus to your User `PATH`):
 
 **Option A — Install with WezTerm:**
 ```powershell
@@ -101,10 +175,15 @@ curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/instal
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -Terminal wt
 ```
 
-#### Update Solus *(Already Have a Terminal)*
-Installs or updates Solus and its media tools without touching your terminal:
+**Update Solus *(Already Have a Terminal)*:**
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Solus/main/install.ps1))) -NoTerminal
+```
+
+#### Step 3 — Launch Solus
+Close the old PowerShell window so Windows loads your updated `PATH`, open **WezTerm**, **Rio**, or **Windows Terminal**, and run:
+```powershell
+solus
 ```
 
 ---
@@ -114,7 +193,7 @@ Dedicated low-RAM 64-bit ARM setup scripts are available in [docs/raspberry-pi.m
 
 ---
 
-### Getting Started
+### Getting Started & Quick Troubleshooting
 Open your installed terminal (**Ghostty**, **Kitty**, **WezTerm**, **Rio**, or **Windows Terminal**) and run:
 
 ```bash
@@ -124,12 +203,15 @@ solus
 Handy CLI commands:
 ```bash
 solus --version          # Show Solus version
-solus doctor             # Check mpv, ffmpeg & graphics setup
+solus doctor             # Check mpv, ffmpeg, yt-dlp & graphics setup
 solus remote --port 8485 # Launch standalone phone remote server
 solus --profile Alice    # Open directly into a local profile
 ```
 
 Press **`?`** (or click **`Help [?]`**) anytime inside Solus to view the interactive shortcut guide.
+
+- **`solus: command not found` right after installing?** Close and reopen your terminal (macOS/Linux: `source ~/.zshrc` or `source ~/.bashrc`) so your shell reloads `PATH`.
+- **Missing video player or blurry covers?** Run `solus doctor` (or press `!` inside Solus) to verify `mpv`, `ffmpeg`, `yt-dlp`, and terminal graphics support.
 
 ---
 
