@@ -4130,7 +4130,7 @@ async fn handle_mouse(
                             }
                         }
                         state::DownloadHit::StartDownload => {
-                            state.download_modal_cursor = 5;
+                            state.download_modal_cursor = 6;
                             handle_download_modal(event::KeyEvent::from(KeyCode::Enter), state, pool, cfg, tx).await;
                         }
                         state::DownloadHit::ClearQueue => {
@@ -7210,6 +7210,7 @@ async fn open_download_manager(
             state::SubEmbedMode::SoftMux
         };
         state.download_embed_subs = !state.download_dub;
+        state.download_sub_lang = state::download_sub_lang_from_default(&cfg.default_sub_lang);
     } else {
         // Opened globally without an anime detail context: open Offline Library directly!
         state.download_modal_tab = 1;
@@ -7381,7 +7382,7 @@ async fn handle_download_modal(
             state.needs_terminal_clear = true;
         }
         KeyCode::Char('j') | KeyCode::Down => {
-            state.download_modal_cursor = (state.download_modal_cursor + 1).min(5);
+            state.download_modal_cursor = (state.download_modal_cursor + 1).min(6);
         }
         KeyCode::Char('k') | KeyCode::Up => {
             state.download_modal_cursor = state.download_modal_cursor.saturating_sub(1);
@@ -7400,7 +7401,10 @@ async fn handle_download_modal(
                     }
                     state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
                 }
-                4 => {
+                4 if state.download_sub_embed_mode != state::SubEmbedMode::Off => {
+                    state.download_sub_lang = state::cycle_download_sub_lang(state.download_sub_lang, false);
+                }
+                5 => {
                     state.download_sub_embed_mode = state.download_sub_embed_mode.cycle(false);
                     state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
                 }
@@ -7421,7 +7425,10 @@ async fn handle_download_modal(
                     }
                     state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
                 }
-                4 => {
+                4 if state.download_sub_embed_mode != state::SubEmbedMode::Off => {
+                    state.download_sub_lang = state::cycle_download_sub_lang(state.download_sub_lang, true);
+                }
+                5 => {
                     state.download_sub_embed_mode = state.download_sub_embed_mode.cycle(true);
                     state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
                 }
@@ -7468,6 +7475,7 @@ async fn handle_download_modal(
                             episode: ep,
                             target_height,
                             embed_mode,
+                            sub_lang: state.download_sub_lang,
                             use_dub,
                             container_ext: ext.clone(),
                         });
@@ -7483,7 +7491,7 @@ async fn handle_download_modal(
                 let sub_summary = if embed_mode == state::SubEmbedMode::Off {
                     "No Subs".to_string()
                 } else {
-                    format!("English · {}", embed_mode.label())
+                    format!("{} · {}", state.download_sub_lang, embed_mode.label())
                 };
                 state.show_toast(
                     format!("󰇚 Queued {} ep(s) · {} · {}", added, ext.to_uppercase(), sub_summary),
@@ -7535,7 +7543,7 @@ fn pump_download_queue(
             state::SubEmbedMode::Sidecar => "Sidecar",
             state::SubEmbedMode::Off => "Off",
         };
-        format!("English · {m}")
+        format!("{} · {m}", item.sub_lang)
     };
 
     state.active_download = Some(state::ActiveDownloadState {
@@ -7622,25 +7630,19 @@ fn pump_download_queue(
             return;
         };
 
-        let is_eng = |s: &api::subtitles::SubtitleOption| -> bool {
-            !s.url.is_empty()
-                && !s.is_none()
-                && api::subtitles::iso639_2_for_lang(
-                    if !s.code.is_empty() { &s.code } else { &s.name },
-                ) == "eng"
-        };
-        let chosen_en = if !wants_sub {
-            None
+        // Same verified tracks as live playback: requested language first, English as fallback.
+        let chosen_sub = if wants_sub {
+            services::downloader::pick_download_subtitle(
+                &provider_subs,
+                &stream_info.subtitles,
+                item.sub_lang,
+            )
         } else {
-            provider_subs
-                .iter()
-                .find(|s| s.is_stream_native() && is_eng(s))
-                .or_else(|| stream_info.subtitles.iter().find(|s| s.is_stream_native() && is_eng(s)))
-                .or_else(|| provider_subs.iter().chain(stream_info.subtitles.iter()).find(|s| is_eng(s)))
+            None
         };
-        let (sub_url, sub_mirror_urls) = match chosen_en {
-            Some(en) => (Some(en.url.clone()), en.mirror_urls.clone()),
-            None => (None, Vec::new()),
+        let (sub_url, sub_mirror_urls, sub_lang) = match chosen_sub {
+            Some((opt, lang)) => (Some(opt.url.clone()), opt.mirror_urls.clone(), lang),
+            None => (None, Vec::new(), item.sub_lang),
         };
 
         let task = services::downloader::DownloadTask {
@@ -7651,6 +7653,8 @@ fn pump_download_queue(
             referer,
             sub_url,
             sub_mirror_urls,
+            sub_lang,
+            requested_sub_lang: item.sub_lang,
             embed_mode: item.embed_mode,
             use_dub: item.use_dub,
             force_ipv4,

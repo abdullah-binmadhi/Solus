@@ -336,12 +336,20 @@ fn render_configure_step(
     };
     let sub_mode_lbl = state.download_sub_embed_mode.label();
 
-    let entries: [(&str, String); 5] = [
+    let entries: [(&str, String); 6] = [
         ("Episodes Scope", scope_value),
         ("Resolution", quality_lbl.to_string()),
         ("File Format", container_lbl.to_string()),
         ("Audio Track", audio_lbl.to_string()),
-        ("English Subs", sub_mode_lbl.to_string()),
+        (
+            "Subs Language",
+            if state.download_sub_embed_mode == crate::state::SubEmbedMode::Off {
+                "—".to_string()
+            } else {
+                state.download_sub_lang.to_string()
+            },
+        ),
+        ("Subs Mode", sub_mode_lbl.to_string()),
     ];
 
     let row_step: u16 = if rows[1].height >= 13 { 2 } else { 1 };
@@ -381,7 +389,7 @@ fn render_configure_step(
         cur_y = cur_y.saturating_add(row_step);
     }
 
-    let start_focused = state.download_modal_cursor == 5;
+    let start_focused = state.download_modal_cursor == 6;
     if cur_y < rows[1].bottom() {
         state.download_hitboxes.push((
             Rect::new(rows[1].x, cur_y, rows[1].width, 1),
@@ -867,6 +875,7 @@ mod tests {
             episode: 2,
             target_height: Some(1080),
             embed_mode: SubEmbedMode::SoftMux,
+            sub_lang: "Spanish",
             use_dub: false,
             container_ext: "mp4".to_string(),
         });

@@ -172,7 +172,34 @@ pub async fn move_file_into_vault(src: &Path, dst: &Path) -> std::io::Result<()>
     Ok(())
 }
 
-/// Task describing an episode to download offline with optional verified 0ms English subtitles.
+/// Pick the subtitle track for an offline download: the requested language if any verified track
+/// exists, otherwise English. Tracks native to the chosen stream win over external ones.
+pub fn pick_download_subtitle<'a>(
+    provider_subs: &'a [crate::api::subtitles::SubtitleOption],
+    stream_subs: &'a [crate::api::subtitles::SubtitleOption],
+    requested: &'static str,
+) -> Option<(&'a crate::api::subtitles::SubtitleOption, &'static str)> {
+    use crate::api::subtitles::iso639_2_for_lang;
+    let find = |lang: &str| {
+        let iso = iso639_2_for_lang(lang);
+        let matches = |s: &&crate::api::subtitles::SubtitleOption| {
+            !s.url.is_empty()
+                && !s.is_none()
+                && iso639_2_for_lang(if s.code.is_empty() { &s.name } else { &s.code }) == iso
+        };
+        provider_subs
+            .iter()
+            .chain(stream_subs)
+            .filter(matches)
+            .find(|s| s.is_stream_native())
+            .or_else(|| provider_subs.iter().chain(stream_subs).find(matches))
+    };
+    find(requested)
+        .map(|s| (s, requested))
+        .or_else(|| find("English").map(|s| (s, "English")))
+}
+
+/// Task describing an episode to download offline with optional verified subtitles.
 #[derive(Debug, Clone)]
 pub struct DownloadTask {
     pub anime_id:             i64,
@@ -182,6 +209,10 @@ pub struct DownloadTask {
     pub referer:              Option<String>,
     pub sub_url:              Option<String>,
     pub sub_mirror_urls:      Vec<String>,
+    /// Language actually resolved (may be the English fallback).
+    pub sub_lang:             &'static str,
+    /// Language the user asked for.
+    pub requested_sub_lang:   &'static str,
     pub embed_mode:           SubEmbedMode,
     pub use_dub:              bool,
     pub force_ipv4:           bool,
@@ -1094,6 +1125,12 @@ async fn download_single_episode(
     let needs_mux = wants_sub
         && matches!(task.embed_mode, SubEmbedMode::SoftMux | SubEmbedMode::BurnIn);
     let needs_processing = needs_mux;
+    let sub_iso = crate::api::subtitles::iso639_2_for_lang(task.sub_lang);
+    let sub_label = if task.sub_lang == task.requested_sub_lang {
+        task.sub_lang.to_string()
+    } else {
+        format!("{} ({} unavailable)", task.sub_lang, task.requested_sub_lang)
+    };
 
     // ALL intermediate artifacts live strictly inside the isolated staging dir
     let raw_video_path = staging.path().join(format!("ep_{:02}.raw.{ext}", task.episode));
@@ -1107,7 +1144,9 @@ async fn download_single_episode(
         .filter(|r| !r.is_empty())
         .unwrap_or("https://zokoanime.video/");
     let frags = task.concurrent_fragments.clamp(2, 16);
-    let sub_summary = if !wants_sub {
+    let sub_summary = if !wants_sub && task.embed_mode != SubEmbedMode::Off {
+        format!("No {} subtitles found", task.requested_sub_lang)
+    } else if !wants_sub {
         "No Subtitles".to_string()
     } else {
         let mode_short = match task.embed_mode {
@@ -1116,7 +1155,7 @@ async fn download_single_episode(
             SubEmbedMode::Sidecar => "Sidecar",
             SubEmbedMode::Off => "Off",
         };
-        format!("English · {mode_short}")
+        format!("{sub_label} · {mode_short}")
     };
 
     let make_state = |stage: DownloadStage, dl_pct: f32, dl_detail: String, proc_pct: f32, proc_detail: String| {
@@ -1148,7 +1187,7 @@ async fn download_single_episode(
         .await;
 
     // 1. Start 16x parallel video download IMMEDIATELY (zero pre-download freeze!)
-    //    Meanwhile fetch/copy the tiny verified 0ms English subtitle in parallel!
+    //    Meanwhile fetch/copy the tiny verified subtitle in parallel!
     let mut candidate_sub_urls: Vec<String> = Vec::new();
     if let Some(ref primary) = task.sub_url {
         if !primary.is_empty() {
@@ -1174,7 +1213,7 @@ async fn download_single_episode(
                         &client,
                         cand,
                         8,
-                        Some("eng"),
+                        Some(sub_iso),
                     )
                     .await
                     .ok()
@@ -1183,7 +1222,7 @@ async fn download_single_episode(
                     if crate::services::subsync::is_valid_subtitle_content(&raw_text) {
                         let real_ext = crate::services::subsync::subtitle_ext_for_content(&raw_text);
                         let normalized = normalize_subtitle_for_mux(&raw_text, real_ext);
-                        let sub_file = stage_dir.join(format!("ep_{:02}.eng.{real_ext}", ep_num));
+                        let sub_file = stage_dir.join(format!("ep_{:02}.{sub_iso}.{real_ext}", ep_num));
                         if !normalized.trim().is_empty()
                             && tokio::fs::write(&sub_file, normalized.as_bytes()).await.is_ok()
                         {
@@ -1397,7 +1436,7 @@ async fn download_single_episode(
     let probe = probe_media_info(&raw_video_path).await;
     let dl_complete_detail = format!("Complete ✓ ({})", format_bytes_human(probe.file_size_bytes));
 
-    // Await the concurrent verified English subtitle fetch (already done while video downloaded!)
+    // Await the concurrent verified subtitle fetch (already done while video downloaded!)
     let downloaded_sub: Option<(PathBuf, String)> = match sub_fetch_handle {
         Some(h) => h.await.ok().flatten(),
         None => None,
@@ -1412,8 +1451,7 @@ async fn download_single_episode(
         if let Some((ref sub_path, ref sub_ext)) = downloaded_sub {
             let ffmpeg_cmd = find_ffmpeg_bin();
             let audio_iso = if task.use_dub { "eng" } else { "jpn" };
-            let sub_iso = "eng";
-            let track_title = "English";
+            let track_title = task.sub_lang;
             let is_burn = task.embed_mode == SubEmbedMode::BurnIn;
             let is_mp4 = ext.eq_ignore_ascii_case("mp4");
 
@@ -1427,7 +1465,7 @@ async fn download_single_episode(
                     let clean_srt = crate::services::subsync::convert_subtitle_to_clean_srt(&sub_txt);
                     let srt_path = staging
                         .path()
-                        .join(format!("ep_{:02}.eng.clean.srt", task.episode));
+                        .join(format!("ep_{:02}.{sub_iso}.clean.srt", task.episode));
                     if !clean_srt.trim().is_empty()
                         && tokio::fs::write(&srt_path, clean_srt.as_bytes()).await.is_ok()
                     {
@@ -1438,7 +1476,7 @@ async fn download_single_episode(
                     let clean_ass = crate::services::subsync::sanitize_ass_for_burnin(&sub_txt);
                     let ass_path = staging
                         .path()
-                        .join(format!("ep_{:02}.eng.burn.ass", task.episode));
+                        .join(format!("ep_{:02}.{sub_iso}.burn.ass", task.episode));
                     if tokio::fs::write(&ass_path, clean_ass.as_bytes()).await.is_ok() {
                         effective_sub_path = ass_path;
                     }
@@ -1463,9 +1501,9 @@ async fn download_single_episode(
                 HwEncoder::CpuX264
             };
             let prefix = if is_burn {
-                format!("English [{}]", chosen_enc.label())
+                format!("{track_title} [{}]", chosen_enc.label())
             } else {
-                "Soft-Mux English".to_string()
+                format!("Soft-Mux {track_title}")
             };
 
             let base_proc_state = make_state(
@@ -1542,13 +1580,13 @@ async fn download_single_episode(
                     let clean_srt = crate::services::subsync::convert_subtitle_to_clean_srt(&raw_sub_txt);
                     let retry_srt = staging
                         .path()
-                        .join(format!("ep_{:02}.eng.recovery.srt", task.episode));
+                        .join(format!("ep_{:02}.{sub_iso}.recovery.srt", task.episode));
                     if !clean_srt.trim().is_empty()
                         && tokio::fs::write(&retry_srt, clean_srt.as_bytes()).await.is_ok()
                     {
                         let _ = tokio::fs::remove_file(&staged_out_path).await;
                         let retry_str = retry_srt.to_string_lossy().into_owned();
-                        let retry_prefix = "English [SRT recovery]";
+                        let retry_prefix = format!("{track_title} [SRT recovery]");
                         let retry_args = build_ffmpeg_mux_args_with_profile(
                             &raw_video_str,
                             &retry_str,
@@ -1568,7 +1606,7 @@ async fn download_single_episode(
                             &retry_args,
                             probe.duration_secs,
                             &base_proc_state,
-                            retry_prefix,
+                            &retry_prefix,
                             &tx,
                         )
                         .await;
@@ -1612,7 +1650,7 @@ async fn download_single_episode(
         .is_ok();
     if moved_ok && keep_sidecar_sub {
         if let Some((ref sub_path, ref sub_ext)) = downloaded_sub {
-            let sidecar_dst = vault.join(format!("Episode_{:02}.eng.{sub_ext}", task.episode));
+            let sidecar_dst = vault.join(format!("Episode_{:02}.{sub_iso}.{sub_ext}", task.episode));
             let _ = move_file_into_vault(sub_path, &sidecar_dst).await;
         }
     }
@@ -1657,6 +1695,33 @@ async fn download_single_episode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pick_download_subtitle_language_and_fallback() {
+        use crate::api::subtitles::{SubtitleOption, SubtitleSource};
+        let opt = |code: &str, url: &str, source| SubtitleOption {
+            code: code.into(),
+            name: String::new(),
+            stream_label: String::new(),
+            url: url.into(),
+            source,
+            mirror_urls: Vec::new(),
+        };
+        let native = [opt("eng", "en.vtt", SubtitleSource::StreamNative)];
+        let verified = [
+            opt("eng", "en2.srt", SubtitleSource::ImdbExact),
+            opt("spa", "es.srt", SubtitleSource::ImdbExact),
+        ];
+        let pick = |lang| {
+            pick_download_subtitle(&native, &verified, lang).map(|(s, l)| (s.url.clone(), l))
+        };
+        assert_eq!(pick("Spanish"), Some(("es.srt".to_string(), "Spanish")));
+        assert_eq!(pick("English"), Some(("en.vtt".to_string(), "English")));
+        assert_eq!(pick("French"), Some(("en.vtt".to_string(), "English")));
+        assert!(pick_download_subtitle(&[], &[], "Spanish").is_none());
+        assert_eq!(crate::state::download_sub_lang_from_default("Spanish"), "Spanish");
+        assert_eq!(crate::state::download_sub_lang_from_default("none"), "English");
+    }
 
     #[test]
     fn test_parse_yt_dlp_progress() {

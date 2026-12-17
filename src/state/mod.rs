@@ -687,6 +687,30 @@ impl DownloadContainer {
     }
 }
 
+/// Subtitle languages selectable in the offline download dialog.
+pub const DOWNLOAD_SUB_LANGS: [&str; 15] = [
+    "English", "Spanish", "Portuguese", "French", "German", "Italian", "Arabic", "Russian",
+    "Indonesian", "Turkish", "Vietnamese", "Polish", "Chinese", "Korean", "Japanese",
+];
+
+/// Map a configured default language (name or code) to an entry of `DOWNLOAD_SUB_LANGS`.
+pub fn download_sub_lang_from_default(preferred: &str) -> &'static str {
+    use crate::api::subtitles::iso639_2_for_lang;
+    let iso = iso639_2_for_lang(preferred);
+    DOWNLOAD_SUB_LANGS
+        .iter()
+        .copied()
+        .find(|l| iso639_2_for_lang(l) == iso)
+        .unwrap_or("English")
+}
+
+/// Step to the next / previous offline download subtitle language.
+pub fn cycle_download_sub_lang(current: &str, forward: bool) -> &'static str {
+    let len = DOWNLOAD_SUB_LANGS.len();
+    let cur = DOWNLOAD_SUB_LANGS.iter().position(|l| *l == current).unwrap_or(0);
+    DOWNLOAD_SUB_LANGS[if forward { (cur + 1) % len } else { (cur + len - 1) % len }]
+}
+
 /// How the chosen subtitle language is packaged with the offline downloaded episode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubEmbedMode {
@@ -959,6 +983,7 @@ pub struct QueuedDownloadItem {
     pub episode:       u32,
     pub target_height: Option<u32>,
     pub embed_mode:    SubEmbedMode,
+    pub sub_lang:      &'static str,
     pub use_dub:       bool,
     pub container_ext: String,
 }
@@ -1559,6 +1584,7 @@ pub struct AppState {
     pub download_dub:                bool,
     pub download_embed_subs:         bool,
     pub download_sub_embed_mode:     SubEmbedMode,
+    pub download_sub_lang:           &'static str,
     pub download_batch_total:        usize,
     pub download_batch_done:         usize,
     pub download_queue:              std::collections::VecDeque<QueuedDownloadItem>,
@@ -1995,6 +2021,7 @@ impl AppState {
             download_dub: false,
             download_embed_subs: true,
             download_sub_embed_mode: SubEmbedMode::SoftMux,
+            download_sub_lang: "English",
             download_batch_total: 0,
             download_batch_done: 0,
             download_queue: std::collections::VecDeque::new(),
