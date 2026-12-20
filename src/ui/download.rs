@@ -17,8 +17,6 @@ use ratatui::{
     Frame,
 };
 
-const DL_QUALITIES: [&str; 4] = ["Best", "1080p", "720p", "480p"];
-
 fn format_bytes_human(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -137,6 +135,290 @@ pub fn render_download_modal_with_vault(
     } else {
         render_progress_step(frame, body_area, state);
     }
+
+    if state.custom_sub_import.open
+        && state.custom_sub_import.target == crate::state::CustomSubImportTarget::DownloadModal
+    {
+        render_custom_sub_import_modal(frame, frame.area(), state);
+    }
+}
+
+/// Shared modal for uploading a local `.srt`/`.ass`/`.ssa`/`.vtt` file or batch season folder
+/// into Solus's managed Custom Subtitle Vault (`custom_subs/{anime_id}/`).
+pub fn render_custom_sub_import_modal(frame: &mut Frame, area: Rect, state: &AppState) {
+    let theme = state.theme();
+    let emerald = Color::Rgb(52, 211, 153);
+    let amber = Color::Rgb(241, 250, 140);
+    let danger = Color::Rgb(248, 113, 113);
+    let modal = &state.custom_sub_import;
+
+    let w = area.width.min(82);
+    let h = area.height.min(26);
+    if w < 24 || h < 12 {
+        return;
+    }
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let popup = Rect::new(x, y, w, h);
+
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            format!(" ★ Custom Subtitle Vault · Ep {} ", modal.episode),
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .horizontal_margin(1)
+        .constraints([
+            Constraint::Length(3), // 0: Path input (paste / drag-and-drop / type)
+            Constraint::Length(2), // 1: Live validation / batch preview
+            Constraint::Length(2), // 2: Language & Auto-Sync controls
+            Constraint::Min(4),    // 3: Quick ~/Downloads picker
+            Constraint::Length(4), // 4: Existing saved customs for this ep
+            Constraint::Length(1), // 5: Footer hints
+        ])
+        .split(inner);
+
+    // 0: Path input box
+    let input_border = if !modal.focus_quick_picks {
+        theme.accent
+    } else {
+        theme.border_idle
+    };
+    let input_display = if modal.path_input.is_empty() {
+        "Drag & drop a .srt/.ass/.vtt file or season folder here, or type path…".to_string()
+    } else {
+        crate::ui::bidi::truncate_to_width(&modal.path_input, sections[0].width.saturating_sub(6) as usize)
+    };
+    frame.render_widget(
+        Paragraph::new(input_display)
+            .style(Style::default().fg(if modal.path_input.is_empty() { theme.text_dim } else { Color::White }))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(input_border))
+                    .title(Span::styled(
+                        " File or Folder Path (supports paste / drag-and-drop) ",
+                        Style::default().fg(theme.text_dim),
+                    )),
+            ),
+        sections[0],
+    );
+
+    // 1: Validation or batch preview
+    let val_line = if let Some(ref st) = modal.status_msg {
+        match st {
+            Ok(msg) => Line::from(Span::styled(format!("✓ {msg}"), Style::default().fg(emerald).add_modifier(Modifier::BOLD))),
+            Err(err) => Line::from(Span::styled(format!("✗ {err}"), Style::default().fg(danger).add_modifier(Modifier::BOLD))),
+        }
+    } else if !modal.batch_matches.is_empty() {
+        let first_ep = modal.batch_matches.first().map(|(e, _)| *e).unwrap_or(1);
+        let last_ep = modal.batch_matches.last().map(|(e, _)| *e).unwrap_or(first_ep);
+        Line::from(Span::styled(
+            format!(
+                "✓ Batch Season Folder: Matched {} file(s) → Ep {first_ep}..{last_ep} (Enter imports all)",
+                modal.batch_matches.len()
+            ),
+            Style::default().fg(emerald).add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(ref res) = modal.inspection {
+        match res {
+            Ok(info) => Line::from(Span::styled(
+                format!(
+                    "✓ Valid {} · {} cues · Auto-detected: {} ({})",
+                    info.format, info.cue_count, info.detected_lang_name, info.detected_lang_code
+                ),
+                Style::default().fg(emerald).add_modifier(Modifier::BOLD),
+            )),
+            Err(err) => Line::from(Span::styled(
+                format!("✗ {err}"),
+                Style::default().fg(danger).add_modifier(Modifier::BOLD),
+            )),
+        }
+    } else {
+        Line::from(Span::styled(
+            "Select a file from ~/Downloads below, paste a path, or drop a season folder.",
+            Style::default().fg(theme.text_dim),
+        ))
+    };
+    frame.render_widget(Paragraph::new(val_line).wrap(Wrap { trim: true }), sections[1]);
+
+    // 2: Language override + Auto-Sync toggle
+    let (lang_code, lang_name) = modal.selected_lang();
+    let sync_lbl = if modal.auto_sync {
+        "ON (Auto-align to video)"
+    } else {
+        "OFF (Keep exact timestamps)"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("Lang [←/→]: ", Style::default().fg(theme.text_dim)),
+            Span::styled(
+                format!("{lang_name} ({lang_code})"),
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   ·   Auto-Sync [t]: ", Style::default().fg(theme.text_dim)),
+            Span::styled(
+                sync_lbl,
+                Style::default()
+                    .fg(if modal.auto_sync { emerald } else { amber })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        sections[2],
+    );
+
+    // 3: Quick ~/Downloads picker
+    let qp_border = if modal.focus_quick_picks {
+        theme.accent
+    } else {
+        theme.border_idle
+    };
+    let qp_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(qp_border))
+        .title(Span::styled(
+            format!(" ~/Downloads Recent Subtitles ({}) ", modal.quick_picks.len()),
+            Style::default().fg(if modal.focus_quick_picks { theme.accent } else { theme.text_dim }),
+        ));
+    let qp_inner = qp_block.inner(sections[3]);
+    frame.render_widget(qp_block, sections[3]);
+    if modal.quick_picks.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No .srt / .ass / .ssa / .vtt files found in ~/Downloads.")
+                .style(Style::default().fg(theme.text_dim)),
+            qp_inner,
+        );
+    } else {
+        let vis = qp_inner.height as usize;
+        let cur = modal.quick_pick_cursor.min(modal.quick_picks.len().saturating_sub(1));
+        let scroll = if cur >= vis && vis > 0 { cur + 1 - vis } else { 0 };
+        let max_w = qp_inner.width.saturating_sub(4) as usize;
+        let lines: Vec<Line<'static>> = modal
+            .quick_picks
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(vis)
+            .map(|(i, p)| {
+                let sel = i == cur;
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("subtitle");
+                Line::from(vec![
+                    Span::styled(
+                        if sel { "▸ " } else { "  " },
+                        Style::default().fg(if sel { theme.accent } else { theme.text_dim }),
+                    ),
+                    Span::styled(
+                        crate::ui::bidi::truncate_to_width(name, max_w),
+                        Style::default()
+                            .fg(if sel { Color::White } else { theme.text })
+                            .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                    ),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), qp_inner);
+    }
+
+    // 4: Existing saved custom subtitles for this episode
+    let ex_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border_idle))
+        .title(Span::styled(
+            format!(" Saved for Ep {} ({}) · [x] Delete ", modal.episode, modal.existing_customs.len()),
+            Style::default().fg(theme.text_dim),
+        ));
+    let ex_inner = ex_block.inner(sections[4]);
+    frame.render_widget(ex_block, sections[4]);
+    if modal.existing_customs.is_empty() {
+        frame.render_widget(
+            Paragraph::new("None saved yet for this episode.").style(Style::default().fg(theme.text_dim)),
+            ex_inner,
+        );
+    } else {
+        let vis = ex_inner.height.max(1) as usize;
+        let cur = modal.existing_cursor.min(modal.existing_customs.len().saturating_sub(1));
+        let scroll = if cur >= vis { cur + 1 - vis } else { 0 };
+        let lines: Vec<Line<'static>> = modal
+            .existing_customs
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(vis)
+            .map(|(i, e)| {
+                let sel = i == cur;
+                let fname = std::path::Path::new(&e.file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sub");
+                let sync_tag = if e.auto_sync { "AutoSync" } else { "Verbatim" };
+                Line::from(Span::styled(
+                    format!(
+                        "{}{} [Custom ★] · {} · {}",
+                        if sel { "▸ " } else { "  " },
+                        e.lang_name,
+                        sync_tag,
+                        fname
+                    ),
+                    Style::default().fg(if sel { amber } else { theme.text_dim }),
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), ex_inner);
+    }
+
+    // 5: Footer (width-aware so `[Esc] Close` is never clipped)
+    let custom_footer_spans = if sections[5].width >= 72 {
+        vec![
+            Span::styled("[Tab]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" Focus · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Enter]", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled(" Import · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[t]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" Sync · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Del]", Style::default().fg(danger).add_modifier(Modifier::BOLD)),
+            Span::styled(" Delete · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc]", Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)),
+            Span::styled(" Close", Style::default().fg(theme.text_dim)),
+        ]
+    } else if sections[5].width >= 55 {
+        vec![
+            Span::styled("[Tab]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" Focus · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Enter]", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled(" Import · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[t]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" Sync · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc]", Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)),
+            Span::styled(" Close", Style::default().fg(theme.text_dim)),
+        ]
+    } else {
+        vec![
+            Span::styled("[Enter]", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled(" Import · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[t]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(" Sync · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc]", Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)),
+            Span::styled(" Close", Style::default().fg(theme.text_dim)),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(custom_footer_spans)).alignment(Alignment::Center),
+        sections[5],
+    );
 }
 
 fn render_offline_library_tab(frame: &mut Frame, inner: Rect, state: &mut AppState) {
@@ -327,7 +609,17 @@ fn render_configure_step(
         }
         _ => format!("All Unwatched ({unwatched_count} eps)"),
     };
-    let quality_lbl = DL_QUALITIES[state.download_quality_idx % DL_QUALITIES.len()];
+    let quality_lbl = match &state.download_sub_probe {
+        crate::state::DownloadSubProbeState::Probing { .. } => {
+            "⟳ Detecting resolutions…".to_string()
+        }
+        _ => {
+            let opts = state.download_quality_options();
+            opts.get(state.download_quality_idx.min(opts.len().saturating_sub(1)))
+                .cloned()
+                .unwrap_or_else(|| "Best".to_string())
+        }
+    };
     let container_lbl = state.download_container.label();
     let audio_lbl = if state.download_dub {
         "Dub (English)"
@@ -335,21 +627,52 @@ fn render_configure_step(
         "Sub (Original JP)"
     };
     let sub_mode_lbl = state.download_sub_embed_mode.label();
+    let subs_off = state.download_sub_embed_mode == crate::state::SubEmbedMode::Off;
+    let sub_lang_display = if subs_off {
+        "— (Subs Off)".to_string()
+    } else if let Some(ref custom_path) = state.download_custom_sub_path {
+        let fname = std::path::Path::new(custom_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custom");
+        format!("{} [Custom ★ · {fname}]", state.download_sub_lang)
+    } else {
+        match &state.download_sub_probe {
+            crate::state::DownloadSubProbeState::Probing { .. } => {
+                "⟳ Detecting available subtitles…".to_string()
+            }
+            crate::state::DownloadSubProbeState::Ready { is_hardsub_only: true, tracks, .. }
+                if tracks.is_empty() =>
+            {
+                "Hardsub EN (baked into video)".to_string()
+            }
+            crate::state::DownloadSubProbeState::Ready { tracks, .. } => {
+                if let Some(t) = tracks.get(state.download_sub_selected_idx) {
+                    t.display_label()
+                } else {
+                    crate::state::CUSTOM_SUB_UPLOAD_SENTINEL.to_string()
+                }
+            }
+            crate::state::DownloadSubProbeState::Idle => state.download_sub_lang.to_string(),
+        }
+    };
 
-    let entries: [(&str, String); 5] = [
+    let entries: [(&str, String); 6] = [
         ("Episodes Scope", scope_value),
-        ("Resolution", quality_lbl.to_string()),
+        ("Resolution", quality_lbl),
         ("File Format", container_lbl.to_string()),
         ("Audio Track", audio_lbl.to_string()),
-        ("English Subs", sub_mode_lbl.to_string()),
+        ("Subs Language", sub_lang_display),
+        ("Subs Mode", sub_mode_lbl.to_string()),
     ];
 
-    let row_step: u16 = if rows[1].height >= 13 { 2 } else { 1 };
+    let row_step: u16 = if rows[1].height >= 14 { 2 } else { 1 };
     let val_budget = rows[1].width.saturating_sub(26) as usize;
     let mut opt_lines: Vec<Line<'static>> = Vec::new();
     let mut cur_y = rows[1].y;
     for (idx, (label, value)) in entries.into_iter().enumerate() {
         let focused = state.download_modal_cursor == idx;
+        let disabled = idx == 4 && subs_off;
         if cur_y < rows[1].bottom() {
             state.download_hitboxes.push((
                 Rect::new(rows[1].x, cur_y, rows[1].width, 1),
@@ -364,16 +687,23 @@ fn render_configure_step(
         } else {
             Style::default().fg(theme.text_dim)
         };
-        let val_style = if focused {
+        let val_style = if disabled && !focused {
+            Style::default().fg(theme.text_dim)
+        } else if focused {
             Style::default().fg(emerald).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
         let shaped_val = crate::ui::bidi::truncate_to_width(&value, val_budget);
+        let value_span_txt = if disabled {
+            format!("   {shaped_val}   ")
+        } else {
+            format!("◀  {shaped_val}  ▶")
+        };
         opt_lines.push(Line::from(vec![
             Span::styled(marker.to_string(), lbl_style),
             Span::styled(format!("{label:<16}"), lbl_style),
-            Span::styled(format!("◀  {shaped_val}  ▶"), val_style),
+            Span::styled(value_span_txt, val_style),
         ]));
         if row_step == 2 {
             opt_lines.push(Line::from(""));
@@ -381,7 +711,7 @@ fn render_configure_step(
         cur_y = cur_y.saturating_add(row_step);
     }
 
-    let start_focused = state.download_modal_cursor == 5;
+    let start_focused = state.download_modal_cursor == 6;
     if cur_y < rows[1].bottom() {
         state.download_hitboxes.push((
             Rect::new(rows[1].x, cur_y, rows[1].width, 1),
@@ -398,7 +728,58 @@ fn render_configure_step(
             .fg(if start_focused { emerald } else { theme.primary })
             .add_modifier(Modifier::BOLD),
     )));
-    frame.render_widget(Paragraph::new(opt_lines), rows[1]);
+
+    // Pre-download subtitle availability warning / status banner
+    if !subs_off {
+        let amber = Color::Rgb(241, 250, 140);
+        let banner = match &state.download_sub_probe {
+            crate::state::DownloadSubProbeState::Ready {
+                is_hardsub_only: true,
+                tracks,
+                ..
+            } if tracks.is_empty() => Some((
+                amber,
+                "⚠ Hardsubbed English stream only — English subs are baked into the video.".to_string(),
+            )),
+            crate::state::DownloadSubProbeState::Ready {
+                is_hardsub_only: false,
+                tracks,
+                probed_episode,
+                ..
+            } if tracks.is_empty() && state.download_custom_sub_path.is_none() => Some((
+                Color::Rgb(248, 113, 113),
+                format!(
+                    "⚠ No online subtitles found for Ep {probed_episode} — pick \"Upload Custom Subtitle…\" or set Subs Mode OFF. (Tip: add free SubDL/Wyzie/Jimaku key in Settings [s])"
+                ),
+            )),
+            crate::state::DownloadSubProbeState::Ready {
+                tracks,
+                probed_episode,
+                ..
+            } if !tracks.is_empty() => {
+                if state.download_modal_mode != 0 {
+                    Some((
+                        theme.text_dim,
+                        format!(
+                            "Detected {} subtitle(s) from Ep {probed_episode} (per-episode fallback active).",
+                            tracks.len()
+                        ),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((color, msg)) = banner {
+            opt_lines.push(Line::from(Span::styled(
+                format!("   {msg}"),
+                Style::default().fg(color),
+            )));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(opt_lines).wrap(Wrap { trim: false }), rows[1]);
 
     let dest = crate::services::downloader::get_vault_dir_with_override(&anime_title, vault_override);
     frame.render_widget(
@@ -413,20 +794,49 @@ fn render_configure_step(
         rows[2],
     );
 
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
+    let cfg_footer_spans = if rows[3].width >= 88 {
+        vec![
             Span::styled("[↑/↓] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Move · ", Style::default().fg(theme.text_dim)),
             Span::styled("[←/→] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Change · ", Style::default().fg(theme.text_dim)),
             Span::styled("[Enter] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
             Span::styled("Start · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[c] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Custom Sub · ", Style::default().fg(theme.text_dim)),
             Span::styled("[Tab] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Library · ", Style::default().fg(theme.text_dim)),
             Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Close", Style::default().fg(theme.text_dim)),
-        ]))
-        .alignment(Alignment::Center),
+        ]
+    } else if rows[3].width >= 72 {
+        vec![
+            Span::styled("[↑/↓] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("[←/→] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Edit · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Enter] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled("Start · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[c] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Custom · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Tab] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Lib · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Close", Style::default().fg(theme.text_dim)),
+        ]
+    } else {
+        vec![
+            Span::styled("[↑/↓][←/→] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("· ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Enter] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled("Start · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[c] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Sub · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Close", Style::default().fg(theme.text_dim)),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(cfg_footer_spans)).alignment(Alignment::Center),
         rows[3],
     );
 }
@@ -521,17 +931,22 @@ fn render_progress_step(frame: &mut Frame, inner: Rect, state: &mut AppState) {
         ])
         .split(inner);
 
+    let quality_opts = state.download_quality_options();
+    let progress_quality_lbl = quality_opts
+        .get(state.download_quality_idx.min(quality_opts.len().saturating_sub(1)))
+        .map(String::as_str)
+        .unwrap_or("Best");
     let target_line = if sub_summary.is_empty() {
         format!(
             "{} · {} · {}",
-            DL_QUALITIES[state.download_quality_idx % DL_QUALITIES.len()],
+            progress_quality_lbl,
             state.download_container.label(),
             if state.download_dub { "Dub" } else { "Sub" }
         )
     } else {
         format!(
             "{} · {} · {} · {}",
-            DL_QUALITIES[state.download_quality_idx % DL_QUALITIES.len()],
+            progress_quality_lbl,
             state.download_container.ext().to_uppercase(),
             if state.download_dub { "Dub" } else { "Sub" },
             sub_summary
@@ -867,8 +1282,14 @@ mod tests {
             episode: 2,
             target_height: Some(1080),
             embed_mode: SubEmbedMode::SoftMux,
+            sub_lang: "Spanish",
             use_dub: false,
             container_ext: "mp4".to_string(),
+            custom_sub_path: None,
+            custom_sub_autosync: true,
+            probed_sub_url: None,
+            probed_sub_mirrors: Vec::new(),
+            probed_sub_is_native: false,
         });
         state.offline_library.push(OfflineLibraryEntry {
             anime_id: 42,
@@ -906,5 +1327,87 @@ mod tests {
         assert!(tab1.contains("Frieren"));
         assert!(tab1.contains("2.0 MB"));
         assert!(tab1.contains("Play Offline"));
+    }
+
+    #[test]
+    fn test_configure_step_renders_only_probed_480p_quality() {
+        let mut state = AppState::new();
+        state.is_download_modal_open = true;
+        state.download_modal_tab = 0;
+        state.download_modal_step = DownloadModalStep::Configure;
+        state.selected_anime = Some(Anime {
+            id: 2034,
+            title_romaji: "Lovely Complex".to_string(),
+            title_english: Some("Lovely Complex".to_string()),
+            episodes: Some(24),
+            ..Default::default()
+        });
+        state.selected_episode = Some(1);
+        state.download_quality_idx = 0;
+        state.download_sub_probe = crate::state::DownloadSubProbeState::Ready {
+            anime_id: 2034,
+            episode: 1,
+            use_dub: false,
+            is_hardsub_only: false,
+            probed_episode: 1,
+            available_heights: vec![480],
+            tracks: Vec::new(),
+        };
+
+        let backend = TestBackend::new(110, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_download_modal(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let rendered: String = (0..32)
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Best (480p)"));
+        assert!(!rendered.contains("1080p"));
+        assert!(!rendered.contains("720p"));
+        assert!(
+            rendered.contains("[Esc] Close"),
+            "Configure footer must not clip '[Esc] Close'"
+        );
+    }
+
+    #[test]
+    fn test_custom_sub_import_modal_is_transparent_and_small_terminal_safe() {
+        let mut state = AppState::new();
+        state.custom_sub_import.open_for(
+            crate::state::CustomSubImportTarget::DownloadModal,
+            2034,
+            1,
+            Vec::new(),
+            Vec::new(),
+        );
+
+        // Normal terminal: verify transparent background (Color::Reset, no dark RGB fill)
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_custom_sub_import_modal(f, f.area(), &state))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        assert_eq!(
+            buf[(50, 15)].bg,
+            Color::Reset,
+            "Custom Subtitle modal must have transparent background (Color::Reset)"
+        );
+        let rendered: String = (0..30)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("[Esc] Close"),
+            "Custom Subtitle modal footer must not clip '[Esc] Close'"
+        );
+
+        // Tiny terminal: must NOT panic
+        let tiny_backend = TestBackend::new(20, 10);
+        let mut tiny_term = Terminal::new(tiny_backend).unwrap();
+        tiny_term
+            .draw(|f| render_custom_sub_import_modal(f, f.area(), &state))
+            .expect("tiny terminal render must not panic");
     }
 }

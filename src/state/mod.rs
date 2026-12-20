@@ -687,6 +687,191 @@ impl DownloadContainer {
     }
 }
 
+/// Sentinel label shown in the Download Modal `Subs Language` row to open Custom Subtitle Upload.
+pub const CUSTOM_SUB_UPLOAD_SENTINEL: &str = "Upload Custom Subtitle…";
+
+/// Single detected subtitle language available for offline download of an episode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedSubTrack {
+    pub code: String,
+    pub lang_name: String,
+    pub source_badge: String,
+    pub is_native: bool,
+    pub is_custom: bool,
+    pub custom_path: Option<String>,
+    pub custom_auto_sync: bool,
+    pub url: String,
+    pub mirror_urls: Vec<String>,
+}
+
+impl DetectedSubTrack {
+    pub fn display_label(&self) -> String {
+        format!("{} [{}]", self.lang_name, self.source_badge)
+    }
+}
+
+/// Pre-download subtitle availability probe lifecycle state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DownloadSubProbeState {
+    #[default]
+    Idle,
+    Probing {
+        anime_id: i64,
+        episode: u32,
+        use_dub: bool,
+    },
+    Ready {
+        anime_id: i64,
+        episode: u32,
+        use_dub: bool,
+        is_hardsub_only: bool,
+        tracks: Vec<DetectedSubTrack>,
+        probed_episode: u32,
+        available_heights: Vec<u32>,
+    },
+}
+
+/// Interactive API Key Box state inside Settings → Subtitle Providers.
+#[derive(Debug, Clone)]
+pub struct SubApiKeyModal {
+    pub provider: crate::config::SubtitleApiProvider,
+    pub input: String,
+    pub show_key: bool,
+    pub verifying: bool,
+    pub status_msg: Option<Result<String, String>>,
+}
+
+/// Where the shared Custom Subtitle Import popup was opened from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CustomSubImportTarget {
+    #[default]
+    DownloadModal,
+    PlayOptions,
+}
+
+/// Shared modal state for uploading a local `.srt`/`.ass`/`.ssa`/`.vtt` file or season folder.
+#[derive(Debug, Clone, Default)]
+pub struct CustomSubImportModal {
+    pub open: bool,
+    pub target: CustomSubImportTarget,
+    pub anime_id: i64,
+    pub episode: u32,
+    pub path_input: String,
+    pub quick_picks: Vec<std::path::PathBuf>,
+    pub quick_pick_cursor: usize,
+    pub focus_quick_picks: bool,
+    pub inspection: Option<Result<crate::services::subsync::CustomSubInspection, String>>,
+    pub batch_matches: Vec<(u32, std::path::PathBuf)>,
+    pub lang_index: usize,
+    pub lang_manually_set: bool,
+    pub auto_sync: bool,
+    pub existing_customs: Vec<crate::db::user::CustomSubtitleEntry>,
+    pub existing_cursor: usize,
+    pub status_msg: Option<Result<String, String>>,
+}
+
+impl CustomSubImportModal {
+    pub fn open_for(
+        &mut self,
+        target: CustomSubImportTarget,
+        anime_id: i64,
+        episode: u32,
+        quick_picks: Vec<std::path::PathBuf>,
+        existing_customs: Vec<crate::db::user::CustomSubtitleEntry>,
+    ) {
+        self.open = true;
+        self.target = target;
+        self.anime_id = anime_id;
+        self.episode = episode;
+        self.path_input.clear();
+        self.focus_quick_picks = !quick_picks.is_empty();
+        self.quick_picks = quick_picks;
+        self.quick_pick_cursor = 0;
+        self.inspection = None;
+        self.batch_matches.clear();
+        self.lang_index = 0;
+        self.lang_manually_set = false;
+        self.auto_sync = true;
+        self.existing_customs = existing_customs;
+        self.existing_cursor = 0;
+        self.status_msg = None;
+        if self.focus_quick_picks {
+            self.preview_highlighted_quick_pick();
+        }
+    }
+
+    pub fn preview_highlighted_quick_pick(&mut self) {
+        if let Some(p) = self.quick_picks.get(self.quick_pick_cursor).cloned() {
+            self.path_input = p.to_string_lossy().into_owned();
+            self.lang_manually_set = false;
+            self.refresh_validation();
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.status_msg = None;
+    }
+
+    pub fn refresh_validation(&mut self) {
+        self.status_msg = None;
+        self.batch_matches.clear();
+        let cleaned = crate::services::queue::clean_user_path(&self.path_input);
+        let raw = cleaned.as_os_str();
+        if raw.is_empty() {
+            self.inspection = None;
+            return;
+        }
+        if cleaned.is_dir() {
+            self.batch_matches = crate::services::subsync::match_season_folder_subtitles(&cleaned);
+            self.inspection = None;
+            return;
+        }
+        let res = crate::services::subsync::validate_and_inspect_custom_sub(&cleaned);
+        if !self.lang_manually_set {
+            if let Ok(ref info) = res {
+                if let Some(idx) = DOWNLOAD_SUB_LANGS
+                    .iter()
+                    .position(|l| l.eq_ignore_ascii_case(&info.detected_lang_name))
+                {
+                    self.lang_index = idx;
+                }
+            }
+        }
+        self.inspection = Some(res);
+    }
+
+    pub fn selected_lang(&self) -> (&'static str, &'static str) {
+        let name = DOWNLOAD_SUB_LANGS[self.lang_index % DOWNLOAD_SUB_LANGS.len()];
+        let code = crate::api::subtitles::iso639_2_for_lang(name);
+        (code, name)
+    }
+}
+
+/// Subtitle languages selectable in the offline download dialog.
+pub const DOWNLOAD_SUB_LANGS: [&str; 15] = [
+    "English", "Spanish", "Portuguese", "French", "German", "Italian", "Arabic", "Russian",
+    "Indonesian", "Turkish", "Vietnamese", "Polish", "Chinese", "Korean", "Japanese",
+];
+
+/// Map a configured default language (name or code) to an entry of `DOWNLOAD_SUB_LANGS`.
+pub fn download_sub_lang_from_default(preferred: &str) -> &'static str {
+    use crate::api::subtitles::iso639_2_for_lang;
+    let iso = iso639_2_for_lang(preferred);
+    DOWNLOAD_SUB_LANGS
+        .iter()
+        .copied()
+        .find(|l| iso639_2_for_lang(l) == iso)
+        .unwrap_or("English")
+}
+
+/// Step to the next / previous offline download subtitle language.
+pub fn cycle_download_sub_lang(current: &str, forward: bool) -> &'static str {
+    let len = DOWNLOAD_SUB_LANGS.len();
+    let cur = DOWNLOAD_SUB_LANGS.iter().position(|l| *l == current).unwrap_or(0);
+    DOWNLOAD_SUB_LANGS[if forward { (cur + 1) % len } else { (cur + len - 1) % len }]
+}
+
 /// How the chosen subtitle language is packaged with the offline downloaded episode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubEmbedMode {
@@ -955,12 +1140,18 @@ impl TerminalVideoState {
 /// Single episode waiting in the visible background download queue.
 #[derive(Debug, Clone)]
 pub struct QueuedDownloadItem {
-    pub anime:         Anime,
-    pub episode:       u32,
-    pub target_height: Option<u32>,
-    pub embed_mode:    SubEmbedMode,
-    pub use_dub:       bool,
-    pub container_ext: String,
+    pub anime:                Anime,
+    pub episode:              u32,
+    pub target_height:        Option<u32>,
+    pub embed_mode:           SubEmbedMode,
+    pub sub_lang:             &'static str,
+    pub use_dub:              bool,
+    pub container_ext:        String,
+    pub custom_sub_path:      Option<String>,
+    pub custom_sub_autosync:  bool,
+    pub probed_sub_url:       Option<String>,
+    pub probed_sub_mirrors:   Vec<String>,
+    pub probed_sub_is_native: bool,
 }
 
 /// Clickable target inside 2-Tab Download Manager & Offline Library modal
@@ -1559,6 +1750,15 @@ pub struct AppState {
     pub download_dub:                bool,
     pub download_embed_subs:         bool,
     pub download_sub_embed_mode:     SubEmbedMode,
+    pub download_sub_lang:           &'static str,
+    pub download_sub_selected_idx:   usize,
+    pub download_sub_probe:          DownloadSubProbeState,
+    pub download_probe_seq:          u64,
+    pub download_no_sub_confirm_armed: bool,
+    pub download_custom_sub_path:    Option<String>,
+    pub download_custom_sub_autosync: bool,
+    pub sub_api_key_modal:           Option<SubApiKeyModal>,
+    pub custom_sub_import:           CustomSubImportModal,
     pub download_batch_total:        usize,
     pub download_batch_done:         usize,
     pub download_queue:              std::collections::VecDeque<QueuedDownloadItem>,
@@ -1995,6 +2195,15 @@ impl AppState {
             download_dub: false,
             download_embed_subs: true,
             download_sub_embed_mode: SubEmbedMode::SoftMux,
+            download_sub_lang: "English",
+            download_sub_selected_idx: 0,
+            download_sub_probe: DownloadSubProbeState::Idle,
+            download_probe_seq: 0,
+            download_no_sub_confirm_armed: false,
+            download_custom_sub_path: None,
+            download_custom_sub_autosync: true,
+            sub_api_key_modal: None,
+            custom_sub_import: CustomSubImportModal::default(),
             download_batch_total: 0,
             download_batch_done: 0,
             download_queue: std::collections::VecDeque::new(),
@@ -2009,6 +2218,147 @@ impl AppState {
 
     pub fn is_sprout_mode(&self) -> bool {
         self.ui_mode.is_lite()
+    }
+
+    /// Cycle through ONLY the detected available subtitle languages (+ `Upload Custom Subtitle…`)
+    /// when `download_sub_probe` is `Ready`, falling back to `DOWNLOAD_SUB_LANGS` otherwise.
+    pub fn cycle_download_sub_choice(&mut self, forward: bool) {
+        self.download_no_sub_confirm_armed = false;
+        if let DownloadSubProbeState::Ready { ref tracks, .. } = self.download_sub_probe {
+            let total = tracks.len() + 1; // +1 for `Upload Custom Subtitle…` sentinel
+            let cur = self.download_sub_selected_idx.min(total - 1);
+            let next = if forward {
+                (cur + 1) % total
+            } else {
+                (cur + total - 1) % total
+            };
+            self.download_sub_selected_idx = next;
+            if let Some(track) = tracks.get(next) {
+                self.download_sub_lang = download_sub_lang_from_default(&track.lang_name);
+                if track.is_custom {
+                    self.download_custom_sub_path = track.custom_path.clone();
+                    self.download_custom_sub_autosync = track.custom_auto_sync;
+                } else {
+                    self.download_custom_sub_path = None;
+                }
+            } else {
+                // Sentinel: Upload Custom Subtitle…
+                self.download_custom_sub_path = None;
+            }
+        } else {
+            self.download_custom_sub_path = None;
+            self.download_sub_lang = cycle_download_sub_lang(self.download_sub_lang, forward);
+        }
+    }
+
+    /// True when the Download Modal's `Subs Language` row currently highlights `Upload Custom Subtitle…`.
+    pub fn is_download_sub_upload_selected(&self) -> bool {
+        matches!(
+            &self.download_sub_probe,
+            DownloadSubProbeState::Ready { tracks, .. } if self.download_sub_selected_idx >= tracks.len()
+        )
+    }
+
+    /// Currently highlighted detected track (when probe is Ready and not on the Upload sentinel).
+    pub fn selected_detected_sub_track(&self) -> Option<&DetectedSubTrack> {
+        match &self.download_sub_probe {
+            DownloadSubProbeState::Ready { tracks, .. } => tracks.get(self.download_sub_selected_idx),
+            _ => None,
+        }
+    }
+
+    /// True only when pressing `Enter` in the Download Modal Configure step should open
+    /// the Custom Subtitle Vault popup (row 4, subs enabled, and `Upload Custom Subtitle…` selected).
+    pub fn should_open_custom_sub_on_enter(&self) -> bool {
+        self.download_modal_cursor == 4
+            && self.download_sub_embed_mode != SubEmbedMode::Off
+            && self.is_download_sub_upload_selected()
+    }
+
+    /// Snap the Download Modal subtitle selection off `Upload Custom Subtitle…` back to track `0`
+    /// when the user cancels the Custom Subtitle Vault popup with `Esc`.
+    pub fn reset_download_sub_upload_sentinel_on_esc(&mut self) {
+        let first_track = match &self.download_sub_probe {
+            DownloadSubProbeState::Ready { tracks, .. }
+                if !tracks.is_empty() && self.download_sub_selected_idx >= tracks.len() =>
+            {
+                Some(tracks[0].clone())
+            }
+            _ => None,
+        };
+        if let Some(track) = first_track {
+            self.download_sub_selected_idx = 0;
+            self.download_sub_lang = download_sub_lang_from_default(&track.lang_name);
+            if track.is_custom {
+                self.download_custom_sub_path = track.custom_path;
+                self.download_custom_sub_autosync = track.custom_auto_sync;
+            } else {
+                self.download_custom_sub_path = None;
+            }
+            self.download_no_sub_confirm_armed = false;
+        }
+    }
+
+    /// Dynamic list of resolution labels for the Download Modal based on probed stream heights.
+    pub fn download_quality_options(&self) -> Vec<String> {
+        if let DownloadSubProbeState::Ready {
+            available_heights, ..
+        } = &self.download_sub_probe
+        {
+            if !available_heights.is_empty() {
+                let max_h = available_heights[0];
+                let mut opts = Vec::with_capacity(available_heights.len() + 1);
+                opts.push(format!("Best ({max_h}p)"));
+                for &h in available_heights {
+                    opts.push(format!("{h}p"));
+                }
+                return opts;
+            }
+        }
+        vec![
+            "Best".to_string(),
+            "1080p".to_string(),
+            "720p".to_string(),
+            "480p".to_string(),
+        ]
+    }
+
+    /// Cycle `download_quality_idx` across the currently available resolution options.
+    pub fn cycle_download_quality(&mut self, forward: bool) {
+        let len = self.download_quality_options().len();
+        if len == 0 {
+            self.download_quality_idx = 0;
+            return;
+        }
+        let cur = self.download_quality_idx.min(len - 1);
+        self.download_quality_idx = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+    }
+
+    /// Resolved target video height (`None` for `Best`, `Some(h)` for explicit height).
+    pub fn selected_download_target_height(&self) -> Option<u32> {
+        if let DownloadSubProbeState::Ready {
+            available_heights, ..
+        } = &self.download_sub_probe
+        {
+            if !available_heights.is_empty() {
+                let idx = self.download_quality_idx.min(available_heights.len());
+                return if idx == 0 {
+                    None
+                } else {
+                    available_heights.get(idx - 1).copied()
+                };
+            }
+        }
+        match self.download_quality_idx % 4 {
+            1 => Some(1080),
+            2 => Some(720),
+            3 => Some(480),
+            _ => None,
+        }
     }
 
     /// Downloaded offline episodes across all anime whose files currently exist on disk.
@@ -3468,6 +3818,7 @@ mod tests {
                 stream_label: "Zoko".into(),
                 source: crate::api::subtitles::SubtitleSource::StreamNative,
                 mirror_urls: Vec::new(),
+                provider_tag: None,
             }],
             referer: None,
             needs_hls_proxy: false,
@@ -3652,5 +4003,168 @@ pub fn modal_rect_for(
             ModalProportion::Classic => centered_rect(84, 80, frame_area),
         },
         _ => centered_rect(84, 80, frame_area),
+    }
+}
+
+#[cfg(test)]
+mod phase2_sub_tests {
+    use super::*;
+
+    #[test]
+    fn test_dynamic_download_sub_cycling_uses_detected_tracks_and_upload_sentinel() {
+        let mut st = AppState::new();
+        st.download_sub_probe = DownloadSubProbeState::Ready {
+            anime_id: 2034,
+            episode: 1,
+            use_dub: false,
+            is_hardsub_only: false,
+            probed_episode: 1,
+            available_heights: vec![480],
+            tracks: vec![
+                DetectedSubTrack {
+                    code: "eng".into(),
+                    lang_name: "English".into(),
+                    source_badge: "OpenSubtitles".into(),
+                    is_native: false,
+                    is_custom: false,
+                    custom_path: None,
+                    custom_auto_sync: false,
+                    url: "https://example.com/en.srt".into(),
+                    mirror_urls: Vec::new(),
+                },
+                DetectedSubTrack {
+                    code: "tur".into(),
+                    lang_name: "Turkish".into(),
+                    source_badge: "SubDL".into(),
+                    is_native: false,
+                    is_custom: false,
+                    custom_path: None,
+                    custom_auto_sync: false,
+                    url: "https://example.com/tr.srt".into(),
+                    mirror_urls: Vec::new(),
+                },
+            ],
+        };
+        st.download_sub_selected_idx = 0;
+        st.cycle_download_sub_choice(true);
+        assert_eq!(st.download_sub_selected_idx, 1);
+        assert_eq!(st.download_sub_lang, "Turkish");
+        st.cycle_download_sub_choice(true);
+        assert!(st.is_download_sub_upload_selected());
+        st.cycle_download_sub_choice(true);
+        assert_eq!(st.download_sub_selected_idx, 0);
+        assert_eq!(st.download_sub_lang, "English");
+    }
+
+    #[test]
+    fn test_download_sub_esc_resets_upload_sentinel_to_first_track() {
+        let mut st = AppState::new();
+        st.download_sub_probe = DownloadSubProbeState::Ready {
+            anime_id: 2034,
+            episode: 1,
+            use_dub: false,
+            is_hardsub_only: false,
+            probed_episode: 1,
+            available_heights: vec![480],
+            tracks: vec![DetectedSubTrack {
+                code: "ara".into(),
+                lang_name: "Arabic".into(),
+                source_badge: "Native · 0ms".into(),
+                is_native: true,
+                is_custom: false,
+                custom_path: None,
+                custom_auto_sync: false,
+                url: "https://example.com/ar.vtt".into(),
+                mirror_urls: Vec::new(),
+            }],
+        };
+        st.download_sub_selected_idx = 1; // parked on Upload Custom Subtitle…
+        st.download_custom_sub_path = Some("/tmp/stale.srt".into());
+        assert!(st.is_download_sub_upload_selected());
+        st.reset_download_sub_upload_sentinel_on_esc();
+        assert_eq!(st.download_sub_selected_idx, 0);
+        assert_eq!(st.download_sub_lang, "Arabic");
+        assert!(st.download_custom_sub_path.is_none());
+        assert!(!st.is_download_sub_upload_selected());
+    }
+
+    #[test]
+    fn test_should_open_custom_sub_on_enter_strict_guard() {
+        let mut st = AppState::new();
+        st.download_sub_embed_mode = SubEmbedMode::SoftMux;
+        st.download_sub_probe = DownloadSubProbeState::Ready {
+            anime_id: 2034,
+            episode: 1,
+            use_dub: false,
+            is_hardsub_only: false,
+            probed_episode: 1,
+            available_heights: vec![480],
+            tracks: vec![DetectedSubTrack {
+                code: "ara".into(),
+                lang_name: "Arabic".into(),
+                source_badge: "Native · 0ms".into(),
+                is_native: true,
+                is_custom: false,
+                custom_path: None,
+                custom_auto_sync: false,
+                url: "https://example.com/ar.vtt".into(),
+                mirror_urls: Vec::new(),
+            }],
+        };
+
+        // Normal subtitle selected on row 4 -> MUST NOT open custom sub popup
+        st.download_modal_cursor = 4;
+        st.download_sub_selected_idx = 0;
+        assert!(!st.should_open_custom_sub_on_enter());
+
+        // Sentinel selected on row 6 (Start Offline Download) -> MUST NOT open custom sub popup
+        st.download_modal_cursor = 6;
+        st.download_sub_selected_idx = 1;
+        assert!(!st.should_open_custom_sub_on_enter());
+
+        // Sentinel selected on row 4 with Subs OFF -> MUST NOT open custom sub popup
+        st.download_modal_cursor = 4;
+        st.download_sub_selected_idx = 1;
+        st.download_sub_embed_mode = SubEmbedMode::Off;
+        assert!(!st.should_open_custom_sub_on_enter());
+
+        // Sentinel selected on row 4 with Subs ON -> SHOULD open custom sub popup
+        st.download_sub_embed_mode = SubEmbedMode::SoftMux;
+        assert!(st.should_open_custom_sub_on_enter());
+    }
+
+    #[test]
+    fn test_dynamic_download_quality_options_480p_only() {
+        let mut st = AppState::new();
+        // Idle fallback retains standard list
+        assert_eq!(
+            st.download_quality_options(),
+            vec!["Best", "1080p", "720p", "480p"]
+        );
+        // Probed 480p-only anime (e.g. Lovely Complex) shows only Best (480p) and 480p
+        st.download_sub_probe = DownloadSubProbeState::Ready {
+            anime_id: 2034,
+            episode: 1,
+            use_dub: false,
+            is_hardsub_only: false,
+            probed_episode: 1,
+            available_heights: vec![480],
+            tracks: Vec::new(),
+        };
+        assert_eq!(
+            st.download_quality_options(),
+            vec!["Best (480p)", "480p"]
+        );
+        st.download_quality_idx = 0;
+        assert_eq!(st.selected_download_target_height(), None);
+        st.cycle_download_quality(true);
+        assert_eq!(st.download_quality_idx, 1);
+        assert_eq!(st.selected_download_target_height(), Some(480));
+        st.cycle_download_quality(true);
+        assert_eq!(st.download_quality_idx, 0);
+        assert_eq!(st.selected_download_target_height(), None);
+        st.cycle_download_quality(false);
+        assert_eq!(st.download_quality_idx, 1);
+        assert_eq!(st.selected_download_target_height(), Some(480));
     }
 }

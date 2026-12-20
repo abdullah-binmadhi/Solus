@@ -751,6 +751,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         ("[f]", "FS", theme.secondary, 4),
         ("[i/I]", "HUD", theme.primary, 5),
         ("[/]", "Delay", theme.primary, 5),
+        ("[c]", "Upload Sub", theme.accent, 2),
         ("[Esc/q]", "Back", theme.text_dim, 0),
     ]);
 
@@ -800,6 +801,12 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
             .border_style(Style::default().fg(theme.border_focus)),
     );
     frame.render_widget(footer, layout.footer_rect);
+
+    if state.custom_sub_import.open
+        && state.custom_sub_import.target == crate::state::CustomSubImportTarget::PlayOptions
+    {
+        crate::ui::download::render_custom_sub_import_modal(frame, frame.area(), state);
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -882,6 +889,7 @@ mod tests {
                     stream_label: "Primary".into(),
                     source: crate::api::subtitles::SubtitleSource::StreamNative,
                     mirror_urls: Vec::new(),
+                    provider_tag: None,
                 },
                 crate::api::subtitles::SubtitleOption {
                     name: "Arabic [Auto-Synced]".into(),
@@ -890,6 +898,7 @@ mod tests {
                     stream_label: "Auto-Synced".into(),
                     source: crate::api::subtitles::SubtitleSource::ImdbExact,
                     mirror_urls: Vec::new(),
+                    provider_tag: None,
                 },
             ];
 

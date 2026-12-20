@@ -81,30 +81,25 @@ pub fn current_release_notes_hash() -> String {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[SECTION] What's Fixed in v2.1.1 — Turbo Streaming & Instant Y2K Art",
-    "[FIXED] Much Faster Buffering & Smooth Playback (Turbo Stream Pre-Loading): Solus now downloads up to 6 upcoming video segments at the same time in the background and automatically picks the fastest streaming server based on real video speed—eliminating mid-episode pauses and slow loading. How to use: Works automatically on every stream!",
-    "[FIXED] Instant Y2K Anime Loading Cards Are Back: All 11 Y2K anime loading cards now appear the instant your player opens (and rotate smoothly if a stream ever pauses to buffer) with live download speed and cache progress—without adding any extra startup wait.",
-    "[SECTION] Watch Right Inside Your Terminal",
-    "[NEW] Built-In Terminal Video & Split-Screen: Watch anime right inside your terminal without leaving Solus! Keep your Watchlist and Trending shelves open on one side while your episode plays smoothly on the other, drag the center divider (or press '[' / ']') to make the video as large as you like, or right-click the video for quick size presets and layouts. How to use: Open Settings ('s') -> Video Display Mode, or right-click the video box anytime.",
-    "[NEW] Five Ways to Watch: Pick whatever fits your screen and mood—a classic separate player window, an in-terminal video box, a seamless GPU split overlay that locks cleanly onto your split pane, a retro pixel box, or a half-block box that works in almost any terminal. How to use: Choose your favorite under Settings ('s') -> Video Display Mode.",
-    "[SECTION] Upgraded Download Manager & Offline Library",
-    "[NEW] All-In-One Offline Library: Browse every episode you have saved across all your anime in one clean place, see how much space each episode uses, hit Enter to watch offline instantly, or press 'x' to remove files you are done with. How to use: Press 'Shift+D' from anywhere (even on Home) and press 'Tab' to switch to Offline Library.",
-    "[NEW] Live Download Queue & Speed Controls: See every upcoming episode waiting in your download queue, clear the queue with 'c', or cancel an active download cleanly with 'x'. You can also set a download speed limit so background downloads never slow down your Wi-Fi. How to use: Open Settings ('s') -> Download Speed Limit or Download Parallel Streams.",
-    "[SECTION] Cleaner Popups, Retro Covers & Faster Start",
-    "[NEW] Better Popup & Window Sizing: Popups like Settings, Calendar, and Downloads now fit your screen neatly without wasted space on large or Retina screens—and clicking outside any popup closes it cleanly. How to use: Open Settings ('s') -> Popup & Studio Size to pick Fitted, Balanced, or Classic.",
-    "[NEW] Cover & Thumbnail Art Styles: Give your anime posters a fresh vibe with Full HD, Retro Crisp, Retro Lo-Fi, or Classic Halfblock styles. How to use: Open Settings ('s') -> Cover & Thumbnail Style.",
-    "[IMPROVED] Much Faster Episode Source Loading: Sources now appear the moment the fastest working mirror responds instead of waiting a full minute for slower servers or subtitles to finish checking, while extra mirrors and subtitles quietly fill in behind the scenes. How to use: Works automatically every time you open an episode!",
-    "[SECTION] Key Fixes & Smoother Playback",
-    "[FIXED] Accurate Video Colors on Apple Silicon Linux: Fixed an issue where hardware-accelerated playback could show pink and green shifted colors on Apple Silicon Linux laptops—video now plays smoothly with true, vibrant colors right out of the box.",
-    "[FIXED] Natural Split-Screen Video Proportions & Resizing: Fixed stretched sides and extra black bars inside the Terminal Split video box, reflowed Solus cleanly into the other half of the screen, and unlocked dragging the divider or pressing '[' / ']' to widen the video pane.",
-    "[FIXED] Seamless GPU Split Overlay: The GPU Split Overlay now locks cleanly over your split pane, follows divider drags in real time without stealing keyboard focus, and automatically steps out of the way whenever you open a popup or menu.",
-    "[FIXED] Reliable Player Info Display ('i' Key): Fixed an issue where pressing 'i' inside the video player only worked once—you can now toggle the player info bar on and off as many times as you like with 'i' (or pin it with 'Shift+I'), with tailored Sprout and Savage layouts and live battery/heat readings.",
+    "[SECTION] What's New in v2.2.0 — Multi-Language Subtitles & Custom Vault",
+    "[NEW] Pick Your Exact Subtitle Language for Offline Downloads: Choose from any detected subtitle language right inside the Download Manager before starting a download—no more blind guesses! Each option shows its exact source (Native, OpenSubtitles, Wyzie, SubDL, Jimaku, or your own Custom subtitle). How to use: Open any anime, press 'd' or 'Shift+D', move to Subs Language, and press Left/Right.",
+    "[NEW] Built-In Local Audio Subtitle Sync Engine: Downloaded subtitles are now automatically aligned directly against your saved episode's real audio track—handling commercial breaks, TV-vs-Blu-ray cuts, and framerate drift—while keeping valid subtitles even on music-heavy or older anime. How to use: Works automatically for every offline download (Soft-Muxed, Burn-In, and Sidecar).",
+    "[NEW] Custom Subtitle Vault (Upload Your Own Files): Have your own .srt, .ass, .ssa, or .vtt subtitle file—or an entire season folder? Paste or drag-and-drop it, pick straight from ~/Downloads, toggle Auto-Sync, and save it right inside Solus for both streaming and offline downloads. How to use: Press 'c' in the Download Manager or Playback Options, or choose 'Upload Custom Subtitle…' in Subs Language.",
+    "[NEW] Optional Free API Keys for Extra Subtitle Sources: Built-in OpenSubtitles works out of the box with zero setup. If you want even broader coverage for rare or classic anime, add a free optional API key for Wyzie Subs, SubDL, or Jimaku.cc—complete with one-key browser signup and live key verification. How to use: Open Settings ('s') -> Subtitle Providers.",
+    "[SECTION] Accuracy & Reliability Upgrades",
+    "[IMPROVED] Accurate Pre-Download Detection & Honest Warnings: Solus now checks each episode before you download so the Resolution list shows only the real qualities available (like 480p for older classics instead of fake 1080p options) and warns you immediately if no online subtitles exist or if a source is English hardsub-only. How to use: Open the Download Manager ('d' / 'Shift+D') on any episode.",
+    "[IMPROVED] Smarter Episode-Aware Multi-Source Fetching: Tier-1 and Tier-2 subtitle providers now query in parallel with strict per-provider timeouts, backup mirror rotation, non-English clean-stream prioritization, and episode-aware ZIP extraction for multi-episode season packs.",
+    "[SECTION] Key Fixes & Polish",
+    "[FIXED] One-Tap Download Shortcut ('d' / 'Shift+D'): Fixed the conflict on anime detail pages where pressing 'd' scrolled down instead of opening the Download Manager—now both 'd' and 'Shift+D' open it immediately (use Ctrl+d or PgDn to jump episodes).",
+    "[FIXED] Missing Subtitles on Older Anime & Live-to-Offline Parity: Fixed cases where a language like Arabic played fine while streaming yet disappeared when downloaded, and stopped inconclusive audio sync checks from silently dropping valid subtitle tracks.",
+    "[FIXED] Transparent Popups & Clean Modal Footers: Removed the solid dark background from the Custom Subtitle Vault and API Key popups so they match Solus's transparent aesthetic, fixed the Custom Subtitle popup re-opening loop on Enter/Esc, and made modal footers responsive so '[Esc] Close' never cuts off.",
+    "[FIXED] Safer Cancellation, Quoting & Resolution Caps: Cancel now stops downloads immediately at every stage (including FFmpeg mux/burn-in and audio sync), paths with apostrophes burn in cleanly, and HLS master playlists strictly honor your chosen target resolution.",
 ];
 
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str)] = &[
+    ("@AleReb", "Huge shoutout for his second contribution to Solus (feat/download-subtitle-language)—bringing multi-language offline subtitle selection that inspired the full v2.2.0 subtitle sync engine, detection, and vault overhaul!"),
     ("Yawnos", "Suggested the Batch Queue 'No Subtitles' option, smart DUB subtitle defaults, and bulk Watch Queue subtitle toggle."),
-    ("@AleReb", "Contributed early improvements to Solus."),
-    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to bring Solus to v2.1.1!"),
+    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to bring Solus to v2.2.0!"),
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -1190,28 +1185,26 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
         assert!(check_or_take_post_update_welcome_at(&path, "1.0.8", "2222222").is_none());
 
         // Silent/immediate exit flag (`record_pending_post_update_flag_at`) MUST pop up on next launch
-        record_pending_post_update_flag_at(&path, "v2.1.0").unwrap();
-        let (label2, notes2) = check_or_take_post_update_welcome_at(&path, "2.1.0", "3333333").unwrap();
-        assert_eq!(label2, "v2.1.0");
+        record_pending_post_update_flag_at(&path, "v2.2.0").unwrap();
+        let (label2, notes2) = check_or_take_post_update_welcome_at(&path, "2.2.0", "3333333").unwrap();
+        assert_eq!(label2, "v2.2.0");
         assert!(!notes2.is_empty());
-        assert!(check_or_take_post_update_welcome_at(&path, "2.1.0", "3333333").is_none());
+        assert!(check_or_take_post_update_welcome_at(&path, "2.2.0", "3333333").is_none());
     }
 
     #[test]
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
-        assert!(notes.len() >= 10, "v2.1.0 release notes should be rich and thorough");
+        assert!(notes.len() >= 10, "v2.2.0 release notes should be rich and thorough");
         assert!(notes.iter().any(|n| n.starts_with("[SECTION]")));
-        assert!(notes.iter().any(|n| n.contains("Turbo Stream Pre-Loading")));
-        assert!(notes.iter().any(|n| n.contains("Instant Y2K Anime Loading Cards")));
-        assert!(notes.iter().any(|n| n.contains("Built-In Terminal Video") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("All-In-One Offline Library") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Better Popup & Window Sizing") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Cover & Thumbnail Art Styles") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Reliable Player Info Display")));
-        assert!(notes.iter().any(|n| n.contains("Accurate Video Colors")));
-        assert!(notes.iter().any(|n| n.contains("Much Faster Episode Source Loading")));
-        assert!(notes.iter().any(|n| n.contains("Seamless GPU Split Overlay")));
+        assert!(notes.iter().any(|n| n.contains("Exact Subtitle Language")));
+        assert!(notes.iter().any(|n| n.contains("Local Audio Subtitle Sync Engine")));
+        assert!(notes.iter().any(|n| n.contains("Custom Subtitle Vault") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Optional Free API Keys") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Accurate Pre-Download Detection")));
+        assert!(notes.iter().any(|n| n.contains("Transparent Popups")));
+        assert!(notes.iter().any(|n| n.contains("One-Tap Download Shortcut")));
+        assert!(COMMUNITY_SHOUTOUTS.iter().any(|(name, msg)| *name == "@AleReb" && msg.contains("second contribution")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
             assert!(!lower.contains("plain english"), "should not mention plain english: {n}");

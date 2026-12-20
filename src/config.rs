@@ -682,6 +682,12 @@ struct ConfigFile {
     pub download_rate_limit: Option<String>,
     #[serde(default)]
     pub download_dir_override: Option<String>,
+    #[serde(default)]
+    pub wyzie_api_key: Option<String>,
+    #[serde(default)]
+    pub subdl_api_key: Option<String>,
+    #[serde(default)]
+    pub jimaku_api_key: Option<String>,
 }
 
 impl From<Config> for ConfigFile {
@@ -723,6 +729,9 @@ impl From<Config> for ConfigFile {
             download_concurrent_fragments: c.download_concurrent_fragments,
             download_rate_limit: c.download_rate_limit,
             download_dir_override: c.download_dir_override,
+            wyzie_api_key: c.wyzie_api_key,
+            subdl_api_key: c.subdl_api_key,
+            jimaku_api_key: c.jimaku_api_key,
         }
     }
 }
@@ -766,6 +775,9 @@ impl From<ConfigFile> for Config {
             download_concurrent_fragments: f.download_concurrent_fragments,
             download_rate_limit: f.download_rate_limit,
             download_dir_override: f.download_dir_override,
+            wyzie_api_key: f.wyzie_api_key,
+            subdl_api_key: f.subdl_api_key,
+            jimaku_api_key: f.jimaku_api_key,
         }
     }
 }
@@ -1277,6 +1289,15 @@ pub struct Config {
     /// Optional custom vault directory override (default ~/Movies/Solus)
     #[serde(default)]
     pub download_dir_override: Option<String>,
+    /// Optional free API key for Wyzie Subs aggregator (`SOLUS_WYZIE_KEY` overrides)
+    #[serde(default)]
+    pub wyzie_api_key: Option<String>,
+    /// Optional free API key for SubDL (`SOLUS_SUBDL_KEY` overrides)
+    #[serde(default)]
+    pub subdl_api_key: Option<String>,
+    /// Optional free API key for Jimaku.cc anime subtitle DB (`SOLUS_JIMAKU_KEY` overrides)
+    #[serde(default)]
+    pub jimaku_api_key: Option<String>,
 }
 
 fn default_download_fragments() -> u8 {
@@ -1319,6 +1340,144 @@ impl Default for Config {
             download_concurrent_fragments: default_download_fragments(),
             download_rate_limit: None,
             download_dir_override: None,
+            wyzie_api_key: None,
+            subdl_api_key: None,
+            jimaku_api_key: None,
+        }
+    }
+}
+
+/// Optional Tier-2 subtitle providers that require a free API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleApiProvider {
+    Wyzie,
+    SubDl,
+    Jimaku,
+}
+
+impl SubtitleApiProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wyzie => "Wyzie Subs",
+            Self::SubDl => "SubDL",
+            Self::Jimaku => "Jimaku.cc",
+        }
+    }
+
+    pub fn key_url(self) -> &'static str {
+        match self {
+            Self::Wyzie => "https://sub.wyzie.io/redeem",
+            Self::SubDl => "https://subdl.com/panel/api",
+            Self::Jimaku => "https://jimaku.cc/account",
+        }
+    }
+
+    pub fn env_var(self) -> &'static str {
+        match self {
+            Self::Wyzie => "SOLUS_WYZIE_KEY",
+            Self::SubDl => "SOLUS_SUBDL_KEY",
+            Self::Jimaku => "SOLUS_JIMAKU_KEY",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Wyzie => "Multi-source aggregator (OpenSubtitles, SubDL, SubSource & anime sources).",
+            Self::SubDl => "Broad multilingual catalog (~2,000 req/day free) — great for AR/ES/FR/TR/ID.",
+            Self::Jimaku => "Dedicated anime-only database indexed directly by AniList ID (great for old/niche anime).",
+        }
+    }
+}
+
+/// Mask an API key for display (e.g. `••••1234`).
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        "••••".to_string()
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("••••{tail}")
+    }
+}
+
+/// Resolved effective API keys for optional Tier-2 subtitle providers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubtitleProviderKeys {
+    pub wyzie: Option<String>,
+    pub subdl: Option<String>,
+    pub jimaku: Option<String>,
+}
+
+impl SubtitleProviderKeys {
+    pub fn has_any(&self) -> bool {
+        self.wyzie.is_some() || self.subdl.is_some() || self.jimaku.is_some()
+    }
+}
+
+fn clean_opt_key(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+impl Config {
+    pub fn is_subtitle_api_key_from_env(&self, provider: SubtitleApiProvider) -> bool {
+        clean_opt_key(std::env::var(provider.env_var()).ok().as_deref()).is_some()
+    }
+
+    pub fn stored_subtitle_api_key(&self, provider: SubtitleApiProvider) -> Option<String> {
+        match provider {
+            SubtitleApiProvider::Wyzie => clean_opt_key(self.wyzie_api_key.as_deref()),
+            SubtitleApiProvider::SubDl => clean_opt_key(self.subdl_api_key.as_deref()),
+            SubtitleApiProvider::Jimaku => clean_opt_key(self.jimaku_api_key.as_deref()),
+        }
+    }
+
+    pub fn effective_wyzie_api_key(&self) -> Option<String> {
+        clean_opt_key(std::env::var("SOLUS_WYZIE_KEY").ok().as_deref())
+            .or_else(|| clean_opt_key(self.wyzie_api_key.as_deref()))
+    }
+
+    pub fn effective_subdl_api_key(&self) -> Option<String> {
+        clean_opt_key(std::env::var("SOLUS_SUBDL_KEY").ok().as_deref())
+            .or_else(|| clean_opt_key(self.subdl_api_key.as_deref()))
+    }
+
+    pub fn effective_jimaku_api_key(&self) -> Option<String> {
+        clean_opt_key(std::env::var("SOLUS_JIMAKU_KEY").ok().as_deref())
+            .or_else(|| clean_opt_key(self.jimaku_api_key.as_deref()))
+    }
+
+    pub fn effective_subtitle_api_key(&self, provider: SubtitleApiProvider) -> Option<String> {
+        match provider {
+            SubtitleApiProvider::Wyzie => self.effective_wyzie_api_key(),
+            SubtitleApiProvider::SubDl => self.effective_subdl_api_key(),
+            SubtitleApiProvider::Jimaku => self.effective_jimaku_api_key(),
+        }
+    }
+
+    pub fn set_subtitle_api_key(&mut self, provider: SubtitleApiProvider, key: Option<String>) {
+        let cleaned = clean_opt_key(key.as_deref());
+        match provider {
+            SubtitleApiProvider::Wyzie => self.wyzie_api_key = cleaned,
+            SubtitleApiProvider::SubDl => self.subdl_api_key = cleaned,
+            SubtitleApiProvider::Jimaku => self.jimaku_api_key = cleaned,
+        }
+    }
+
+    pub fn subtitle_provider_keys(&self) -> SubtitleProviderKeys {
+        SubtitleProviderKeys {
+            wyzie: self.effective_wyzie_api_key(),
+            subdl: self.effective_subdl_api_key(),
+            jimaku: self.effective_jimaku_api_key(),
         }
     }
 }
@@ -1575,6 +1734,16 @@ impl Config {
         let content = toml::to_string_pretty(self)
             .map_err(|e| AppError::Config(format!("Failed to serialize config: {e}")))?;
         std::fs::write(&path, content)?;
+        #[cfg(unix)]
+        {
+            if self.wyzie_api_key.is_some()
+                || self.subdl_api_key.is_some()
+                || self.jimaku_api_key.is_some()
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
         Ok(())
     }
 }
@@ -2123,9 +2292,18 @@ mod tests {
             download_concurrent_fragments: 8,
             download_rate_limit: Some("10M".to_string()),
             download_dir_override: Some("/tmp/solus-vault".to_string()),
+            wyzie_api_key: Some("wyz_secret_1234".to_string()),
+            subdl_api_key: Some("sdl_key_5678".to_string()),
+            jimaku_api_key: Some("jmk_token_9012".to_string()),
         };
         let serialized   = toml::to_string_pretty(&original).unwrap();
         let deserialized: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(deserialized.wyzie_api_key.as_deref(), Some("wyz_secret_1234"));
+        assert_eq!(deserialized.subdl_api_key.as_deref(), Some("sdl_key_5678"));
+        assert_eq!(deserialized.jimaku_api_key.as_deref(), Some("jmk_token_9012"));
+        assert_eq!(mask_api_key("wyz_secret_1234"), "••••1234");
+        assert_eq!(mask_api_key("abc"), "••••");
+        assert!(!SubtitleProviderKeys::default().has_any());
         assert_eq!(deserialized.ui_mode,          UiMode::Savage);
         assert_eq!(deserialized.poster_size,      PosterSize::Large);
         assert_eq!(deserialized.home_rows,        HomeRows::Two);

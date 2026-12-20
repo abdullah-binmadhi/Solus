@@ -713,7 +713,7 @@ fn render_merge_conflicts_view(
             (false, false) => "Parity",
         };
         let title_cut: String = d.title.chars().take(28).collect();
-        let row_bg = if sel { HEADER_BG } else { CARD_BG };
+        let _row_bg = if sel { HEADER_BG } else { CARD_BG };
         lines.push(Line::from(vec![
             Span::styled(
                 format!("{marker}{:<30} ", title_cut),
@@ -825,7 +825,7 @@ fn render_archives_vault_view(
             } else {
                 ("[JSON]", CYAN)
             };
-            let bg = if sel { HEADER_BG } else { CARD_BG };
+            let _bg = if sel { HEADER_BG } else { CARD_BG };
             lines.push(Line::from(vec![
                 Span::styled(
                     if sel { " ▶ " } else { "   " },

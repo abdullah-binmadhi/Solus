@@ -74,7 +74,7 @@ const SHARED_SECTIONS: &[GuideSection] = &[
         entries: &[
             ShortcutEntry { key: "Q", desc: "Open Watch Queue & Saved Playlists Hub (create, reorder, import/export JSON)" },
             ShortcutEntry { key: "e / E", desc: "Queue current episode (`e`) or Batch Quick-Queue a range with bulk Sub/Dub (`E`)" },
-            ShortcutEntry { key: "Shift+D", desc: "Open 2-Step Offline Downloader (Scope, Resolution, MP4/MKV, Sub/Dub & Subs)" },
+            ShortcutEntry { key: "d / Shift+D", desc: "Open 2-Step Offline Downloader (`Ctrl+d`/`PgDn` jumps episodes on Detail)" },
         ],
     },
     GuideSection {

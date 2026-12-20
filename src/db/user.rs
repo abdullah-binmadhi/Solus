@@ -2720,6 +2720,140 @@ pub async fn compute_user_analytics(pool: &SqlitePool) -> Result<UserAnalytics> 
     })
 }
 
+// ─── Custom Subtitle Vault CRUD ──────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSubtitleEntry {
+    pub id: i64,
+    pub anime_id: i64,
+    pub episode: u32,
+    pub lang_code: String,
+    pub lang_name: String,
+    pub file_path: String,
+    pub auto_sync: bool,
+    pub added_at: i64,
+}
+
+pub async fn save_custom_subtitle(
+    pool: &SqlitePool,
+    anime_id: i64,
+    episode: u32,
+    lang_code: &str,
+    lang_name: &str,
+    file_path: &str,
+    auto_sync: bool,
+    added_at: i64,
+) -> Result<i64> {
+    let res = sqlx::query(
+        "INSERT INTO custom_subtitles (anime_id, episode, lang_code, lang_name, file_path, auto_sync, added_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(file_path) DO UPDATE SET
+            anime_id = excluded.anime_id,
+            episode = excluded.episode,
+            lang_code = excluded.lang_code,
+            lang_name = excluded.lang_name,
+            auto_sync = excluded.auto_sync,
+            added_at = excluded.added_at",
+    )
+    .bind(anime_id)
+    .bind(episode as i64)
+    .bind(lang_code)
+    .bind(lang_name)
+    .bind(file_path)
+    .bind(if auto_sync { 1i64 } else { 0i64 })
+    .bind(added_at)
+    .execute(pool)
+    .await?;
+    Ok(res.last_insert_rowid())
+}
+
+pub async fn list_custom_subtitles(
+    pool: &SqlitePool,
+    anime_id: i64,
+    episode: u32,
+) -> Vec<CustomSubtitleEntry> {
+    let rows = sqlx::query(
+        "SELECT id, anime_id, episode, lang_code, lang_name, file_path, auto_sync, added_at
+         FROM custom_subtitles
+         WHERE anime_id = ? AND episode = ?
+         ORDER BY added_at DESC, id DESC",
+    )
+    .bind(anime_id)
+    .bind(episode as i64)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    rows.into_iter()
+        .map(|r| CustomSubtitleEntry {
+            id: r.get("id"),
+            anime_id: r.get("anime_id"),
+            episode: r.get::<i64, _>("episode").max(0) as u32,
+            lang_code: r.get("lang_code"),
+            lang_name: r.get("lang_name"),
+            file_path: r.get("file_path"),
+            auto_sync: r.get::<i64, _>("auto_sync") != 0,
+            added_at: r.get("added_at"),
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
+pub async fn list_custom_subtitles_for_anime(
+    pool: &SqlitePool,
+    anime_id: i64,
+) -> Vec<CustomSubtitleEntry> {
+    let rows = sqlx::query(
+        "SELECT id, anime_id, episode, lang_code, lang_name, file_path, auto_sync, added_at
+         FROM custom_subtitles
+         WHERE anime_id = ?
+         ORDER BY episode ASC, added_at DESC",
+    )
+    .bind(anime_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    rows.into_iter()
+        .map(|r| CustomSubtitleEntry {
+            id: r.get("id"),
+            anime_id: r.get("anime_id"),
+            episode: r.get::<i64, _>("episode").max(0) as u32,
+            lang_code: r.get("lang_code"),
+            lang_name: r.get("lang_name"),
+            file_path: r.get("file_path"),
+            auto_sync: r.get::<i64, _>("auto_sync") != 0,
+            added_at: r.get("added_at"),
+        })
+        .collect()
+}
+
+pub async fn delete_custom_subtitle(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
+    let mut tx = pool.begin().await?;
+    let path: Option<String> =
+        sqlx::query_scalar("SELECT file_path FROM custom_subtitles WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM custom_subtitles WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let safe_to_unlink = if let Some(ref p) = path {
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM custom_subtitles WHERE file_path = ?")
+                .bind(p)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap_or(0);
+        remaining == 0
+    } else {
+        false
+    };
+    tx.commit().await?;
+    Ok(if safe_to_unlink { path } else { None })
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -3388,5 +3522,34 @@ mod tests {
             get_anime_provider_subtitle_delay_ms(&pool, "default", 171032, "animegg").await,
             Some(18_400)
         );
+    }
+
+    #[tokio::test]
+    async fn test_custom_subtitles_crud() {
+        let pool = setup().await;
+        let id = save_custom_subtitle(
+            &pool,
+            2034,
+            1,
+            "ara",
+            "Arabic",
+            "/tmp/vault/2034/ep001_ara.srt",
+            true,
+            1000,
+        )
+        .await
+        .unwrap();
+        let list = list_custom_subtitles(&pool, 2034, 1).await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[0].lang_code, "ara");
+        assert!(list[0].auto_sync);
+
+        let all = list_custom_subtitles_for_anime(&pool, 2034).await;
+        assert_eq!(all.len(), 1);
+
+        let deleted_path = delete_custom_subtitle(&pool, id).await.unwrap();
+        assert_eq!(deleted_path.as_deref(), Some("/tmp/vault/2034/ep001_ara.srt"));
+        assert!(list_custom_subtitles(&pool, 2034, 1).await.is_empty());
     }
 }

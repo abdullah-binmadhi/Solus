@@ -326,7 +326,7 @@ fn push_binary_row(
     roomy: bool,
     theme: &ThemePalette,
 ) {
-    let (badge, badge_fg, badge_bg) = if is_selected && installed {
+    let (badge, badge_fg, _badge_bg) = if is_selected && installed {
         (" ● ACTIVE ", Color::White, COLOR_OK)
     } else if is_selected && !installed {
         (" ! MISSING ", Color::White, COLOR_ERR)

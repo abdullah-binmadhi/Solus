@@ -118,6 +118,58 @@ pub fn decode_subtitle_bytes_for_lang(bytes: &[u8], lang_hint: Option<&str>) -> 
         return out;
     }
 
+    // Distinguish Western European CP1252/Latin-1 vs Cyrillic CP1251 for single-byte files.
+    // In Russian CP1251, Cyrillic words consist of consecutive >=0xC0 bytes; in Spanish/French/
+    // German/Portuguese CP1252, accented letters are mostly isolated inside ASCII words.
+    let explicit_cyrillic = lang_hint.is_some_and(|l| {
+        let low = l.to_ascii_lowercase();
+        low == "ru" || low == "rus" || low == "uk" || low == "ukr" || low == "bg" || low == "bul" || low == "sr" || low == "srp"
+    });
+    let explicit_latin = lang_hint.is_some_and(|l| {
+        let low = l.to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "en" | "eng" | "es" | "spa" | "fr" | "fra" | "fre" | "de" | "ger" | "deu"
+                | "pt" | "por" | "it" | "ita" | "nl" | "nld" | "sv" | "swe" | "da" | "dan"
+                | "no" | "nor" | "fi" | "fin" | "id" | "ind"
+        )
+    });
+    let use_cp1252 = if explicit_latin {
+        true
+    } else if explicit_cyrillic {
+        false
+    } else {
+        let mut total_hi = 0usize;
+        let mut adj_hi = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b >= 0xC0 {
+                total_hi += 1;
+                let prev_hi = i > 0 && bytes[i - 1] >= 0xC0;
+                let next_hi = i + 1 < bytes.len() && bytes[i + 1] >= 0xC0;
+                if prev_hi || next_hi {
+                    adj_hi += 1;
+                }
+            }
+        }
+        total_hi > 0 && (adj_hi * 100 / total_hi) < 40
+    };
+
+    if use_cp1252 {
+        const CP1252_80_9F: [char; 32] = [
+            '€', '\u{0081}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{008D}', 'Ž', '\u{008F}',
+            '\u{0090}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{009D}', 'ž', 'Ÿ',
+        ];
+        let mut out = String::with_capacity(bytes.len());
+        for &b in bytes {
+            if b < 0x80 || b >= 0xA0 {
+                out.push(b as char);
+            } else {
+                out.push(CP1252_80_9F[(b - 0x80) as usize]);
+            }
+        }
+        return out;
+    }
+
     // Single-byte Cyrillic CP1251 fallback
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
@@ -456,15 +508,15 @@ pub fn apply_subtitle_shift(content: &str, offset_seconds: f64, scale_factor: f6
         let trimmed = line.trim();
         if let Some(arrow_idx) = line.find(" --> ") {
             let start_str = line[..arrow_idx].trim();
-            let after_arrow = &line[arrow_idx + 5..];
-            let mut parts = after_arrow.split_whitespace();
+            let after_arrow_trimmed = line[arrow_idx + 5..].trim_start();
+            let mut parts = after_arrow_trimmed.split_whitespace();
 
             if let Some(end_str) = parts.next() {
-                let remainder = &after_arrow[end_str.len()..];
+                let remainder = &after_arrow_trimmed[end_str.len()..];
                 if let (Some(s), Some(e)) = (parse_timestamp(start_str), parse_timestamp(end_str)) {
                     let sep = if start_str.contains(',') || end_str.contains(',') { ',' } else { '.' };
                     let new_s = (s * scale_factor + offset_seconds).max(0.0);
-                    let new_e = (e * scale_factor + offset_seconds).max(0.0);
+                    let new_e = (e * scale_factor + offset_seconds).max(new_s + 0.05);
                     out.push_str(&format!(
                         "{} --> {}{}\n",
                         format_timestamp(new_s, sep),
@@ -481,7 +533,7 @@ pub fn apply_subtitle_shift(content: &str, offset_seconds: f64, scale_factor: f6
                 let end_str = parts[2].trim();
                 if let (Some(s), Some(e)) = (parse_timestamp(start_str), parse_timestamp(end_str)) {
                     let new_s = (s * scale_factor + offset_seconds).max(0.0);
-                    let new_e = (e * scale_factor + offset_seconds).max(0.0);
+                    let new_e = (e * scale_factor + offset_seconds).max(new_s + 0.05);
                     let new_start = format_ass_timestamp(new_s);
                     let new_end = format_ass_timestamp(new_e);
                     out.push_str(&format!(
@@ -2093,10 +2145,10 @@ pub fn apply_piecewise_subtitle_shifts(content: &str, cue_deltas: &[(f64, f64)])
         let trimmed = line.trim();
         if let Some(arrow_idx) = line.find(" --> ") {
             let start_str = line[..arrow_idx].trim();
-            let after_arrow = &line[arrow_idx + 5..];
-            let mut parts = after_arrow.split_whitespace();
+            let after_arrow_trimmed = line[arrow_idx + 5..].trim_start();
+            let mut parts = after_arrow_trimmed.split_whitespace();
             if let Some(end_str) = parts.next() {
-                let remainder = &after_arrow[end_str.len()..];
+                let remainder = &after_arrow_trimmed[end_str.len()..];
                 if let (Some(s), Some(e)) = (parse_timestamp(start_str), parse_timestamp(end_str)) {
                     let sep = if start_str.contains(',') || end_str.contains(',') { ',' } else { '.' };
                     let d = lookup_delta(s);
@@ -2388,11 +2440,577 @@ pub fn verify_language_script(content: &str, lang_code: &str) -> bool {
     }
 }
 
+/// Compute fraction of `cues` shifted by `delta` that overlap `ref_spans`
+/// by at least 22% of cue duration or 0.25s.
+fn measure_pair_overlap(ref_spans: &[(f64, f64)], cues: &[(f64, f64)], delta: f64) -> f64 {
+    if ref_spans.is_empty() || cues.is_empty() {
+        return 0.0;
+    }
+    let mut hits = 0usize;
+    for &(cs, ce) in cues {
+        let s = cs + delta;
+        let e = ce + delta;
+        let dur = (e - s).max(0.1);
+        let mut ov = 0.0_f64;
+        for &(rs, re) in ref_spans {
+            if re <= s {
+                continue;
+            }
+            if rs >= e {
+                // Only safe to break if ref_spans are sorted; check conservatively
+                continue;
+            }
+            ov += (e.min(re) - s.max(rs)).max(0.0);
+        }
+        if ov >= 0.25 || (ov / dur) >= 0.22 {
+            hits += 1;
+        }
+    }
+    hits as f64 / cues.len() as f64
+}
+
+/// Compute fraction of `cues` shifted by per-cue `deltas` that overlap `ref_spans`.
+fn measure_shifted_overlap(ref_spans: &[(f64, f64)], cues: &[(f64, f64)], deltas: &[f64]) -> f64 {
+    if ref_spans.is_empty() || cues.is_empty() || cues.len() != deltas.len() {
+        return 0.0;
+    }
+    let shifted: Vec<(f64, f64)> = cues
+        .iter()
+        .zip(deltas.iter())
+        .map(|(&(s, e), &d)| {
+            let ns = (s + d).max(0.0);
+            (ns, (e + d).max(ns + 0.05))
+        })
+        .collect();
+    measure_pair_overlap(ref_spans, &shifted, 0.0)
+}
+
+/// Validate that piecewise `alass-core` deltas represent coherent commercial/BD cuts
+/// rather than overfitting unrelated cues from a wrong episode.
+/// Returns `Some(distinct_cut_count)` if all deltas are within ±180s, form 2..=6 distinct
+/// 0.5s-binned clusters, span at least 0.40s between earliest and latest cut offset,
+/// have 1..=5 contiguous cut transitions (rejecting rapid oscillations), and each major run
+/// covers enough cues rather than 1-2 cue blips.
+fn cluster_piecewise_deltas(cue_deltas: &[f64]) -> Option<usize> {
+    if cue_deltas.len() < 4 || cue_deltas.iter().any(|d| !d.is_finite() || d.abs() > 180.0) {
+        return None;
+    }
+    let mut bins = std::collections::BTreeSet::new();
+    let mut min_d = f64::INFINITY;
+    let mut max_d = f64::NEG_INFINITY;
+    let mut runs: Vec<(i64, usize)> = Vec::new();
+    for &d in cue_deltas {
+        let bin = (d * 2.0).round() as i64;
+        bins.insert(bin);
+        if let Some(last) = runs.last_mut() {
+            if last.0 == bin {
+                last.1 += 1;
+            } else {
+                runs.push((bin, 1));
+            }
+        } else {
+            runs.push((bin, 1));
+        }
+        if d < min_d {
+            min_d = d;
+        }
+        if d > max_d {
+            max_d = d;
+        }
+    }
+    let distinct = bins.len();
+    let transitions = runs.len().saturating_sub(1);
+    let min_run_cues = if cue_deltas.len() >= 20 { 4 } else { 2 };
+    let significant_runs = runs.iter().filter(|(_, len)| *len >= min_run_cues).count();
+    if (2..=6).contains(&distinct)
+        && (max_d - min_d) >= 0.40
+        && (1..=6).contains(&transitions)
+        && significant_runs >= 2
+    {
+        Some(distinct)
+    } else {
+        None
+    }
+}
+
+/// Outcome of aligning a subtitle file directly against a downloaded local video file.
+#[derive(Debug, Clone)]
+pub struct LocalVideoSyncOutcome {
+    pub synced_text:      String,
+    pub applied:          bool,
+    pub untouched_native: bool,
+    pub piecewise_cuts:   usize,
+    pub offset_seconds:   f64,
+    pub overlap_ratio:    f64,
+    pub reason:           String,
+}
+
+/// Decode the entire local video's audio track in a single fast ffmpeg pass (16 kHz mono s16le)
+/// and run pure-Rust `earshot` WebRTC VAD to obtain full-episode speech spans + modulation envelopes.
+pub async fn extract_full_local_audio_vad(
+    video_path: &std::path::Path,
+    target_lang: Option<&str>,
+) -> Result<(Vec<(f64, f64)>, Vec<f32>, Vec<f32>), String> {
+    let ffmpeg_cmd = crate::services::downloader::find_ffmpeg_bin();
+    let mut map_attempts: Vec<Option<String>> = Vec::new();
+    if let Some(lang) = target_lang.filter(|l| !l.trim().is_empty()) {
+        map_attempts.push(Some(format!("0:a:m:language:{lang}")));
+    }
+    map_attempts.push(Some("0:a:0?".to_string()));
+    map_attempts.push(None);
+
+    let mut last_err = String::from("ffmpeg local audio VAD extraction failed");
+    for map_spec in &map_attempts {
+        let Ok(_permit) = subsync_ffmpeg_semaphore().acquire().await else {
+            return Err("SubSync ffmpeg semaphore closed".to_string());
+        };
+        let mut cmd = tokio::process::Command::new(&ffmpeg_cmd);
+        cmd.kill_on_drop(true);
+        cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-i"])
+            .arg(video_path);
+        if let Some(ref m) = map_spec {
+            cmd.args(["-map", m]);
+        }
+        cmd.args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-af",
+            "highpass=f=80,lowpass=f=4500",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]);
+        let out = match tokio::time::timeout(Duration::from_secs(25), cmd.output()).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                last_err = format!("ffmpeg launch failed: {e}");
+                break;
+            }
+            Err(_) => {
+                last_err = "Local audio VAD decode timed out after 25s".to_string();
+                continue;
+            }
+        };
+        if !out.status.success() && map_spec.is_some() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.trim().is_empty() {
+                last_err = stderr.lines().last().unwrap_or("No audio stream found").trim().to_string();
+            }
+            continue;
+        }
+        let (spans, env, fine) = pcm_s16le_16k_to_earshot_spans_env_and_fine(&out.stdout, 0.0);
+        if !spans.is_empty() || !env.is_empty() {
+            return Ok((spans, env, fine));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.trim().is_empty() {
+            last_err = stderr.lines().last().unwrap_or("No audio stream decoded").trim().to_string();
+        }
+    }
+    Err(last_err)
+}
+
+/// Pure, deterministic full-episode subtitle alignment against extracted local VAD spans
+/// (and an optional `StreamNative` reference subtitle).
+///
+/// Order of trust:
+/// 1. Native Identity Guard: if `is_native` and 0ms already matches local audio, leave untouched.
+/// 2. Tier A (Reference Subtitle): if `ref_sub_text` itself is 0ms-locked to local audio,
+///    align target subtitle via global + piecewise `alass-core` against reference (music-immune),
+///    then verify against local VAD.
+/// 3. Tier B (Full-Episode Audio VAD): align target subtitle directly against full-episode
+///    VAD spans via `alass-core` (global + framerate drift + piecewise cuts) + 20ms polish.
+pub fn align_subtitle_text_against_spans(
+    raw_sub_text: &str,
+    vad_spans: &[(f64, f64)],
+    env_10hz: &[f32],
+    fine_env_50hz: &[f32],
+    ref_sub_text: Option<&str>,
+    is_native: bool,
+) -> LocalVideoSyncOutcome {
+    let sub_cues = parse_subtitle_intervals(raw_sub_text);
+    if sub_cues.len() < 4 {
+        return LocalVideoSyncOutcome {
+            synced_text: raw_sub_text.to_string(),
+            applied: false,
+            untouched_native: false,
+            piecewise_cuts: 0,
+            offset_seconds: 0.0,
+            overlap_ratio: 0.0,
+            reason: "Too few dialogue cues in subtitle file".to_string(),
+        };
+    }
+    if vad_spans.is_empty() {
+        return LocalVideoSyncOutcome {
+            synced_text: raw_sub_text.to_string(),
+            applied: false,
+            untouched_native: false,
+            piecewise_cuts: 0,
+            offset_seconds: 0.0,
+            overlap_ratio: 0.0,
+            reason: "No speech spans available from local audio".to_string(),
+        };
+    }
+
+    // 1. Native Identity Guard: leave already-synced 0ms native tracks completely untouched!
+    let zero_ov = measure_pair_overlap(vad_spans, &sub_cues, 0.0);
+    let (nosplit_d, _) = align_cues_with_alass_nosplit(vad_spans, &sub_cues);
+    if is_native && zero_ov >= 0.45 && nosplit_d.abs() <= 0.15 {
+        return LocalVideoSyncOutcome {
+            synced_text: raw_sub_text.to_string(),
+            applied: true,
+            untouched_native: true,
+            piecewise_cuts: 0,
+            offset_seconds: 0.0,
+            overlap_ratio: zero_ov,
+            reason: format!("Native 0ms verified ({:.0}% match)", zero_ov * 100.0),
+        };
+    }
+
+    // 2. Tier A: Reference subtitle anchor (ONLY if the ref itself is 0ms-locked to this video!)
+    if let Some(ref_txt) = ref_sub_text {
+        let ref_cues = parse_subtitle_intervals(ref_txt);
+        if ref_cues.len() >= 4 {
+            let ref_zero_ov = measure_pair_overlap(vad_spans, &ref_cues, 0.0);
+            let (ref_drift, _) = align_cues_with_alass_nosplit(vad_spans, &ref_cues);
+            if ref_zero_ov >= 0.45 && ref_drift.abs() <= 0.20 {
+                let global_ref = verify_and_align_sub_to_ref_cues(&ref_cues, &sub_cues);
+                let global_ref_ov = if global_ref.applied {
+                    let scaled: Vec<(f64, f64)> = sub_cues
+                        .iter()
+                        .map(|&(s, e)| {
+                            (
+                                (s * global_ref.scale_factor + global_ref.offset_seconds).max(0.0),
+                                (e * global_ref.scale_factor + global_ref.offset_seconds).max(0.05),
+                            )
+                        })
+                        .collect();
+                    measure_pair_overlap(&ref_cues, &scaled, 0.0)
+                } else {
+                    0.0
+                };
+
+                let (pw_deltas, _) = align_cues_with_alass_split(&ref_cues, &sub_cues, 7.0);
+                let pw_cuts = if pw_deltas.len() == sub_cues.len() {
+                    cluster_piecewise_deltas(&pw_deltas)
+                } else {
+                    None
+                };
+                let pw_ref_ov = if pw_cuts.is_some() {
+                    measure_shifted_overlap(&ref_cues, &sub_cues, &pw_deltas)
+                } else {
+                    0.0
+                };
+
+                let use_piecewise = pw_cuts.is_some()
+                    && ((global_ref.applied && pw_ref_ov >= global_ref_ov + 0.06 && pw_ref_ov >= 0.50)
+                        || (!global_ref.applied && pw_ref_ov >= 0.52));
+
+                if use_piecewise {
+                    let cuts = pw_cuts.unwrap_or(2);
+                    let pairs: Vec<(f64, f64)> = sub_cues
+                        .iter()
+                        .zip(pw_deltas.iter())
+                        .map(|(&(s, _), &d)| (s, d))
+                        .collect();
+                    let shifted_text = apply_piecewise_subtitle_shifts(raw_sub_text, &pairs);
+                    let post_vad_ov = measure_shifted_overlap(vad_spans, &sub_cues, &pw_deltas);
+                    if post_vad_ov >= 0.38 && is_valid_subtitle_content(&shifted_text) {
+                        return LocalVideoSyncOutcome {
+                            synced_text: shifted_text,
+                            applied: true,
+                            untouched_native: false,
+                            piecewise_cuts: cuts,
+                            offset_seconds: 0.0,
+                            overlap_ratio: post_vad_ov,
+                            reason: format!(
+                                "Tier-A Ref piecewise ({cuts} cuts, {:.0}% VAD)",
+                                post_vad_ov * 100.0
+                            ),
+                        };
+                    }
+                } else if global_ref.applied {
+                    let shifted_text = if global_ref.offset_seconds.abs() >= 0.015
+                        || (global_ref.scale_factor - 1.0).abs() > 1e-4
+                    {
+                        apply_subtitle_shift(
+                            raw_sub_text,
+                            global_ref.offset_seconds,
+                            global_ref.scale_factor,
+                        )
+                    } else {
+                        raw_sub_text.to_string()
+                    };
+                    let scaled_cues: Vec<(f64, f64)> = sub_cues
+                        .iter()
+                        .map(|&(s, e)| {
+                            (
+                                (s * global_ref.scale_factor + global_ref.offset_seconds).max(0.0),
+                                (e * global_ref.scale_factor + global_ref.offset_seconds).max(0.05),
+                            )
+                        })
+                        .collect();
+                    let post_vad_ov = measure_pair_overlap(vad_spans, &scaled_cues, 0.0);
+                    if post_vad_ov >= 0.38 && is_valid_subtitle_content(&shifted_text) {
+                        return LocalVideoSyncOutcome {
+                            synced_text: shifted_text,
+                            applied: true,
+                            untouched_native: false,
+                            piecewise_cuts: 0,
+                            offset_seconds: global_ref.offset_seconds,
+                            overlap_ratio: post_vad_ov,
+                            reason: format!(
+                                "Tier-A Ref ({:+.2}s, {:.0}% VAD)",
+                                global_ref.offset_seconds,
+                                post_vad_ov * 100.0
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Tier B: Full-Episode Local Audio VAD + alass-core Global, Drift & Piecewise + 20ms polish
+    let win_fines: Vec<(f64, Vec<f32>)> = if fine_env_50hz.is_empty() {
+        Vec::new()
+    } else {
+        vec![(0.0, fine_env_50hz.to_vec())]
+    };
+    let env_refs: Vec<(f64, &[f32])> = if env_10hz.is_empty() {
+        Vec::new()
+    } else {
+        vec![(0.0, env_10hz)]
+    };
+
+    // Candidate 1: Global offset + 20ms speech-onset polish
+    let mut best_global_off = if nosplit_d.abs() <= 180.0 {
+        refine_offset_acoustic_20ms(&win_fines, &sub_cues, nosplit_d)
+    } else {
+        0.0
+    };
+    let mut best_global_scale = 1.0_f64;
+    let mut best_global_ov = if nosplit_d.abs() <= 180.0 {
+        measure_pair_overlap(vad_spans, &sub_cues, best_global_off)
+    } else {
+        0.0
+    };
+
+    // Candidate 2: PAL/NTSC framerate drift (only when global 1.0 overlap is weak).
+    // Re-align scaled cues directly via nosplit DP so full-episode 23.976<->25fps (~60s drift)
+    // finds the exact optimal offset without mutating the search base mid-loop.
+    if best_global_ov < 0.55 {
+        for &scale in &[23.976 / 25.0, 25.0 / 23.976, 24.0 / 23.976, 23.976 / 24.0] {
+            let prescaled: Vec<(f64, f64)> = sub_cues
+                .iter()
+                .map(|&(s, e)| {
+                    let ns = (s * scale).max(0.0);
+                    (ns, (e * scale).max(ns + 0.05))
+                })
+                .collect();
+            let (cand_off_raw, _) = align_cues_with_alass_nosplit(vad_spans, &prescaled);
+            if !cand_off_raw.is_finite() || cand_off_raw.abs() > 180.0 {
+                continue;
+            }
+            let cand_off = if !win_fines.is_empty() {
+                refine_offset_acoustic_20ms(&win_fines, &prescaled, cand_off_raw)
+            } else {
+                cand_off_raw
+            };
+            let ov = measure_pair_overlap(vad_spans, &prescaled, cand_off);
+            if ov > best_global_ov + 0.08 {
+                best_global_ov = ov;
+                best_global_off = (cand_off * 100.0).round() / 100.0;
+                best_global_scale = (scale * 100000.0).round() / 100000.0;
+            }
+        }
+    }
+
+    // Candidate 3: Piecewise cut alignment (handles TV-vs-BD / eyecatch / commercial breaks)
+    let (mut pw_deltas, _) = align_cues_with_alass_split(vad_spans, &sub_cues, 7.0);
+    let pw_cuts = if pw_deltas.len() == sub_cues.len() {
+        cluster_piecewise_deltas(&pw_deltas)
+    } else {
+        None
+    };
+    let pw_ov = if pw_cuts.is_some() {
+        // Snapshot original cluster keys BEFORE refining in-place so refining Cluster A
+        // across a 0.5s bin boundary never contaminates Cluster B's cue group!
+        let orig_keys: Vec<i64> = pw_deltas.iter().map(|d| (d * 2.0).round() as i64).collect();
+        let mut refined_clusters: std::collections::HashMap<i64, f64> =
+            std::collections::HashMap::new();
+        for idx in 0..sub_cues.len() {
+            let key = orig_keys[idx];
+            if let Some(&cached) = refined_clusters.get(&key) {
+                pw_deltas[idx] = cached;
+            } else {
+                let cluster_cues: Vec<(f64, f64)> = sub_cues
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| orig_keys[j] == key)
+                    .map(|(_, &c)| c)
+                    .collect();
+                // Refine coarse `alass::align` speed-optimized cluster delta to exact 10ms via nosplit DP
+                let mut base = pw_deltas[idx];
+                if cluster_cues.len() >= 2 {
+                    let (exact_d, _) = align_cues_with_alass_nosplit(vad_spans, &cluster_cues);
+                    if (exact_d - base).abs() <= 1.0 {
+                        base = exact_d;
+                    }
+                }
+                let refined = if !win_fines.is_empty() {
+                    refine_offset_acoustic_20ms(&win_fines, &cluster_cues, base)
+                } else {
+                    base
+                };
+                refined_clusters.insert(key, refined);
+                pw_deltas[idx] = refined;
+            }
+        }
+        measure_shifted_overlap(vad_spans, &sub_cues, &pw_deltas)
+    } else {
+        0.0
+    };
+
+    let use_piecewise = pw_cuts.is_some()
+        && ((pw_ov >= best_global_ov + 0.05 && pw_ov >= 0.46)
+            || (best_global_ov < 0.42 && pw_ov >= 0.48));
+
+    if use_piecewise {
+        let cuts = pw_cuts.unwrap_or(2);
+        let shifted_cues: Vec<(f64, f64)> = sub_cues
+            .iter()
+            .zip(pw_deltas.iter())
+            .map(|(&(s, e), &d)| {
+                let ns = (s + d).max(0.0);
+                (ns, (e + d).max(ns + 0.05))
+            })
+            .collect();
+        let fit_ok = if env_refs.is_empty() {
+            true
+        } else {
+            evaluate_structural_fit(&env_refs, &shifted_cues, 0.0).passes() || pw_ov >= 0.60
+        };
+        if pw_ov >= 0.40 && fit_ok {
+            let pairs: Vec<(f64, f64)> = sub_cues
+                .iter()
+                .zip(pw_deltas.iter())
+                .map(|(&(s, _), &d)| (s, d))
+                .collect();
+            let shifted_text = apply_piecewise_subtitle_shifts(raw_sub_text, &pairs);
+            if is_valid_subtitle_content(&shifted_text) {
+                return LocalVideoSyncOutcome {
+                    synced_text: shifted_text,
+                    applied: true,
+                    untouched_native: false,
+                    piecewise_cuts: cuts,
+                    offset_seconds: 0.0,
+                    overlap_ratio: pw_ov,
+                    reason: format!("Tier-B VAD piecewise ({cuts} cuts, {:.0}% match)", pw_ov * 100.0),
+                };
+            }
+        }
+    }
+
+    let global_scaled: Vec<(f64, f64)> = sub_cues
+        .iter()
+        .map(|&(s, e)| {
+            let ns = (s * best_global_scale + best_global_off).max(0.0);
+            (ns, (e * best_global_scale + best_global_off).max(ns + 0.05))
+        })
+        .collect();
+    let global_stat_ok = {
+        let check_input: Vec<(f64, f64)> = if (best_global_scale - 1.0).abs() > 1e-4 {
+            sub_cues
+                .iter()
+                .map(|&(s, e)| {
+                    let ns = (s * best_global_scale).max(0.0);
+                    (ns, (e * best_global_scale).max(ns + 0.05))
+                })
+                .collect()
+        } else {
+            sub_cues.clone()
+        };
+        let check = verify_and_align_sub_to_ref_cues(vad_spans, &check_input);
+        !check.mismatched_episode || (check.z_score >= 3.2 && check.prominence >= 1.20 && best_global_ov >= 0.50)
+    };
+    let global_fit_ok = if env_refs.is_empty() {
+        global_stat_ok
+    } else {
+        (evaluate_structural_fit(&env_refs, &global_scaled, 0.0).passes() || best_global_ov >= 0.50)
+            && global_stat_ok
+    };
+    if best_global_ov >= 0.40 && global_fit_ok {
+        let shifted_text = if best_global_off.abs() >= 0.015 || (best_global_scale - 1.0).abs() > 1e-4 {
+            apply_subtitle_shift(raw_sub_text, best_global_off, best_global_scale)
+        } else {
+            raw_sub_text.to_string()
+        };
+        if is_valid_subtitle_content(&shifted_text) {
+            return LocalVideoSyncOutcome {
+                synced_text: shifted_text,
+                applied: true,
+                untouched_native: false,
+                piecewise_cuts: 0,
+                offset_seconds: best_global_off,
+                overlap_ratio: best_global_ov,
+                reason: format!(
+                    "Tier-B VAD ({best_global_off:+.2}s, {:.0}% match)",
+                    best_global_ov * 100.0
+                ),
+            };
+        }
+    }
+
+    LocalVideoSyncOutcome {
+        synced_text: raw_sub_text.to_string(),
+        applied: false,
+        untouched_native: false,
+        piecewise_cuts: 0,
+        offset_seconds: 0.0,
+        overlap_ratio: best_global_ov.max(pw_ov),
+        reason: format!(
+            "Subtitle failed local sync identity gate (overlap {:.0}%)",
+            best_global_ov.max(pw_ov) * 100.0
+        ),
+    }
+}
+
+/// Async offline-downloader entrypoint: decodes the downloaded local video's audio once
+/// and aligns `raw_sub_text` deterministically to it.
+pub async fn align_subtitle_text_to_local_video(
+    video_path: &std::path::Path,
+    raw_sub_text: &str,
+    ref_sub_text: Option<&str>,
+    is_native: bool,
+    audio_lang: Option<&str>,
+) -> LocalVideoSyncOutcome {
+    match extract_full_local_audio_vad(video_path, audio_lang).await {
+        Ok((spans, env, fine)) => {
+            align_subtitle_text_against_spans(raw_sub_text, &spans, &env, &fine, ref_sub_text, is_native)
+        }
+        Err(err) => LocalVideoSyncOutcome {
+            synced_text: raw_sub_text.to_string(),
+            applied: false,
+            untouched_native: false,
+            piecewise_cuts: 0,
+            offset_seconds: 0.0,
+            overlap_ratio: 0.0,
+            reason: err,
+        },
+    }
+}
+
 /// Core 3-Gate Verified Subtitle Truth Detector (pure in-memory core for unit testing + runtime).
 /// Verifies an external subtitle text against the verified `0ms` stream anchor:
 /// 1. Valid subtitle payload & `>= 10` dialogue cues
 /// 2. Script authenticity matches claimed language (`verify_language_script`)
-/// 3. `< 20ms` statistical Sync-Proof against `anchor_cues` (`verify_and_align_sub_to_ref_cues`)
+/// 3. `< 20ms` statistical Sync-Proof against `anchor_cues` (global or piecewise `alass-core` cuts)
 /// Returns `Some((synced_text, sync_result))` if ALL 3 gates pass, or `None` to drop the track.
 pub fn verify_and_align_external_candidate_text(
     raw_text: &str,
@@ -2410,19 +3028,73 @@ pub fn verify_and_align_external_candidate_text(
         return None;
     }
     let sync = verify_and_align_sub_to_ref_cues(anchor_cues, &cand_cues);
-    if !sync.applied || sync.mismatched_episode {
-        return None;
-    }
-    let shifted = if sync.offset_seconds.abs() >= 0.015 || (sync.scale_factor - 1.0).abs() > 1e-4 {
-        apply_subtitle_shift(raw_text, sync.offset_seconds, sync.scale_factor)
+    let global_ov = if sync.applied && !sync.mismatched_episode {
+        let scaled: Vec<(f64, f64)> = cand_cues
+            .iter()
+            .map(|&(s, e)| {
+                (
+                    (s * sync.scale_factor + sync.offset_seconds).max(0.0),
+                    (e * sync.scale_factor + sync.offset_seconds).max(0.05),
+                )
+            })
+            .collect();
+        measure_pair_overlap(anchor_cues, &scaled, 0.0)
     } else {
-        raw_text.to_string()
+        0.0
     };
+
+    let (pw_deltas, _) = align_cues_with_alass_split(anchor_cues, &cand_cues, 7.0);
+    let pw_cuts = if pw_deltas.len() == cand_cues.len() {
+        cluster_piecewise_deltas(&pw_deltas)
+    } else {
+        None
+    };
+    let pw_ov = if pw_cuts.is_some() {
+        measure_shifted_overlap(anchor_cues, &cand_cues, &pw_deltas)
+    } else {
+        0.0
+    };
+
+    let use_piecewise = pw_cuts.is_some()
+        && ((sync.applied && !sync.mismatched_episode && pw_ov >= global_ov + 0.08 && pw_ov >= 0.50)
+            || ((!sync.applied || sync.mismatched_episode) && pw_ov >= 0.62));
+
+    let (shifted, out_sync) = if use_piecewise {
+        let cuts = pw_cuts.unwrap_or(2);
+        let pairs: Vec<(f64, f64)> = cand_cues
+            .iter()
+            .zip(pw_deltas.iter())
+            .map(|(&(s, _), &d)| (s, d))
+            .collect();
+        let text = apply_piecewise_subtitle_shifts(raw_text, &pairs);
+        let res = SpeechVadSyncResult {
+            offset_seconds: 0.0,
+            scale_factor: 1.0,
+            confidence_pct: ((pw_ov * 95.0).round() as u8).clamp(72, 99),
+            z_score: sync.z_score.max(4.0),
+            prominence: sync.prominence.max(1.3),
+            applied: true,
+            did_rewrite_file: false,
+            mismatched_episode: false,
+            reason: format!("Tier-0 Native Ref piecewise ({cuts} cuts, {:.0}% match)", pw_ov * 100.0),
+        };
+        (text, res)
+    } else if sync.applied && !sync.mismatched_episode {
+        let text = if sync.offset_seconds.abs() >= 0.015 || (sync.scale_factor - 1.0).abs() > 1e-4 {
+            apply_subtitle_shift(raw_text, sync.offset_seconds, sync.scale_factor)
+        } else {
+            raw_text.to_string()
+        };
+        (text, sync)
+    } else {
+        return None;
+    };
+
     let styled = crate::services::substyler::apply_signage_collision_avoidance(&shifted);
     if !is_valid_subtitle_content(&styled) {
         return None;
     }
-    Some((styled, sync))
+    Some((styled, out_sync))
 }
 
 /// Instant non-blocking preparation of `StreamNative` subtitles for progressive first-provider
@@ -2471,7 +3143,7 @@ pub async fn verify_and_prebake_subtitles(
 
     let mut anchor_url_and_text: Option<(String, String, Vec<(f64, f64)>)> = None;
     if let Some(ref anch) = anchor_opt {
-        if let Ok(text) = download_subtitle_text_smart_for_lang(client, &anch.url, 2, Some(&anch.code)).await {
+        if let Ok(text) = download_subtitle_text_smart_for_lang_and_ep(client, &anch.url, 4, Some(&anch.code), Some(episode)).await {
             let cues = parse_subtitle_intervals(&text);
             if cues.len() >= 8 {
                 anchor_url_and_text = Some((anch.url.clone(), text, cues));
@@ -2511,10 +3183,10 @@ pub async fn verify_and_prebake_subtitles(
                         if a_url == url {
                             Some(a_txt.clone())
                         } else {
-                            download_subtitle_text_smart_for_lang(&client, url, 2, Some(iso)).await.ok()
+                            download_subtitle_text_smart_for_lang_and_ep(&client, url, 4, Some(iso), Some(episode)).await.ok()
                         }
                     } else {
-                        download_subtitle_text_smart_for_lang(&client, url, 2, Some(iso)).await.ok()
+                        download_subtitle_text_smart_for_lang_and_ep(&client, url, 4, Some(iso), Some(episode)).await.ok()
                     };
 
                     if let Some(raw_text) = text_opt {
@@ -2546,7 +3218,7 @@ pub async fn verify_and_prebake_subtitles(
             };
 
             for url in &urls {
-                let Ok(raw_text) = download_subtitle_text_smart_for_lang(&client, url, 2, Some(iso)).await else {
+                let Ok(raw_text) = download_subtitle_text_smart_for_lang_and_ep(&client, url, 4, Some(iso), Some(episode)).await else {
                     continue;
                 };
                 if let Some((baked_text, sync)) = verify_and_align_external_candidate_text(&raw_text, iso, anchor_cues) {
@@ -2578,7 +3250,7 @@ pub async fn verify_and_prebake_subtitles(
     use futures_util::stream::{FuturesUnordered, StreamExt};
     let mut pool: FuturesUnordered<_> = futs.collect();
     let mut verified: Vec<SubtitleOption> = Vec::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(6500);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(8000);
     loop {
         match tokio::time::timeout_at(deadline, pool.next()).await {
             Ok(Some(Some(opt))) => verified.push(opt),
@@ -3389,7 +4061,153 @@ fn smart_sub_referer(url: &str) -> Option<&'static str> {
     }
 }
 
-/// Download and decode a subtitle URL (handling GZIP `.gz`, UTF-16, CP1256 Arabic, CP1251 Cyrillic,
+/// Maximum decompressed subtitle size (16 MiB) to guard against ZIP/GZIP bombs.
+const MAX_DECOMPRESSED_SUB_BYTES: usize = 16 * 1024 * 1024;
+
+/// Extract the best subtitle file (`.ass`/`.ssa`/`.srt`/`.vtt`) from a ZIP archive in memory.
+/// Reads the Central Directory so archives written with streaming data descriptors (like SubDL)
+/// decompress reliably using `flate2::read::DeflateDecoder`.
+pub fn extract_best_subtitle_from_zip(bytes: &[u8]) -> Option<Vec<u8>> {
+    extract_best_subtitle_from_zip_for_ep(bytes, None)
+}
+
+/// Episode-aware ZIP subtitle extractor: prefers entries matching `target_episode` (when provided)
+/// while skipping macOS `__MACOSX/._*` metadata, encrypted entries, and capping decompression at 16 MiB.
+pub fn extract_best_subtitle_from_zip_for_ep(
+    bytes: &[u8],
+    target_episode: Option<u32>,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if bytes.len() < 22 || !bytes.starts_with(b"PK") {
+        return None;
+    }
+    let read_u16 = |off: usize| -> Option<u16> {
+        bytes.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        bytes
+            .get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // Locate End of Central Directory (PK\x05\x06) validating exact comment length.
+    let min_pos = bytes.len().saturating_sub(65_557);
+    let eocd = (min_pos..=bytes.len() - 22).rev().find(|&i| {
+        &bytes[i..i + 4] == b"PK\x05\x06"
+            && read_u16(i + 20)
+                .is_some_and(|clen| i + 22 + clen as usize == bytes.len())
+    })?;
+
+    let cd_entries = read_u16(eocd + 10)? as usize;
+    let cd_offset = read_u32(eocd + 16)? as usize;
+
+    let mut pos = cd_offset;
+    // (ep_match_rank, fmt_rank, uncomp_size, method, data_off, comp_size)
+    let mut best: Option<(u8, u8, usize, u16, usize, usize)> = None;
+
+    for _ in 0..cd_entries {
+        if pos + 46 > bytes.len() || &bytes[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let flags = read_u16(pos + 8)?;
+        let method = read_u16(pos + 10)?;
+        let comp_size = read_u32(pos + 20)? as usize;
+        let uncomp_size = read_u32(pos + 24)? as usize;
+        let name_len = read_u16(pos + 28)? as usize;
+        let extra_len = read_u16(pos + 30)? as usize;
+        let comment_len = read_u16(pos + 32)? as usize;
+        let local_off = read_u32(pos + 42)? as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start.checked_add(name_len)?;
+        if name_end > bytes.len() {
+            break;
+        }
+        let raw_name = String::from_utf8_lossy(&bytes[name_start..name_end]);
+        let fname = raw_name.replace('\\', "/").to_ascii_lowercase();
+        pos = name_end
+            .checked_add(extra_len)?
+            .checked_add(comment_len)?;
+
+        // Skip directories, encrypted entries, macOS resource-fork metadata, and oversized entries.
+        let basename = fname.rsplit('/').next().unwrap_or(&fname);
+        if fname.ends_with('/')
+            || (flags & 1) != 0
+            || (method != 0 && method != 8)
+            || fname.starts_with("__macosx/")
+            || fname.contains("/__macosx/")
+            || basename.starts_with("._")
+            || uncomp_size > MAX_DECOMPRESSED_SUB_BYTES
+        {
+            continue;
+        }
+        let fmt_rank = if fname.ends_with(".srt") {
+            3u8
+        } else if fname.ends_with(".vtt") {
+            3
+        } else if fname.ends_with(".ass") {
+            2
+        } else if fname.ends_with(".ssa") {
+            1
+        } else {
+            continue;
+        };
+        let ep_match_rank = match target_episode {
+            Some(ep) => match extract_episode_number_from_filename(basename) {
+                Some(parsed) if parsed == ep => 2u8,
+                None => 1u8,
+                Some(_) => 0u8,
+            },
+            None => 1u8,
+        };
+
+        // Parse local file header to find actual compressed payload start.
+        if local_off + 30 > bytes.len() || &bytes[local_off..local_off + 4] != b"PK\x03\x04" {
+            continue;
+        }
+        let l_name_len = read_u16(local_off + 26)? as usize;
+        let l_extra_len = read_u16(local_off + 28)? as usize;
+        let data_off = local_off
+            .checked_add(30)?
+            .checked_add(l_name_len)?
+            .checked_add(l_extra_len)?;
+        if data_off.checked_add(comp_size)? > bytes.len() {
+            continue;
+        }
+
+        let cand_key = (ep_match_rank, fmt_rank, uncomp_size);
+        let replace = match best {
+            None => true,
+            Some((b_ep, b_fmt, b_size, _, _, _)) => cand_key > (b_ep, b_fmt, b_size),
+        };
+        if replace {
+            best = Some((ep_match_rank, fmt_rank, uncomp_size, method, data_off, comp_size));
+        }
+    }
+
+    let (_, _, _, method, data_off, comp_size) = best?;
+    let slice = &bytes[data_off..data_off + comp_size];
+    match method {
+        0 => {
+            if slice.len() > MAX_DECOMPRESSED_SUB_BYTES {
+                return None;
+            }
+            Some(slice.to_vec())
+        }
+        8 => {
+            let mut dec = flate2::read::DeflateDecoder::new(slice)
+                .take((MAX_DECOMPRESSED_SUB_BYTES + 1) as u64);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).ok()?;
+            if out.len() > MAX_DECOMPRESSED_SUB_BYTES {
+                return None;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Download and decode a subtitle URL (handling GZIP `.gz`, ZIP `.zip`, UTF-16, CP1256 Arabic, CP1251 Cyrillic,
 /// Referer/Origin rotation, and HTML error rejection).
 pub async fn download_subtitle_text_smart(client: &reqwest::Client, url: &str, timeout_secs: u64) -> Result<String, String> {
     download_subtitle_text_smart_for_lang(client, url, timeout_secs, None).await
@@ -3402,6 +4220,18 @@ pub async fn download_subtitle_text_smart_for_lang(
     url: &str,
     timeout_secs: u64,
     lang_hint: Option<&str>,
+) -> Result<String, String> {
+    download_subtitle_text_smart_for_lang_and_ep(client, url, timeout_secs, lang_hint, None).await
+}
+
+/// Episode-aware variant of `download_subtitle_text_smart_for_lang` so multi-episode
+/// ZIP archives (e.g. SubDL season packs) extract the entry matching `target_episode`.
+pub async fn download_subtitle_text_smart_for_lang_and_ep(
+    client: &reqwest::Client,
+    url: &str,
+    timeout_secs: u64,
+    lang_hint: Option<&str>,
+    target_episode: Option<u32>,
 ) -> Result<String, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         let p = std::path::Path::new(url);
@@ -3448,12 +4278,23 @@ pub async fn download_subtitle_text_smart_for_lang(
                     Ok(bytes) if !bytes.is_empty() => {
                         let raw_bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
                             use std::io::Read;
-                            let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+                            let mut decoder = flate2::read::GzDecoder::new(&bytes[..])
+                                .take((MAX_DECOMPRESSED_SUB_BYTES + 1) as u64);
                             let mut out = Vec::new();
-                            if decoder.read_to_end(&mut out).is_ok() {
+                            if decoder.read_to_end(&mut out).is_ok()
+                                && out.len() <= MAX_DECOMPRESSED_SUB_BYTES
+                            {
                                 out
                             } else {
-                                bytes.to_vec()
+                                last_err = "GZIP subtitle exceeded size limit or failed decompression".to_string();
+                                continue;
+                            }
+                        } else if bytes.starts_with(b"PK\x03\x04") {
+                            if let Some(extracted) = extract_best_subtitle_from_zip_for_ep(&bytes, target_episode) {
+                                extracted
+                            } else {
+                                last_err = "ZIP archive did not contain a valid subtitle file".to_string();
+                                continue;
                             }
                         } else {
                             bytes.to_vec()
@@ -3603,6 +4444,422 @@ pub async fn ensure_synchronized_subtitle_for_provider(
         Ok(local_path) => (local_path, None),
         Err(_) => (target_sub_url.to_string(), None),
     }
+}
+
+// ─── Custom Subtitle Vault & Local Import Helpers ────────────────────────────
+use std::path::{Path, PathBuf};
+
+/// Validated metadata for a locally selected subtitle file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSubInspection {
+    pub format: String,
+    pub cue_count: usize,
+    pub detected_lang_code: String,
+    pub detected_lang_name: String,
+    pub decoded_text: String,
+    pub ext: String,
+}
+
+/// Persistent managed directory for user-uploaded custom subtitles (alongside `solus.db`).
+pub fn custom_subs_vault_dir(anime_id: i64) -> PathBuf {
+    let base = crate::config::Config::config_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("solus_data"));
+    base.join("custom_subs").join(anime_id.to_string())
+}
+
+fn is_supported_sub_ext(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "srt" | "ass" | "ssa" | "vtt" => Some(ext),
+        _ => None,
+    }
+}
+
+/// Detect subtitle language from filename suffixes (e.g. `ep01.ar.srt`, `foo.spa.ass`) and text script.
+pub fn detect_custom_sub_lang(path: &Path, decoded_text: &str) -> (String, String) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if let Some(last) = tokens.last().copied() {
+        let mapped = match last {
+            "ar" | "ara" | "arabic" => Some(("ara", "Arabic")),
+            "en" | "eng" | "english" => Some(("eng", "English")),
+            "es" | "spa" | "spanish" | "lat" | "latam" => Some(("spa", "Spanish")),
+            "pt" | "por" | "portuguese" | "br" | "pob" => Some(("por", "Portuguese")),
+            "fr" | "fre" | "fra" | "french" => Some(("fre", "French")),
+            "de" | "ger" | "deu" | "german" => Some(("ger", "German")),
+            "it" | "ita" | "italian" => Some(("ita", "Italian")),
+            "ru" | "rus" | "russian" => Some(("rus", "Russian")),
+            "id" | "ind" | "indonesian" => Some(("ind", "Indonesian")),
+            "tr" | "tur" | "turkish" => Some(("tur", "Turkish")),
+            "vi" | "vie" | "vietnamese" => Some(("vie", "Vietnamese")),
+            "pl" | "pol" | "polish" => Some(("pol", "Polish")),
+            "zh" | "chi" | "zho" | "chinese" | "chs" | "cht" => Some(("chi", "Chinese")),
+            "ko" | "kor" | "korean" => Some(("kor", "Korean")),
+            "ja" | "jp" | "jpn" | "japanese" => Some(("jpn", "Japanese")),
+            _ => None,
+        };
+        if let Some((c, n)) = mapped {
+            return (c.to_string(), n.to_string());
+        }
+    }
+    // Script fallback (Arabic / Cyrillic / CJK / Hangul / Japanese Kana)
+    let mut arabic = 0usize;
+    let mut cyrillic = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    let mut han = 0usize;
+    for ch in decoded_text.chars().take(8000) {
+        match ch as u32 {
+            0x0600..=0x06FF | 0x0750..=0x077F => arabic += 1,
+            0x0400..=0x04FF => cyrillic += 1,
+            0x3040..=0x30FF => kana += 1,
+            0xAC00..=0xD7AF => hangul += 1,
+            0x4E00..=0x9FFF => han += 1,
+            _ => {}
+        }
+    }
+    if arabic >= 20 {
+        ("ara".to_string(), "Arabic".to_string())
+    } else if cyrillic >= 20 {
+        ("rus".to_string(), "Russian".to_string())
+    } else if kana >= 15 {
+        ("jpn".to_string(), "Japanese".to_string())
+    } else if hangul >= 15 {
+        ("kor".to_string(), "Korean".to_string())
+    } else if han >= 20 {
+        ("chi".to_string(), "Chinese".to_string())
+    } else {
+        ("eng".to_string(), "English".to_string())
+    }
+}
+
+/// Validate a local subtitle file, decode multi-encoding bytes (UTF-8, UTF-16, CP1256, CP1251),
+/// count dialogue cues, and auto-detect language.
+pub fn validate_and_inspect_custom_sub(path: &Path) -> Result<CustomSubInspection, String> {
+    if !path.exists() {
+        return Err("File not found".to_string());
+    }
+    if path.is_dir() {
+        return Err("Path is a folder (use batch season import)".to_string());
+    }
+    let Some(ext) = is_supported_sub_ext(path) else {
+        return Err("Unsupported format (use .srt, .ass, .ssa, or .vtt)".to_string());
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Subtitle file is empty".to_string());
+    }
+    let stem_lower = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let lang_hint = stem_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .rev()
+        .take(3)
+        .find_map(|tok| match tok {
+            "ar" | "ara" | "arabic" => Some("ara"),
+            "ru" | "rus" | "russian" => Some("rus"),
+            "es" | "spa" | "spanish" => Some("spa"),
+            "fr" | "fra" | "fre" | "french" => Some("fra"),
+            "de" | "ger" | "deu" | "german" => Some("ger"),
+            "pt" | "por" | "portuguese" => Some("por"),
+            "it" | "ita" | "italian" => Some("ita"),
+            "en" | "eng" | "english" => Some("eng"),
+            _ => None,
+        });
+    let decoded = decode_subtitle_bytes_for_lang(&bytes, lang_hint);
+    let cue_count = if ext == "ass" || ext == "ssa" {
+        decoded
+            .lines()
+            .filter(|l| l.trim_start().starts_with("Dialogue:"))
+            .count()
+    } else {
+        let cues = parse_subtitle_cues(&decoded);
+        if cues.is_empty() {
+            decoded.matches("-->").count()
+        } else {
+            cues.len()
+        }
+    };
+    if cue_count == 0 || !is_valid_subtitle_content(&decoded) {
+        return Err("Invalid or empty subtitle file (no timed dialogue cues found)".to_string());
+    }
+    let (detected_lang_code, detected_lang_name) = detect_custom_sub_lang(path, &decoded);
+    Ok(CustomSubInspection {
+        format: ext.to_ascii_uppercase(),
+        cue_count,
+        detected_lang_code,
+        detected_lang_name,
+        decoded_text: decoded,
+        ext,
+    })
+}
+
+/// Copy & normalize (UTF-8) a local subtitle into Solus's managed vault under `custom_subs/{anime_id}/`.
+pub fn import_custom_sub_to_vault(
+    src_path: &Path,
+    anime_id: i64,
+    episode: u32,
+    lang_code: &str,
+    _lang_name: &str,
+) -> Result<(PathBuf, CustomSubInspection), String> {
+    let inspection = validate_and_inspect_custom_sub(src_path)?;
+    let vault = custom_subs_vault_dir(anime_id);
+    import_custom_sub_to_vault_dir(src_path, &vault, episode, lang_code, &inspection)
+}
+
+/// Testable helper that writes the normalized UTF-8 subtitle into a specified vault directory.
+pub fn import_custom_sub_to_vault_dir(
+    _src_path: &Path,
+    vault_dir: &Path,
+    episode: u32,
+    lang_code: &str,
+    inspection: &CustomSubInspection,
+) -> Result<(PathBuf, CustomSubInspection), String> {
+    std::fs::create_dir_all(vault_dir)
+        .map_err(|e| format!("Failed to create subtitle vault dir: {e}"))?;
+    let clean_code: String = lang_code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let code = if clean_code.is_empty() {
+        "sub".to_string()
+    } else {
+        clean_code
+    };
+    static VAULT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = VAULT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = format!("ep{:03}_{}_{}_{}.{}", episode, code, ts_ms, seq, inspection.ext);
+    let dest = vault_dir.join(fname);
+    std::fs::write(&dest, inspection.decoded_text.as_bytes())
+        .map_err(|e| format!("Failed to save subtitle to vault: {e}"))?;
+    Ok((dest, inspection.clone()))
+}
+
+/// Scan `~/Downloads` for recent `.srt`, `.ass`, `.ssa`, and `.vtt` subtitle files (newest first).
+pub fn scan_recent_downloads_subtitles(limit: usize) -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return Vec::new();
+    };
+    let dl_dir = PathBuf::from(home).join("Downloads");
+    scan_subtitles_in_dir(&dl_dir, limit)
+}
+
+/// Scan an arbitrary directory for subtitle files sorted by modified time descending.
+pub fn scan_subtitles_in_dir(dir: &Path, limit: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && is_supported_sub_ext(&p).is_some() {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            items.push((mtime, p));
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().take(limit).map(|(_, p)| p).collect()
+}
+
+/// Extract an episode number from common anime subtitle filenames:
+/// `S01E01`, `S00E01`, `E01`, `ep01`, `ep 01`, `- 01v2`, `[01]`, `Show.01.ar.srt`, `01.srt`.
+pub fn extract_episode_number_from_filename(filename: &str) -> Option<u32> {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    let lower = stem.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    let parse_digits_min = |start: usize, min_val: u32| -> Option<(u32, usize)> {
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        let n = lower[start..end].parse::<u32>().ok()?;
+        if (min_val..=2000).contains(&n) {
+            Some((n, end))
+        } else {
+            None
+        }
+    };
+    let parse_digits = |start: usize| -> Option<(u32, usize)> { parse_digits_min(start, 1) };
+    let after_ep_ok = |end: usize| -> bool {
+        if end >= bytes.len() {
+            return true;
+        }
+        if !bytes[end].is_ascii_alphanumeric() {
+            return true;
+        }
+        // Allow standard fansub revision suffix like `01v2` / `01v3`
+        if bytes[end] == b'v' && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit() {
+            let mut v_end = end + 1;
+            while v_end < bytes.len() && bytes[v_end].is_ascii_digit() {
+                v_end += 1;
+            }
+            return v_end == bytes.len() || !bytes[v_end].is_ascii_alphanumeric();
+        }
+        false
+    };
+
+    // 1. S01E05 / S00E01 / s1e5
+    for i in 0..bytes.len() {
+        if bytes[i] == b's' && i + 3 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            if let Some((_, mut after_s)) = parse_digits_min(i + 1, 0) {
+                if after_s < bytes.len() && bytes[after_s] == b'e' {
+                    after_s += 1;
+                    if let Some((ep, end)) = parse_digits(after_s) {
+                        if after_ep_ok(end) {
+                            return Some(ep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. ep01 / ep 01 / ep.01 / ep_01 / episode 01
+    for prefix in ["episode", "ep.", "ep_", "ep ", "ep"] {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(prefix) {
+            let idx = search_from + rel;
+            let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let mut d_start = idx + prefix.len();
+            while d_start < bytes.len() && matches!(bytes[d_start], b' ' | b'_' | b'.' | b'-') {
+                d_start += 1;
+            }
+            if prev_ok {
+                if let Some((ep, end)) = parse_digits(d_start) {
+                    if after_ep_ok(end) {
+                        return Some(ep);
+                    }
+                }
+            }
+            search_from = idx + prefix.len();
+        }
+    }
+
+    // 3a. ` - 01` / ` - 01v2` (preferred ahead of `[digits]` so `[1999] Show - 05` picks 5)
+    for i in 0..bytes.len() {
+        if bytes[i] == b'-' && i > 0 && bytes[i - 1] == b' ' {
+            let mut d_start = i + 1;
+            while d_start < bytes.len() && bytes[d_start] == b' ' {
+                d_start += 1;
+            }
+            if let Some((ep, end)) = parse_digits(d_start) {
+                if after_ep_ok(end) {
+                    return Some(ep);
+                }
+            }
+        }
+    }
+
+    // 3b. `[01]` (ignore resolutions 480/720/1080 and release years 1950..=2099)
+    for i in 0..bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some((ep, end)) = parse_digits(i + 1) {
+                if end < bytes.len()
+                    && bytes[end] == b']'
+                    && !matches!(ep, 480 | 720 | 1080)
+                    && !(1950..=2099).contains(&ep)
+                {
+                    return Some(ep);
+                }
+            }
+        }
+    }
+
+    // 4. `E01` standalone token
+    for i in 0..bytes.len() {
+        if bytes[i] == b'e' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                if let Some((ep, end)) = parse_digits(i + 1) {
+                    if after_ep_ok(end) {
+                        return Some(ep);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Stem itself is just digits (`01.srt`, `12.ass`)
+    if stem.trim().chars().all(|c| c.is_ascii_digit()) {
+        return stem.trim().parse::<u32>().ok().filter(|&n| (1..=2000).contains(&n));
+    }
+
+    // 6. Trailing digits separated by space/underscore/dot (`Show_03.srt` or `Show.01.ar.srt`)
+    let mut trimmed = lower.trim_end();
+    // Strip trailing language tags like `.ar`, `_eng`, `-pt-br` before checking trailing episode number
+    for suffix in [
+        ".ar", "_ar", "-ar", ".ara", "_ara", ".en", "_en", "-en", ".eng", "_eng",
+        ".es", "_es", ".spa", "_spa", ".fr", "_fr", ".fra", "_fra", ".de", "_de",
+        ".ger", "_ger", ".pt", "_pt", ".pt-br", "_pt-br", ".ru", "_ru", ".rus", "_rus",
+        ".tr", "_tr", ".tur", "_tur", ".id", "_id", ".ind", "_ind", ".ja", "_ja", ".jpn", "_jpn",
+        ".zh", "_zh", ".ko", "_ko", ".it", "_it", ".pl", "_pl", ".vi", "_vi",
+    ] {
+        if let Some(stripped) = trimmed.strip_suffix(suffix) {
+            trimmed = stripped;
+            break;
+        }
+    }
+    if let Some(pos) = trimmed.rfind(|c: char| !c.is_ascii_digit()) {
+        if matches!(trimmed.as_bytes()[pos], b' ' | b'_' | b'.' | b'-') {
+            let digits_str = &trimmed[pos + 1..];
+            if !digits_str.is_empty() && digits_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(ep) = digits_str.parse::<u32>() {
+                    if (1..=500).contains(&ep) {
+                        return Some(ep);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Match subtitle files in a season folder to episode numbers, sorted ascending.
+pub fn match_season_folder_subtitles(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() || is_supported_sub_ext(&p).is_none() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(ep) = extract_episode_number_from_filename(fname) {
+            matches.push((ep, p));
+        }
+    }
+    matches.sort_by_key(|(ep, p)| (*ep, p.clone()));
+    matches
 }
 
 #[cfg(test)]
@@ -4387,5 +5644,237 @@ Dialogue: 0,0:01:37.75,0:01:40.91,NHK Dialogue - Border,,0,0,0,,Outline duplicat
             verify_and_align_external_candidate_text(&wrong_rus, "rus", &anchor_cues).is_none(),
             "wrong-anime Russian track MUST be dropped"
         );
+    }
+
+    fn build_srt_from_cues(cues: &[(f64, f64)], text: &str) -> String {
+        let mut out = String::new();
+        for (i, &(s, e)) in cues.iter().enumerate() {
+            out.push_str(&format!(
+                "{}\n{} --> {}\n{text}\n\n",
+                i + 1,
+                format_timestamp(s, ','),
+                format_timestamp(e, ','),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn test_local_sync_global_offset_recovery() {
+        let vad_spans = vec![
+            (10.0, 12.2), (14.5, 16.8), (22.0, 24.4), (30.5, 32.9),
+            (45.0, 47.6), (51.2, 53.5), (68.0, 70.3), (82.0, 84.5),
+            (96.0, 98.4), (110.5, 112.9),
+        ];
+        // Subtitle lags video by -3.5s (needs +3.5s shift)
+        let shifted_cues: Vec<(f64, f64)> = vad_spans.iter().map(|&(s, e)| (s - 3.5, e - 3.5)).collect();
+        let srt = build_srt_from_cues(&shifted_cues, "Hola mundo, prueba de sincronización");
+        let outcome = align_subtitle_text_against_spans(&srt, &vad_spans, &[], &[], None, false);
+        assert!(outcome.applied, "global offset must be recovered: {}", outcome.reason);
+        assert!(!outcome.untouched_native);
+        assert_eq!(outcome.piecewise_cuts, 0);
+        assert!(
+            (outcome.offset_seconds - 3.5).abs() <= 0.05,
+            "expected +3.5s offset, got {:+.3}s",
+            outcome.offset_seconds
+        );
+        let aligned = parse_subtitle_intervals(&outcome.synced_text);
+        assert!((aligned[0].0 - 10.0).abs() <= 0.05);
+        assert!((aligned[9].0 - 110.5).abs() <= 0.05);
+    }
+
+    #[test]
+    fn test_local_sync_piecewise_commercial_cut() {
+        let vad_spans = vec![
+            // Part A (0.0s offset)
+            (10.0, 12.2), (15.0, 17.3), (21.5, 24.0), (29.0, 31.2), (38.0, 40.5),
+            (46.0, 48.2), (55.0, 57.4),
+            // Part B (after eyecatch/commercial break: video is +4.2s later than sub)
+            (130.0, 132.2), (136.5, 138.8), (144.0, 146.5), (152.0, 154.3), (160.5, 163.0),
+            (169.0, 171.2), (178.0, 180.4),
+        ];
+        let mut sub_cues = Vec::new();
+        for (i, &(s, e)) in vad_spans.iter().enumerate() {
+            if i < 7 {
+                sub_cues.push((s, e));
+            } else {
+                sub_cues.push((s - 4.2, e - 4.2));
+            }
+        }
+        let srt = build_srt_from_cues(&sub_cues, "Prueba de corte comercial");
+        let outcome = align_subtitle_text_against_spans(&srt, &vad_spans, &[], &[], None, false);
+        assert!(outcome.applied, "piecewise cut must succeed: {}", outcome.reason);
+        assert!(outcome.piecewise_cuts >= 2, "expected >= 2 cuts, got {}", outcome.piecewise_cuts);
+        let aligned = parse_subtitle_intervals(&outcome.synced_text);
+        assert!(
+            (aligned[0].0 - 10.0).abs() <= 0.05,
+            "Part A cue 0 expected 10.0s, got {:.3}s",
+            aligned[0].0
+        );
+        assert!(
+            (aligned[13].0 - 178.0).abs() <= 0.05,
+            "Part B cue 13 expected 178.0s, got {:.3}s",
+            aligned[13].0
+        );
+    }
+
+    #[test]
+    fn test_local_sync_identity_guard_preserves_native() {
+        let vad_spans = vec![
+            (12.0, 14.2), (16.5, 18.8), (24.0, 26.2), (33.0, 35.4),
+            (41.0, 43.2), (50.0, 52.5), (62.0, 64.2), (74.0, 76.5),
+        ];
+        let srt = build_srt_from_cues(&vad_spans, "Already synced native English line");
+        let outcome = align_subtitle_text_against_spans(&srt, &vad_spans, &[], &[], None, true);
+        assert!(outcome.applied);
+        assert!(outcome.untouched_native, "0ms native track must stay untouched");
+        assert_eq!(outcome.synced_text, srt);
+    }
+
+    #[test]
+    fn test_local_sync_rejects_wrong_episode() {
+        let vad_spans = vec![
+            (12.0, 14.5), (15.2, 17.8), (24.0, 26.2), (31.5, 34.0), (48.0, 50.5),
+            (52.0, 54.8), (69.0, 71.2), (75.5, 78.0), (92.0, 95.0), (108.0, 110.4),
+            (121.0, 123.6), (138.0, 141.0), (154.0, 156.5), (171.0, 174.2), (190.0, 192.8),
+        ];
+        let unrelated = vec![
+            (4.0, 6.2), (19.5, 22.0), (37.0, 40.5), (60.0, 63.0), (83.0, 86.2),
+            (99.5, 102.0), (115.0, 118.0), (130.0, 132.5), (146.5, 149.0), (163.0, 166.0),
+            (182.0, 184.5), (199.0, 202.0), (218.5, 221.0), (239.0, 242.0), (258.0, 261.0),
+        ];
+        let srt = build_srt_from_cues(&unrelated, "Completely unrelated episode");
+        let outcome = align_subtitle_text_against_spans(&srt, &vad_spans, &[], &[], None, false);
+        assert!(!outcome.applied, "unrelated episode must fail identity gate: {}", outcome.reason);
+    }
+
+    #[test]
+    fn test_extract_best_subtitle_from_zip_deflate_and_store() {
+        use std::io::Write;
+        let sub_text = b"1\n00:00:01,000 --> 00:00:03,000\nHello ZIP\n";
+        let name = b"ep01.srt";
+        let mut comp = Vec::new();
+        {
+            let mut enc = flate2::write::DeflateEncoder::new(&mut comp, flate2::Compression::default());
+            enc.write_all(sub_text).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes());  // flags
+        zip.extend_from_slice(&8u16.to_le_bytes());  // method deflate
+        zip.extend_from_slice(&0u16.to_le_bytes());  // time
+        zip.extend_from_slice(&0u16.to_le_bytes());  // date
+        zip.extend_from_slice(&0u32.to_le_bytes());  // crc
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(sub_text.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());  // extra len
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&comp);
+
+        let cd_offset = zip.len() as u32;
+        // Central directory header
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(sub_text.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local offset
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_offset;
+
+        // End of central directory
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let extracted = extract_best_subtitle_from_zip(&zip).expect("ZIP extract must succeed");
+        assert_eq!(extracted, sub_text);
+    }
+
+    #[test]
+    fn test_custom_sub_vault_import_and_batch_season_matcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let srt = dir.path().join("Lovely.Complex.ep01.ar.srt");
+        let content = "1\n00:00:02,000 --> 00:00:04,500\nمرحبا بالعالم\n\n2\n00:00:05,000 --> 00:00:07,000\nكيف حالك اليوم يا صديقي\n";
+        std::fs::write(&srt, content).unwrap();
+
+        let bad = dir.path().join("broken.srt");
+        std::fs::write(&bad, "not a subtitle").unwrap();
+        assert!(validate_and_inspect_custom_sub(&bad).is_err());
+
+        let insp = validate_and_inspect_custom_sub(&srt).expect("valid Arabic SRT");
+        assert_eq!(insp.format, "SRT");
+        assert_eq!(insp.cue_count, 2);
+        assert_eq!(insp.detected_lang_code, "ara");
+
+        let vault = dir.path().join("vault");
+        let (dest, _) = import_custom_sub_to_vault_dir(&srt, &vault, 1, "ara", &insp).unwrap();
+        assert!(dest.is_file());
+        assert!(std::fs::read_to_string(&dest).unwrap().contains("مرحبا"));
+
+        assert_eq!(extract_episode_number_from_filename("Show.S01E03.1080p.srt"), Some(3));
+        assert_eq!(extract_episode_number_from_filename("Lovely Complex - 07.ass"), Some(7));
+        assert_eq!(extract_episode_number_from_filename("ep12.ar.vtt"), Some(12));
+        assert_eq!(extract_episode_number_from_filename("01.srt"), Some(1));
+
+        let season_dir = dir.path().join("season");
+        std::fs::create_dir_all(&season_dir).unwrap();
+        std::fs::write(season_dir.join("02.srt"), content).unwrap();
+        std::fs::write(season_dir.join("S01E01.ass"), content).unwrap();
+        std::fs::write(season_dir.join("ep03.vtt"), content).unwrap();
+        let matched = match_season_folder_subtitles(&season_dir);
+        let eps: Vec<u32> = matched.into_iter().map(|(e, _)| e).collect();
+        assert_eq!(eps, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_audit_regressions_validation_cp1252_ep_parser_and_shift() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. 0-cue WEBVTT header and HTML error page with <!-- comment --> must be rejected
+        let empty_vtt = dir.path().join("empty.vtt");
+        std::fs::write(&empty_vtt, "WEBVTT\n\n").unwrap();
+        assert!(validate_and_inspect_custom_sub(&empty_vtt).is_err());
+
+        let html_err = dir.path().join("err.srt");
+        std::fs::write(&html_err, "<html><body><!-- 404 Not Found --></body></html>").unwrap();
+        assert!(validate_and_inspect_custom_sub(&html_err).is_err());
+
+        // 2. Non-UTF-8 Western European (CP1252 Spanish) must NOT be mangled into Cyrillic Russian
+        let es_bytes: Vec<u8> = b"1\n00:00:01,000 --> 00:00:03,000\n\xbfQu\xe9 est\xe1s haciendo aqu\xed?\n\n2\n00:00:04,000 --> 00:00:06,000\nNo s\xe9, ni\xf1o.\n".to_vec();
+        let decoded = decode_subtitle_bytes_for_lang(&es_bytes, None);
+        assert!(decoded.contains("¿Qué estás haciendo aquí?"), "got: {decoded}");
+        assert!(decoded.contains("niño"), "got: {decoded}");
+
+        // 3. Fansub episode parsing edge cases
+        assert_eq!(extract_episode_number_from_filename("[1999] Cowboy Bebop - 05v2 (1080p).ass"), Some(5));
+        assert_eq!(extract_episode_number_from_filename("Show [720] - 08.srt"), Some(8));
+        assert_eq!(extract_episode_number_from_filename("Show.S00E01.srt"), Some(1));
+        assert_eq!(extract_episode_number_from_filename("Lovely.Complex.01.ar.srt"), Some(1));
+
+        // 4. Extra whitespace/NBSP after `-->` and negative shift must not panic or emit 0-duration cues
+        let quirky = "1\n00:00:01,000 -->  \u{00A0}00:00:03,000 align:middle\nHello\n";
+        let shifted = apply_subtitle_shift(quirky, -5.0, 1.0);
+        assert!(shifted.contains("00:00:00,000 --> 00:00:00,050 align:middle"), "got: {shifted}");
     }
 }

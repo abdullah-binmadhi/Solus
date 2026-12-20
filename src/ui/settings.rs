@@ -51,6 +51,9 @@ pub enum HubActionId {
     ManualAbrStepDown,
     SubPreset,
     SubCollisionGuard,
+    SubProviderWyzie,
+    SubProviderSubDl,
+    SubProviderJimaku,
     CastScan,
     RemoteQrModal,
     RemoteOpenBrowser,
@@ -368,6 +371,45 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
                 badge: if cfg.ambilight_enabled { "[✓] ON".into() } else { "[ ] OFF".into() },
                 description: "Adapt UI accent colors dynamically from each anime's cover artwork.",
                 kind: HubActionKind::Toggle(cfg.ambilight_enabled),
+            },
+            HubItem {
+                id: HubActionId::SubProviderWyzie,
+                cat_idx: 4,
+                category: "◈ SUBTITLE PROVIDERS",
+                label: "Wyzie Subs (Optional API Key)",
+                keywords: "wyzie subtitle api key database aggregator",
+                badge: match cfg.effective_wyzie_api_key() {
+                    Some(k) => format!("[● Active · {}]", config::mask_api_key(&k)),
+                    None => "[○ Optional — Add Key]".into(),
+                },
+                description: "Tier-1 Built-In (Always ON): Stream-Native, Stremio OpenSubtitles v3 & OpenSubtitles REST. Optional: add a free Wyzie key to search multiple subtitle sources at once.",
+                kind: HubActionKind::Launch("Configure Key"),
+            },
+            HubItem {
+                id: HubActionId::SubProviderSubDl,
+                cat_idx: 4,
+                category: "◈ SUBTITLE PROVIDERS",
+                label: "SubDL (Optional API Key)",
+                keywords: "subdl subtitle api key arabic spanish french multilingual",
+                badge: match cfg.effective_subdl_api_key() {
+                    Some(k) => format!("[● Active · {}]", config::mask_api_key(&k)),
+                    None => "[○ Optional — Add Key]".into(),
+                },
+                description: "Tier-1 Built-In (Always ON): Stream-Native & OpenSubtitles. Optional: add a free SubDL key (~2,000 req/day) for broad multilingual coverage (AR/ES/FR/TR/ID).",
+                kind: HubActionKind::Launch("Configure Key"),
+            },
+            HubItem {
+                id: HubActionId::SubProviderJimaku,
+                cat_idx: 4,
+                category: "◈ SUBTITLE PROVIDERS",
+                label: "Jimaku.cc (Optional API Key)",
+                keywords: "jimaku anime subtitle api key anilist niche old",
+                badge: match cfg.effective_jimaku_api_key() {
+                    Some(k) => format!("[● Active · {}]", config::mask_api_key(&k)),
+                    None => "[○ Optional — Add Key]".into(),
+                },
+                description: "Tier-1 Built-In (Always ON): Stream-Native & OpenSubtitles. Optional: add a free Jimaku.cc key for anime-only subtitles indexed directly by AniList ID.",
+                kind: HubActionKind::Launch("Configure Key"),
             },
             HubItem {
                 id: HubActionId::RemoteQrModal,
@@ -732,6 +774,45 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
             description: "Keep dialogue clear of OP/ED karaoke and on-screen signage typesets in mpv.",
             kind: HubActionKind::Toggle(cfg.subtitle_style.collision_avoidance),
         },
+        HubItem {
+            id: HubActionId::SubProviderWyzie,
+            cat_idx: 4,
+            category: "❖ SUBTITLE PROVIDERS (TIER 1 ALWAYS ON)",
+            label: "Wyzie Subs (Optional Key)",
+            keywords: "wyzie subtitle api key database aggregator",
+            badge: match cfg.effective_wyzie_api_key() {
+                Some(k) => format!("[● Active · {}]", config::mask_api_key(&k)),
+                None => "[○ Optional — Add Key]".into(),
+            },
+            description: "Built-In (Always ON): Stream-Native · Stremio OpenSubtitles v3 · OpenSubtitles REST. Optional: add a free Wyzie key to search multiple subtitle aggregators in one call.",
+            kind: HubActionKind::Launch("Configure Key"),
+        },
+        HubItem {
+            id: HubActionId::SubProviderSubDl,
+            cat_idx: 4,
+            category: "❖ SUBTITLE PROVIDERS (TIER 1 ALWAYS ON)",
+            label: "SubDL (Optional Key)",
+            keywords: "subdl subtitle api key arabic spanish french multilingual",
+            badge: match cfg.effective_subdl_api_key() {
+                Some(k) => format!("[● Active · {}]", config::mask_api_key(&k)),
+                None => "[○ Optional — Add Key]".into(),
+            },
+            description: "Built-In (Always ON): Stream-Native · Stremio OpenSubtitles v3 · OpenSubtitles REST. Optional: add a free SubDL key (~2,000 req/day) for strong multilingual coverage.",
+            kind: HubActionKind::Launch("Configure Key"),
+        },
+        HubItem {
+            id: HubActionId::SubProviderJimaku,
+            cat_idx: 4,
+            category: "❖ SUBTITLE PROVIDERS (TIER 1 ALWAYS ON)",
+            label: "Jimaku.cc (Optional Key)",
+            keywords: "jimaku anime subtitle api key anilist niche old",
+            badge: match cfg.effective_jimaku_api_key() {
+                Some(k) => format!("[● Active · {}]", config::mask_api_key(&k)),
+                None => "[○ Optional — Add Key]".into(),
+            },
+            description: "Built-In (Always ON): Stream-Native · Stremio OpenSubtitles v3 · OpenSubtitles REST. Optional: add a free Jimaku.cc key for anime-only subtitles indexed by AniList ID.",
+            kind: HubActionKind::Launch("Configure Key"),
+        },
 
         // ── 5. SYSTEM & MAINTENANCE ───────────────────────────────────────────
         HubItem {
@@ -951,6 +1032,134 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState, cfg: &config::Con
 
     render_footer_keybar(frame, rows[3], &theme);
     render_settings_dropdown_if_open(frame, area, state, &theme);
+    render_sub_api_key_modal_if_open(frame, area, state, cfg, &theme);
+}
+
+/// Centered interactive API Key Box popup for optional Tier-2 subtitle providers.
+fn render_sub_api_key_modal_if_open(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    cfg: &config::Config,
+    theme: &ThemePalette,
+) {
+    let Some(ref modal) = state.sub_api_key_modal else {
+        return;
+    };
+    let w = area.width.min(72);
+    let h = area.height.min(15);
+    if w < 24 || h < 9 {
+        return;
+    }
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let popup = Rect::new(x, y, w, h);
+
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            format!(" ◈ {} API Key ", modal.provider.label()),
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let saved_status = match cfg.effective_subtitle_api_key(modal.provider) {
+        Some(k) => format!("● Configured ({})", config::mask_api_key(&k)),
+        None => "○ Not configured (optional)".to_string(),
+    };
+
+    let masked_display = if modal.input.is_empty() {
+        "Paste or type your API key here…".to_string()
+    } else if modal.show_key {
+        modal.input.clone()
+    } else {
+        "•".repeat(modal.input.chars().count().min(48))
+    };
+
+    let status_line = if modal.verifying {
+        Line::from(Span::styled(
+            "⟳ Verifying key with provider…",
+            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(ref res) = modal.status_msg {
+        match res {
+            Ok(msg) => Line::from(Span::styled(
+                format!("✓ {msg}"),
+                Style::default().fg(Color::Rgb(80, 220, 140)).add_modifier(Modifier::BOLD),
+            )),
+            Err(err) => Line::from(Span::styled(
+                format!("✗ {err}"),
+                Style::default().fg(Color::Rgb(245, 95, 110)).add_modifier(Modifier::BOLD),
+            )),
+        }
+    } else {
+        Line::from(Span::styled(
+            format!("Status: {saved_status}  ·  Env: {}", modal.provider.env_var()),
+            Style::default().fg(theme.text_dim),
+        ))
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(
+            modal.provider.description(),
+            Style::default().fg(theme.text),
+        )),
+        Line::from(vec![
+            Span::styled("Get Free Key: ", Style::default().fg(theme.text_dim)),
+            Span::styled(
+                modal.provider.key_url(),
+                Style::default().fg(theme.secondary).add_modifier(Modifier::UNDERLINED),
+            ),
+            Span::styled("  [o] Open Browser", Style::default().fg(theme.accent)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "API Key (supports paste / Ctrl+Shift+V):",
+            Style::default().fg(theme.text_dim),
+        )),
+        Line::from(vec![
+            Span::styled(" ▸ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                masked_display,
+                Style::default()
+                    .fg(if modal.input.is_empty() { theme.text_dim } else { Color::White })
+                    .add_modifier(if modal.input.is_empty() { Modifier::empty() } else { Modifier::BOLD }),
+            ),
+        ]),
+        Line::from(""),
+        status_line,
+        Line::from(""),
+        if inner.width >= 66 {
+            Line::from(vec![
+                Span::styled("[Enter]", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(" Verify & Save  ", Style::default().fg(theme.text_dim)),
+                Span::styled("[Tab]", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(if modal.show_key { " Hide  " } else { " Show  " }, Style::default().fg(theme.text_dim)),
+                Span::styled("[Ctrl+X]", Style::default().fg(Color::Rgb(245, 95, 110)).add_modifier(Modifier::BOLD)),
+                Span::styled(" Remove  ", Style::default().fg(theme.text_dim)),
+                Span::styled("[Esc]", Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)),
+                Span::styled(" Close", Style::default().fg(theme.text_dim)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("[Enter]", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(" Save  ", Style::default().fg(theme.text_dim)),
+                Span::styled("[Tab]", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(if modal.show_key { " Hide  " } else { " Show  " }, Style::default().fg(theme.text_dim)),
+                Span::styled("[Ctrl+X]", Style::default().fg(Color::Rgb(245, 95, 110)).add_modifier(Modifier::BOLD)),
+                Span::styled(" Del  ", Style::default().fg(theme.text_dim)),
+                Span::styled("[Esc]", Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)),
+                Span::styled(" Close", Style::default().fg(theme.text_dim)),
+            ])
+        },
+    ];
+
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(para, inner);
 }
 
 /// Compute compact, option-fitted popover bounds anchored cleanly under the clicked setting badge.
@@ -1159,6 +1368,7 @@ fn render_compact_hub(
     frame.render_widget(Paragraph::new(summary_text), s_inner);
     render_footer_keybar(frame, rows[4], theme);
     render_settings_dropdown_if_open(frame, inner, state, theme);
+    render_sub_api_key_modal_if_open(frame, inner, state, cfg, theme);
 }
 
 fn net_mode_color(mode: NetworkMode, theme: &ThemePalette) -> Color {

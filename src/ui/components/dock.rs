@@ -36,7 +36,7 @@ impl<A: Copy + Eq> DockChip<A> {
     }
 
     pub fn push_spans(&self, spans: &mut Vec<Span<'static>>) {
-        if let Some(bg_col) = self.bg {
+        if let Some(_bg_col) = self.bg {
             let mut text = String::from(" ");
             if !self.icon.is_empty() {
                 text.push_str(self.icon);
@@ -121,7 +121,7 @@ pub fn select_chips_by_priority<A: Copy + Eq>(
 pub fn build_dock_row_plan<A: Copy + Eq>(
     badge_text: &str,
     badge_fg: Color,
-    badge_bg: Color,
+    _badge_bg: Color,
     left_candidates: Vec<DockChip<A>>,
     right_candidates: Vec<DockChip<A>>,
     width: usize,

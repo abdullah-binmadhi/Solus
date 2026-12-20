@@ -172,23 +172,120 @@ pub async fn move_file_into_vault(src: &Path, dst: &Path) -> std::io::Result<()>
     Ok(())
 }
 
-/// Task describing an episode to download offline with optional verified 0ms English subtitles.
+/// Pick the subtitle track for an offline download: the requested language if any verified track
+/// exists, otherwise English. Tracks native to the chosen stream win over external ones.
+pub fn pick_download_subtitle<'a>(
+    provider_subs: &'a [crate::api::subtitles::SubtitleOption],
+    stream_subs: &'a [crate::api::subtitles::SubtitleOption],
+    requested: &'static str,
+) -> Option<(&'a crate::api::subtitles::SubtitleOption, &'static str)> {
+    use crate::api::subtitles::iso639_2_for_lang;
+    let find = |lang: &str| {
+        let iso = iso639_2_for_lang(lang);
+        let matches = |s: &&crate::api::subtitles::SubtitleOption| {
+            !s.url.is_empty()
+                && !s.is_none()
+                && iso639_2_for_lang(if s.code.is_empty() { &s.name } else { &s.code }) == iso
+        };
+        provider_subs
+            .iter()
+            .chain(stream_subs)
+            .filter(matches)
+            .find(|s| s.is_stream_native())
+            .or_else(|| provider_subs.iter().chain(stream_subs).find(matches))
+    };
+    find(requested)
+        .map(|s| (s, requested))
+        .or_else(|| find("English").map(|s| (s, "English")))
+}
+
+/// Pick a `StreamNative` English reference track if one exists (used as Tier-A anchor during
+/// local-file sync, verified against the downloaded video's own audio first).
+pub fn pick_native_english_ref<'a>(
+    provider_subs: &'a [crate::api::subtitles::SubtitleOption],
+    stream_subs: &'a [crate::api::subtitles::SubtitleOption],
+) -> Option<&'a crate::api::subtitles::SubtitleOption> {
+    use crate::api::subtitles::iso639_2_for_lang;
+    provider_subs.iter().chain(stream_subs).find(|s| {
+        !s.url.is_empty()
+            && !s.is_none()
+            && s.is_stream_native()
+            && iso639_2_for_lang(if s.code.is_empty() { &s.name } else { &s.code }) == "eng"
+    })
+}
+
+/// Fallback decision when local-audio VAD alignment returns `applied: false` across all
+/// fetched valid subtitle candidates. Ensures Solus never discards a valid track into a
+/// subless video simply because music-heavy/older anime audio prevented a confident VAD lock.
+fn fallback_subtitle_when_vad_inconclusive(
+    candidate_subs: &[(PathBuf, String)],
+    sub_is_native: bool,
+    is_custom_sub: bool,
+    effective_sub_lang: &str,
+    episode: u32,
+) -> (Option<(PathBuf, String)>, String, Option<String>) {
+    let Some(first) = candidate_subs.first().cloned() else {
+        return (
+            None,
+            String::new(),
+            Some(format!(
+                "No {effective_sub_lang} subtitle track was found for Ep {episode} — saved without subtitles."
+            )),
+        );
+    };
+    if is_custom_sub {
+        (
+            Some(first),
+            "Custom ★ (kept verbatim)".to_string(),
+            Some("Custom subtitle auto-sync could not lock to audio — embedded verbatim.".to_string()),
+        )
+    } else if sub_is_native {
+        (Some(first), "Native · 0ms".to_string(), None)
+    } else {
+        (
+            Some(first),
+            "Embedded verbatim (sync inconclusive)".to_string(),
+            Some(format!(
+                "{effective_sub_lang} subtitle sync was inconclusive for Ep {episode} — embedded verbatim."
+            )),
+        )
+    }
+}
+
+/// Task describing an episode to download offline with optional verified & locally-synced subtitles.
 #[derive(Debug, Clone)]
 pub struct DownloadTask {
-    pub anime_id:             i64,
-    pub anime_title:          String,
-    pub episode:              u32,
-    pub stream_url:           String,
-    pub referer:              Option<String>,
-    pub sub_url:              Option<String>,
-    pub sub_mirror_urls:      Vec<String>,
-    pub embed_mode:           SubEmbedMode,
-    pub use_dub:              bool,
-    pub force_ipv4:           bool,
-    pub container_ext:        String,
-    pub concurrent_fragments: u8,
-    pub rate_limit:           Option<String>,
-    pub vault_dir_override:   Option<String>,
+    pub anime_id:               i64,
+    pub anime_title:            String,
+    pub episode:                u32,
+    pub target_height:          Option<u32>,
+    pub stream_url:             String,
+    pub referer:                Option<String>,
+    pub sub_url:                Option<String>,
+    pub sub_mirror_urls:        Vec<String>,
+    /// Language actually resolved (may be the English fallback).
+    pub sub_lang:               &'static str,
+    /// Language the user asked for.
+    pub requested_sub_lang:     &'static str,
+    /// Whether the chosen subtitle is `StreamNative` to the video provider.
+    pub sub_is_native:          bool,
+    /// Optional `StreamNative` English reference URL for Tier-A subtitle-to-subtitle alignment.
+    pub ref_sub_url:            Option<String>,
+    /// Optional English fallback track if the requested non-English track fails the sync identity gate.
+    pub fallback_eng_url:       Option<String>,
+    pub fallback_eng_mirrors:   Vec<String>,
+    pub fallback_eng_is_native: bool,
+    /// Optional local vault path for a user-uploaded custom subtitle file.
+    pub custom_sub_path:        Option<String>,
+    /// Whether to auto-align a user-uploaded custom subtitle against local video audio.
+    pub custom_sub_autosync:    bool,
+    pub embed_mode:             SubEmbedMode,
+    pub use_dub:                bool,
+    pub force_ipv4:             bool,
+    pub container_ext:          String,
+    pub concurrent_fragments:   u8,
+    pub rate_limit:             Option<String>,
+    pub vault_dir_override:     Option<String>,
 }
 
 /// Hardware or fast CPU H.264 encoder available on this host for hardsub burn-in.
@@ -219,6 +316,7 @@ pub struct MediaProbeInfo {
     pub duration_secs:    f64,
     pub video_bitrate_kb: u32,
     pub file_size_bytes:  u64,
+    pub start_time_secs:  f64,
 }
 
 /// Find the host `ffmpeg` binary cleanly across Linux, macOS (Homebrew), and Windows.
@@ -310,13 +408,14 @@ pub async fn probe_media_info(path: &Path) -> MediaProbeInfo {
     let ffprobe = find_ffprobe_bin();
     let mut duration_secs = 0.0_f64;
     let mut total_bps = 0_u64;
+    let mut start_time_secs = 0.0_f64;
 
     if let Ok(output) = Command::new(&ffprobe)
         .args([
             "-v",
             "error",
             "-show_entries",
-            "format=duration,bit_rate",
+            "format=duration,bit_rate,start_time",
             "-of",
             "default=noprint_wrappers=1:nokey=0",
         ])
@@ -339,6 +438,12 @@ pub async fn probe_media_info(path: &Path) -> MediaProbeInfo {
                     if let Ok(b) = val.trim().parse::<u64>() {
                         total_bps = b;
                     }
+                } else if let Some(val) = line.strip_prefix("start_time=") {
+                    if let Ok(st) = val.trim().parse::<f64>() {
+                        if st.is_finite() {
+                            start_time_secs = st;
+                        }
+                    }
                 }
             }
         }
@@ -358,6 +463,7 @@ pub async fn probe_media_info(path: &Path) -> MediaProbeInfo {
         duration_secs,
         video_bitrate_kb,
         file_size_bytes,
+        start_time_secs,
     }
 }
 
@@ -503,10 +609,12 @@ pub fn build_yt_dlp_args(
         force_ipv4,
         has_aria2c,
         None,
+        None,
     )
 }
 
-/// Build high-throughput `yt-dlp` arguments with optional `--limit-rate`.
+/// Build high-throughput `yt-dlp` arguments with optional `--limit-rate` and target height selector.
+#[allow(clippy::too_many_arguments)]
 pub fn build_yt_dlp_args_with_rate_limit(
     stream_url: &str,
     out_path: &str,
@@ -515,6 +623,7 @@ pub fn build_yt_dlp_args_with_rate_limit(
     force_ipv4: bool,
     has_aria2c: bool,
     rate_limit: Option<&str>,
+    target_height: Option<u32>,
 ) -> Vec<String> {
     let frags = concurrent_fragments.clamp(2, 16);
     let mut args = vec![
@@ -537,6 +646,12 @@ pub fn build_yt_dlp_args_with_rate_limit(
         "--referer".to_string(),
         referer.to_string(),
     ];
+    if let Some(h) = target_height.filter(|&h| (144..=4320).contains(&h)) {
+        args.push("-f".to_string());
+        args.push(format!(
+            "bv*[height<={h}]+ba/b[height<={h}]/best[height<={h}]/best"
+        ));
+    }
     if force_ipv4 {
         args.push("--force-ipv4".to_string());
     }
@@ -583,13 +698,15 @@ pub fn normalize_subtitle_for_mux(raw: &str, ext: &str) -> String {
 }
 
 /// Escape a filesystem path for FFmpeg's `subtitles='...'` libass filtergraph argument.
+/// Inside FFmpeg's single-quoted token syntax, backslashes are literal so `'` must close the
+/// single quote, emit an escaped `\'`, and reopen the single quote (`'\\\''`).
 pub fn escape_ffmpeg_sub_filter_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 8);
     for ch in path.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             ':' => out.push_str("\\:"),
-            '\'' => out.push_str("\\'"),
+            '\'' => out.push_str("'\\\\\\''"),
             '[' => out.push_str("\\["),
             ']' => out.push_str("\\]"),
             _ => out.push(ch),
@@ -626,11 +743,13 @@ pub fn build_ffmpeg_mux_args(
         embed_mode,
         HwEncoder::CpuX264,
         None,
+        0.0,
     )
 }
 
 /// Build deterministic `ffmpeg` arguments with explicit encoder profile, VBV bitrate cap,
-/// and live `-progress pipe:1 -nostats` telemetry output.
+/// container timestamp hygiene (`start_time` reset for HLS MPEG-TS), non-Latin burn-in font
+/// fallback, and live `-progress pipe:1 -nostats` telemetry output.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ffmpeg_mux_args_with_profile(
     video_in: &str,
@@ -645,8 +764,11 @@ pub fn build_ffmpeg_mux_args_with_profile(
     embed_mode: SubEmbedMode,
     encoder: HwEncoder,
     bitrate_cap_kbps: Option<u32>,
+    video_start_time_secs: f64,
 ) -> Vec<String> {
     let is_mp4 = container_ext.eq_ignore_ascii_case("mp4");
+    let is_ass = sub_ext.eq_ignore_ascii_case("ass") || sub_ext.eq_ignore_ascii_case("ssa");
+    let reset_pts = video_start_time_secs.abs() > 0.05;
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
@@ -662,6 +784,11 @@ pub fn build_ffmpeg_mux_args_with_profile(
             let cap = bitrate_cap_kbps.unwrap_or(2200).clamp(850, 4500);
             let buf = cap.saturating_mul(2);
             let escaped = escape_ffmpeg_sub_filter_path(sub_in);
+            let sub_vf = if is_ass {
+                format!("setpts=PTS-STARTPTS,subtitles='{escaped}'")
+            } else {
+                format!("setpts=PTS-STARTPTS,subtitles='{escaped}':force_style='FontName=Sans'")
+            };
 
             match encoder {
                 HwEncoder::Vaapi => {
@@ -671,7 +798,7 @@ pub fn build_ffmpeg_mux_args_with_profile(
                         "-i".to_string(),
                         video_in.to_string(),
                         "-vf".to_string(),
-                        format!("subtitles='{escaped}',format=nv12,hwupload"),
+                        format!("{sub_vf},format=nv12,hwupload"),
                         "-c:v".to_string(),
                         "h264_vaapi".to_string(),
                         "-rc_mode".to_string(),
@@ -689,7 +816,7 @@ pub fn build_ffmpeg_mux_args_with_profile(
                         "-i".to_string(),
                         video_in.to_string(),
                         "-vf".to_string(),
-                        format!("subtitles='{escaped}'"),
+                        sub_vf,
                         "-c:v".to_string(),
                         "h264_nvenc".to_string(),
                         "-preset".to_string(),
@@ -713,7 +840,7 @@ pub fn build_ffmpeg_mux_args_with_profile(
                         "-i".to_string(),
                         video_in.to_string(),
                         "-vf".to_string(),
-                        format!("subtitles='{escaped}'"),
+                        sub_vf,
                         "-c:v".to_string(),
                         "h264_videotoolbox".to_string(),
                         "-b:v".to_string(),
@@ -729,7 +856,7 @@ pub fn build_ffmpeg_mux_args_with_profile(
                         "-i".to_string(),
                         video_in.to_string(),
                         "-vf".to_string(),
-                        format!("subtitles='{escaped}'"),
+                        sub_vf,
                         "-c:v".to_string(),
                         "h264_qsv".to_string(),
                         "-preset".to_string(),
@@ -749,7 +876,7 @@ pub fn build_ffmpeg_mux_args_with_profile(
                         "-i".to_string(),
                         video_in.to_string(),
                         "-vf".to_string(),
-                        format!("subtitles='{escaped}'"),
+                        sub_vf,
                         "-c:v".to_string(),
                         "libx264".to_string(),
                         "-preset".to_string(),
@@ -770,9 +897,19 @@ pub fn build_ffmpeg_mux_args_with_profile(
                 }
             }
 
+            if reset_pts {
+                args.extend([
+                    "-af".to_string(),
+                    "asetpts=PTS-STARTPTS".to_string(),
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                ]);
+            } else {
+                args.extend(["-c:a".to_string(), "copy".to_string()]);
+            }
             args.extend([
-                "-c:a".to_string(),
-                "copy".to_string(),
                 "-metadata:s:a:0".to_string(),
                 format!("language={audio_iso_lang}"),
             ]);
@@ -782,7 +919,12 @@ pub fn build_ffmpeg_mux_args_with_profile(
             args.push(output_out.to_string());
         }
         SubEmbedMode::SoftMux => {
-            args.extend(["-i".to_string(), video_in.to_string()]);
+            args.extend([
+                "-fflags".to_string(),
+                "+genpts".to_string(),
+                "-i".to_string(),
+                video_in.to_string(),
+            ]);
             if sub_offset_secs.abs() >= 0.02 {
                 args.extend(["-itsoffset".to_string(), format!("{sub_offset_secs:.3}")]);
             }
@@ -796,7 +938,7 @@ pub fn build_ffmpeg_mux_args_with_profile(
             ]);
             let sub_codec = if is_mp4 {
                 "mov_text"
-            } else if sub_ext.eq_ignore_ascii_case("ass") || sub_ext.eq_ignore_ascii_case("ssa") {
+            } else if is_ass {
                 "ass"
             } else {
                 "srt"
@@ -804,6 +946,8 @@ pub fn build_ffmpeg_mux_args_with_profile(
             args.extend([
                 "-c:s".to_string(),
                 sub_codec.to_string(),
+                "-avoid_negative_ts".to_string(),
+                "make_zero".to_string(),
                 "-metadata:s:a:0".to_string(),
                 format!("language={audio_iso_lang}"),
                 "-metadata:s:s:0".to_string(),
@@ -956,7 +1100,7 @@ pub fn spawn_batch_downloader(
 }
 
 /// Execute an `ffmpeg` command with `-progress pipe:1`, streaming real-time Bar 2 updates
-/// and returning `Ok(())` or `Err(concise_ffmpeg_error)` captured from stderr.
+/// while respecting cancellation and returning `Ok(())` or `Err(concise_ffmpeg_error)`.
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_with_live_progress(
     ffmpeg_cmd: &str,
@@ -964,8 +1108,12 @@ async fn run_ffmpeg_with_live_progress(
     duration_secs: f64,
     base_state: &ActiveDownloadState,
     prefix: &str,
+    cancel_gen: u64,
     tx: &Sender<AppMessage>,
 ) -> Result<(), String> {
+    if current_cancel_gen() != cancel_gen {
+        return Err("Cancelled".to_string());
+    }
     let mut child = Command::new(ffmpeg_cmd)
         .kill_on_drop(true)
         .args(args)
@@ -992,35 +1140,63 @@ async fn run_ffmpeg_with_live_progress(
         })
     });
 
+    let notify = download_cancel_notify();
     if let Some(stdout) = child.stdout.take() {
         let mut parser = FfmpegProgressParser::default();
         let mut lines = BufReader::new(stdout).lines();
         let mut last_emit = Instant::now() - Duration::from_secs(1);
         let mut last_pct = -1.0_f32;
 
-        while let Ok(Some(line)) = lines.next_line().await {
-            if parser.push_line(&line) {
-                let (pct, detail) = parser.snapshot(duration_secs, prefix);
-                let now = Instant::now();
-                if parser.ended
-                    || (pct - last_pct).abs() >= 0.4
-                    || now.duration_since(last_emit) >= Duration::from_millis(140)
-                {
-                    last_emit = now;
-                    last_pct = pct;
-                    let mut st = base_state.clone();
-                    st.proc_pct = pct;
-                    st.proc_detail = detail;
-                    let _ = tx.send(AppMessage::DownloadProgress(st)).await;
+        loop {
+            if current_cancel_gen() != cancel_gen {
+                let _ = child.kill().await;
+                return Err("Cancelled".to_string());
+            }
+            tokio::select! {
+                next = lines.next_line() => {
+                    let Ok(Some(line)) = next else {
+                        break;
+                    };
+                    if parser.push_line(&line) {
+                        let (pct, detail) = parser.snapshot(duration_secs, prefix);
+                        let now = Instant::now();
+                        if parser.ended
+                            || (pct - last_pct).abs() >= 0.4
+                            || now.duration_since(last_emit) >= Duration::from_millis(140)
+                        {
+                            last_emit = now;
+                            last_pct = pct;
+                            let mut st = base_state.clone();
+                            st.proc_pct = pct;
+                            st.proc_detail = detail;
+                            let _ = tx.send(AppMessage::DownloadProgress(st)).await;
+                        }
+                    }
+                }
+                _ = notify.notified() => {
+                    if current_cancel_gen() != cancel_gen {
+                        let _ = child.kill().await;
+                        return Err("Cancelled".to_string());
+                    }
                 }
             }
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    let status = tokio::select! {
+        res = child.wait() => res.map_err(|e| format!("ffmpeg wait failed: {e}"))?,
+        _ = async {
+            loop {
+                if current_cancel_gen() != cancel_gen {
+                    break;
+                }
+                notify.notified().await;
+            }
+        } => {
+            let _ = child.kill().await;
+            return Err("Cancelled".to_string());
+        }
+    };
     let err_tail = if let Some(h) = stderr_task {
         h.await.unwrap_or_default()
     } else {
@@ -1093,7 +1269,14 @@ async fn download_single_episode(
         && task.sub_url.as_deref().is_some_and(|u| !u.is_empty());
     let needs_mux = wants_sub
         && matches!(task.embed_mode, SubEmbedMode::SoftMux | SubEmbedMode::BurnIn);
-    let needs_processing = needs_mux;
+    let needs_processing = wants_sub;
+    let mut effective_sub_lang: &'static str = task.sub_lang;
+    let mut sub_iso: &'static str = crate::api::subtitles::iso639_2_for_lang(effective_sub_lang);
+    let sub_label = if task.sub_lang == task.requested_sub_lang {
+        task.sub_lang.to_string()
+    } else {
+        format!("{} ({} unavailable)", task.sub_lang, task.requested_sub_lang)
+    };
 
     // ALL intermediate artifacts live strictly inside the isolated staging dir
     let raw_video_path = staging.path().join(format!("ep_{:02}.raw.{ext}", task.episode));
@@ -1107,16 +1290,18 @@ async fn download_single_episode(
         .filter(|r| !r.is_empty())
         .unwrap_or("https://zokoanime.video/");
     let frags = task.concurrent_fragments.clamp(2, 16);
-    let sub_summary = if !wants_sub {
+    let mode_short = match task.embed_mode {
+        SubEmbedMode::SoftMux => "Soft-Mux",
+        SubEmbedMode::BurnIn => "Burn-In",
+        SubEmbedMode::Sidecar => "Sidecar",
+        SubEmbedMode::Off => "Off",
+    };
+    let mut sub_summary = if !wants_sub && task.embed_mode != SubEmbedMode::Off {
+        format!("No {} subtitles found", task.requested_sub_lang)
+    } else if !wants_sub {
         "No Subtitles".to_string()
     } else {
-        let mode_short = match task.embed_mode {
-            SubEmbedMode::SoftMux => "Soft-Mux",
-            SubEmbedMode::BurnIn => "Burn-In",
-            SubEmbedMode::Sidecar => "Sidecar",
-            SubEmbedMode::Off => "Off",
-        };
-        format!("English · {mode_short}")
+        format!("{sub_label} · {mode_short}")
     };
 
     let make_state = |stage: DownloadStage, dl_pct: f32, dl_detail: String, proc_pct: f32, proc_detail: String| {
@@ -1147,8 +1332,8 @@ async fn download_single_episode(
         )))
         .await;
 
-    // 1. Start 16x parallel video download IMMEDIATELY (zero pre-download freeze!)
-    //    Meanwhile fetch/copy the tiny verified 0ms English subtitle in parallel!
+    // 1. Start parallel video download IMMEDIATELY (zero pre-download freeze!)
+    //    Meanwhile fetch/copy the requested subtitle candidates (+ optional ref English anchor) in parallel!
     let mut candidate_sub_urls: Vec<String> = Vec::new();
     if let Some(ref primary) = task.sub_url {
         if !primary.is_empty() {
@@ -1164,17 +1349,30 @@ async fn download_single_episode(
         let stage_dir = staging.path().to_path_buf();
         let ep_num = task.episode;
         let ipv4 = task.force_ipv4;
+        let fetch_iso = sub_iso;
+        let primary_is_native = task.sub_is_native;
+        let primary_is_custom = task.custom_sub_path.is_some();
         Some(tokio::spawn(async move {
             let client = crate::api::subtitles::build_http_client(ipv4, 8);
-            for cand in &candidate_sub_urls {
-                let raw_opt = if !cand.starts_with("http://") && !cand.starts_with("https://") {
-                    tokio::fs::read_to_string(cand).await.ok()
+            let mut fetched: Vec<(PathBuf, String, bool)> = Vec::new();
+            let fetch_deadline = Instant::now() + Duration::from_secs(18);
+            for (idx, cand) in candidate_sub_urls.iter().enumerate() {
+                if fetched.len() >= 3 || Instant::now() >= fetch_deadline {
+                    break;
+                }
+                let is_local = !cand.starts_with("http://") && !cand.starts_with("https://");
+                let raw_opt = if is_local {
+                    tokio::fs::read(cand)
+                        .await
+                        .ok()
+                        .map(|b| crate::services::subsync::decode_subtitle_bytes_for_lang(&b, Some(fetch_iso)))
                 } else {
-                    crate::services::subsync::download_subtitle_text_smart_for_lang(
+                    crate::services::subsync::download_subtitle_text_smart_for_lang_and_ep(
                         &client,
                         cand,
                         8,
-                        Some("eng"),
+                        Some(fetch_iso),
+                        Some(ep_num),
                     )
                     .await
                     .ok()
@@ -1183,19 +1381,70 @@ async fn download_single_episode(
                     if crate::services::subsync::is_valid_subtitle_content(&raw_text) {
                         let real_ext = crate::services::subsync::subtitle_ext_for_content(&raw_text);
                         let normalized = normalize_subtitle_for_mux(&raw_text, real_ext);
-                        let sub_file = stage_dir.join(format!("ep_{:02}.eng.{real_ext}", ep_num));
+                        let sub_file =
+                            stage_dir.join(format!("ep_{:02}.{fetch_iso}.cand{idx}.{real_ext}", ep_num));
                         if !normalized.trim().is_empty()
                             && tokio::fs::write(&sub_file, normalized.as_bytes()).await.is_ok()
                         {
-                            return Some((sub_file, real_ext.to_string()));
+                            let cand_native = idx == 0 && primary_is_native;
+                            fetched.push((sub_file, real_ext.to_string(), cand_native));
+                            // Short-circuit immediately once a verified native or custom primary succeeds.
+                            if idx == 0 && (primary_is_native || primary_is_custom || is_local) {
+                                break;
+                            }
                         }
                     }
                 }
             }
-            None
+            fetched
         }))
     } else {
         None
+    };
+
+    let ref_fetch_handle = if wants_sub {
+        if let Some(ref ref_url) = task.ref_sub_url {
+            if !ref_url.is_empty() {
+                let ref_url = ref_url.clone();
+                let ipv4 = task.force_ipv4;
+                Some(tokio::spawn(async move {
+                    if !ref_url.starts_with("http://") && !ref_url.starts_with("https://") {
+                        tokio::fs::read(&ref_url)
+                            .await
+                            .ok()
+                            .map(|b| crate::services::subsync::decode_subtitle_bytes_for_lang(&b, Some("eng")))
+                    } else {
+                        let client = crate::api::subtitles::build_http_client(ipv4, 8);
+                        crate::services::subsync::download_subtitle_text_smart_for_lang_and_ep(
+                            &client,
+                            &ref_url,
+                            8,
+                            Some("eng"),
+                            Some(task.episode),
+                        )
+                        .await
+                        .ok()
+                    }
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Helper closure to abort background subtitle fetches cleanly before StagingDirGuard drops.
+    let abort_bg_fetches = |sh: &Option<tokio::task::JoinHandle<Vec<(PathBuf, String, bool)>>>,
+                            rh: &Option<tokio::task::JoinHandle<Option<String>>>| {
+        if let Some(h) = sh {
+            h.abort();
+        }
+        if let Some(h) = rh {
+            h.abort();
+        }
     };
 
     // 2. Full-speed video download into staging dir via yt-dlp (-N 16) or multi-threaded ffmpeg
@@ -1220,6 +1469,7 @@ async fn download_single_episode(
             task.force_ipv4,
             has_aria2c,
             task.rate_limit.as_deref(),
+            task.target_height,
         );
         let mut child = match Command::new(&yt_cmd)
             .kill_on_drop(true)
@@ -1230,6 +1480,7 @@ async fn download_single_episode(
         {
             Ok(c) => c,
             Err(e) => {
+                abort_bg_fetches(&sub_fetch_handle, &ref_fetch_handle);
                 let _ = tx
                     .send(AppMessage::DownloadFailed(
                         task.anime_id,
@@ -1289,6 +1540,7 @@ async fn download_single_episode(
                 }
             } => {
                 let _ = child.kill().await;
+                abort_bg_fetches(&sub_fetch_handle, &ref_fetch_handle);
                 return;
             }
         }
@@ -1328,6 +1580,7 @@ async fn download_single_episode(
         {
             Ok(c) => c,
             Err(e) => {
+                abort_bg_fetches(&sub_fetch_handle, &ref_fetch_handle);
                 let _ = tx
                     .send(AppMessage::DownloadFailed(
                         task.anime_id,
@@ -1357,6 +1610,9 @@ async fn download_single_episode(
                 let mut lines = BufReader::new(stdout).lines();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if current_cancel_gen() != cancel_gen {
+                        break;
+                    }
                     if parser.push_line(&line)
                         && (parser.ended || last_emit.elapsed() >= Duration::from_millis(200))
                     {
@@ -1375,13 +1631,34 @@ async fn download_single_episode(
             });
         }
 
-        match child.wait().await {
-            Ok(status) => status.success(),
-            Err(_) => false,
+        let notify = download_cancel_notify();
+        tokio::select! {
+            res = child.wait() => match res {
+                Ok(status) => status.success(),
+                Err(_) => false,
+            },
+            _ = async {
+                loop {
+                    if current_cancel_gen() != cancel_gen {
+                        break;
+                    }
+                    notify.notified().await;
+                }
+            } => {
+                let _ = child.kill().await;
+                abort_bg_fetches(&sub_fetch_handle, &ref_fetch_handle);
+                return;
+            }
         }
     };
 
+    if current_cancel_gen() != cancel_gen {
+        abort_bg_fetches(&sub_fetch_handle, &ref_fetch_handle);
+        return;
+    }
+
     if !download_ok || !raw_video_path.exists() {
+        abort_bg_fetches(&sub_fetch_handle, &ref_fetch_handle);
         let _ = tx
             .send(AppMessage::DownloadFailed(
                 task.anime_id,
@@ -1397,23 +1674,246 @@ async fn download_single_episode(
     let probe = probe_media_info(&raw_video_path).await;
     let dl_complete_detail = format!("Complete ✓ ({})", format_bytes_human(probe.file_size_bytes));
 
-    // Await the concurrent verified English subtitle fetch (already done while video downloaded!)
-    let downloaded_sub: Option<(PathBuf, String)> = match sub_fetch_handle {
+    // Await the concurrent subtitle fetch(es) (already done while video downloaded!)
+    let candidate_subs_tagged: Vec<(PathBuf, String, bool)> = match sub_fetch_handle {
+        Some(h) => h.await.ok().unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let candidate_subs: Vec<(PathBuf, String)> = candidate_subs_tagged
+        .iter()
+        .map(|(p, e, _)| (p.clone(), e.clone()))
+        .collect();
+    let first_cand_is_native = candidate_subs_tagged
+        .first()
+        .is_some_and(|(_, _, native)| *native);
+    let ref_sub_text: Option<String> = match ref_fetch_handle {
         Some(h) => h.await.ok().flatten(),
         None => None,
     };
 
-    // 3. Universal FFmpeg Lossless Soft-Mux or Fast Size-Capped Burn-In (English 0ms native!)
+    if current_cancel_gen() != cancel_gen {
+        return;
+    }
+
+    let audio_iso = if task.use_dub { "eng" } else { "jpn" };
+
+    // 2b. Full-Episode Local-File Subtitle Sync against the exact downloaded video on disk!
+    //     Runs for ALL modes (SoftMux, BurnIn, Sidecar) so every output file is 0ms-synced.
+    let mut downloaded_sub: Option<(PathBuf, String)> = None;
+    let mut sync_badge = String::new();
+    let mut sub_warning_note: Option<String> = None;
+    let is_custom_sub = task.custom_sub_path.is_some();
+    if wants_sub && !candidate_subs_tagged.is_empty() {
+        if is_custom_sub && !task.custom_sub_autosync {
+            // User explicitly asked to keep their custom subtitle timestamps verbatim.
+            downloaded_sub = candidate_subs.first().cloned();
+            sync_badge = "Custom ★ (verbatim)".to_string();
+        } else {
+            let _ = tx
+                .send(AppMessage::DownloadProgress(ActiveDownloadState {
+                    anime_id: task.anime_id,
+                    episode: task.episode,
+                    stage: DownloadStage::Syncing,
+                    dl_pct: 100.0,
+                    dl_detail: dl_complete_detail.clone(),
+                    proc_pct: 12.0,
+                    proc_detail: format!("Syncing {effective_sub_lang} subtitles to local audio…"),
+                    needs_processing,
+                    sub_summary: sub_summary.clone(),
+                }))
+                .await;
+
+            let local_vad = crate::services::subsync::extract_full_local_audio_vad(
+                &raw_video_path,
+                Some(audio_iso),
+            )
+            .await;
+
+            if current_cancel_gen() != cancel_gen {
+                return;
+            }
+
+            match local_vad {
+                Ok((ref vad_spans, ref env_10hz, ref fine_50hz)) => {
+                    for (cand_path, cand_ext, cand_is_native) in &candidate_subs_tagged {
+                        let Ok(raw_txt) = tokio::fs::read_to_string(cand_path).await else {
+                            continue;
+                        };
+                        let outcome = crate::services::subsync::align_subtitle_text_against_spans(
+                            &raw_txt,
+                            vad_spans,
+                            env_10hz,
+                            fine_50hz,
+                            ref_sub_text.as_deref(),
+                            *cand_is_native,
+                        );
+                        if outcome.applied {
+                            let normalized = normalize_subtitle_for_mux(&outcome.synced_text, cand_ext);
+                            if !normalized.trim().is_empty()
+                                && tokio::fs::write(cand_path, normalized.as_bytes()).await.is_ok()
+                            {
+                                sync_badge = if outcome.untouched_native {
+                                    "Synced ✓ (0ms)".to_string()
+                                } else if outcome.piecewise_cuts >= 2 {
+                                    format!("Synced ✓ ({} cuts)", outcome.piecewise_cuts)
+                                } else {
+                                    format!("Synced ✓ ({:+.2}s)", outcome.offset_seconds)
+                                };
+                                downloaded_sub = Some((cand_path.clone(), cand_ext.clone()));
+                                break;
+                            }
+                        }
+                    }
+
+                    // Native tracks match the stream timeline by definition — preserve verbatim immediately.
+                    if downloaded_sub.is_none() && first_cand_is_native && !is_custom_sub {
+                        let (fb, badge, note) = fallback_subtitle_when_vad_inconclusive(
+                            &candidate_subs,
+                            true,
+                            false,
+                            effective_sub_lang,
+                            task.episode,
+                        );
+                        downloaded_sub = fb;
+                        sync_badge = badge;
+                        sub_warning_note = note;
+                    }
+
+                    // For user-uploaded custom subtitles, fall back to verbatim if auto-sync cannot lock.
+                    if downloaded_sub.is_none() && is_custom_sub {
+                        let (fb, badge, note) = fallback_subtitle_when_vad_inconclusive(
+                            &candidate_subs,
+                            false,
+                            true,
+                            effective_sub_lang,
+                            task.episode,
+                        );
+                        downloaded_sub = fb;
+                        sync_badge = badge;
+                        sub_warning_note = note;
+                    }
+
+                    // If requested non-English track failed local sync across all mirrors, try verified English fallback!
+                    if downloaded_sub.is_none()
+                        && effective_sub_lang != "English"
+                        && task.fallback_eng_url.is_some()
+                    {
+                        let mut eng_cands: Vec<String> = Vec::new();
+                        if let Some(ref primary) = task.fallback_eng_url {
+                            if !primary.is_empty() {
+                                eng_cands.push(primary.clone());
+                            }
+                        }
+                        for m in &task.fallback_eng_mirrors {
+                            if !m.is_empty() && !eng_cands.contains(m) {
+                                eng_cands.push(m.clone());
+                            }
+                        }
+                        let client = crate::api::subtitles::build_http_client(task.force_ipv4, 8);
+                        for (idx, cand) in eng_cands.iter().take(3).enumerate() {
+                            if current_cancel_gen() != cancel_gen {
+                                return;
+                            }
+                            let raw_opt = if !cand.starts_with("http://") && !cand.starts_with("https://") {
+                                tokio::fs::read(cand)
+                                    .await
+                                    .ok()
+                                    .map(|b| crate::services::subsync::decode_subtitle_bytes_for_lang(&b, Some("eng")))
+                            } else {
+                                crate::services::subsync::download_subtitle_text_smart_for_lang_and_ep(
+                                    &client,
+                                    cand,
+                                    8,
+                                    Some("eng"),
+                                    Some(task.episode),
+                                )
+                                .await
+                                .ok()
+                            };
+                            let Some(raw_txt) = raw_opt else {
+                                continue;
+                            };
+                            if !crate::services::subsync::is_valid_subtitle_content(&raw_txt) {
+                                continue;
+                            }
+                            let real_ext = crate::services::subsync::subtitle_ext_for_content(&raw_txt);
+                            let eng_is_native = idx == 0 && task.fallback_eng_is_native;
+                            let outcome = crate::services::subsync::align_subtitle_text_against_spans(
+                                &raw_txt,
+                                vad_spans,
+                                env_10hz,
+                                fine_50hz,
+                                ref_sub_text.as_deref(),
+                                eng_is_native,
+                            );
+                            if outcome.applied {
+                                let normalized = normalize_subtitle_for_mux(&outcome.synced_text, real_ext);
+                                let sub_file = staging
+                                    .path()
+                                    .join(format!("ep_{:02}.eng.fallback{idx}.{real_ext}", task.episode));
+                                if !normalized.trim().is_empty()
+                                    && tokio::fs::write(&sub_file, normalized.as_bytes()).await.is_ok()
+                                {
+                                    effective_sub_lang = "English";
+                                    sub_iso = "eng";
+                                    sub_summary = format!(
+                                        "English ({} sync mismatch) · {mode_short}",
+                                        task.requested_sub_lang
+                                    );
+                                    sync_badge = "Fallback English synced ✓".to_string();
+                                    sub_warning_note = Some(format!(
+                                        "{} subtitles could not be synced on Ep {} — embedded synced English fallback instead.",
+                                        task.requested_sub_lang, task.episode
+                                    ));
+                                    downloaded_sub = Some((sub_file, real_ext.to_string()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Never discard a valid subtitle track to None when VAD correlation was inconclusive:
+                    // keep the best valid candidate verbatim with a clear warning notice.
+                    if downloaded_sub.is_none() {
+                        let (fb, badge, note) = fallback_subtitle_when_vad_inconclusive(
+                            &candidate_subs,
+                            first_cand_is_native,
+                            is_custom_sub,
+                            effective_sub_lang,
+                            task.episode,
+                        );
+                        downloaded_sub = fb;
+                        sync_badge = badge;
+                        sub_warning_note = note;
+                    }
+                }
+                Err(_) => {
+                    // Local audio decode unavailable (e.g. silent clip): keep primary candidate untouched
+                    downloaded_sub = candidate_subs.first().cloned();
+                    sync_badge = "Sync skipped (no audio)".to_string();
+                }
+            }
+        }
+    } else if wants_sub && candidate_subs_tagged.is_empty() {
+        sub_warning_note = Some(format!(
+            "No {} subtitle track was found for Ep {} — saved without subtitles.",
+            task.requested_sub_lang, task.episode
+        ));
+    }
+
+    // 3. Universal FFmpeg Lossless Soft-Mux or Fast Size-Capped Burn-In
     let mut produced_in_staging = raw_video_path.clone();
     let mut keep_sidecar_sub = task.embed_mode == SubEmbedMode::Sidecar;
     let mut mux_diag_err: Option<String> = None;
 
+    if current_cancel_gen() != cancel_gen {
+        return;
+    }
+
     if needs_mux {
         if let Some((ref sub_path, ref sub_ext)) = downloaded_sub {
             let ffmpeg_cmd = find_ffmpeg_bin();
-            let audio_iso = if task.use_dub { "eng" } else { "jpn" };
-            let sub_iso = "eng";
-            let track_title = "English";
+            let track_title = effective_sub_lang;
             let is_burn = task.embed_mode == SubEmbedMode::BurnIn;
             let is_mp4 = ext.eq_ignore_ascii_case("mp4");
 
@@ -1427,18 +1927,18 @@ async fn download_single_episode(
                     let clean_srt = crate::services::subsync::convert_subtitle_to_clean_srt(&sub_txt);
                     let srt_path = staging
                         .path()
-                        .join(format!("ep_{:02}.eng.clean.srt", task.episode));
+                        .join(format!("ep_{:02}.{sub_iso}.clean.srt", task.episode));
                     if !clean_srt.trim().is_empty()
                         && tokio::fs::write(&srt_path, clean_srt.as_bytes()).await.is_ok()
                     {
                         effective_sub_path = srt_path;
                         effective_sub_ext = "srt".to_string();
                     }
-                } else if is_burn && sub_ext.eq_ignore_ascii_case("ass") {
+                } else if is_burn && (sub_ext.eq_ignore_ascii_case("ass") || sub_ext.eq_ignore_ascii_case("ssa")) {
                     let clean_ass = crate::services::subsync::sanitize_ass_for_burnin(&sub_txt);
                     let ass_path = staging
                         .path()
-                        .join(format!("ep_{:02}.eng.burn.ass", task.episode));
+                        .join(format!("ep_{:02}.{sub_iso}.burn.ass", task.episode));
                     if tokio::fs::write(&ass_path, clean_ass.as_bytes()).await.is_ok() {
                         effective_sub_path = ass_path;
                     }
@@ -1463,18 +1963,27 @@ async fn download_single_episode(
                 HwEncoder::CpuX264
             };
             let prefix = if is_burn {
-                format!("English [{}]", chosen_enc.label())
+                format!("{track_title} [{}]", chosen_enc.label())
             } else {
-                "Soft-Mux English".to_string()
+                format!("Soft-Mux {track_title}")
             };
 
-            let base_proc_state = make_state(
+            let start_detail = if sync_badge.is_empty() {
+                format!("Starting {prefix}…")
+            } else {
+                format!("{sync_badge} · Starting {prefix}…")
+            };
+            let base_proc_state = ActiveDownloadState {
+                anime_id: task.anime_id,
+                episode: task.episode,
                 stage,
-                100.0,
-                dl_complete_detail.clone(),
-                0.0,
-                format!("Starting {prefix}…"),
-            );
+                dl_pct: 100.0,
+                dl_detail: dl_complete_detail.clone(),
+                proc_pct: 0.0,
+                proc_detail: start_detail,
+                needs_processing,
+                sub_summary: sub_summary.clone(),
+            };
             let _ = tx
                 .send(AppMessage::DownloadProgress(base_proc_state.clone()))
                 .await;
@@ -1492,6 +2001,7 @@ async fn download_single_episode(
                 task.embed_mode,
                 chosen_enc,
                 cap_kbps,
+                probe.start_time_secs,
             );
             let mut mux_res = run_ffmpeg_with_live_progress(
                 &ffmpeg_cmd,
@@ -1499,16 +2009,20 @@ async fn download_single_episode(
                 probe.duration_secs,
                 &base_proc_state,
                 &prefix,
+                cancel_gen,
                 &tx,
             )
             .await;
+            if current_cancel_gen() != cancel_gen {
+                return;
+            }
             let mut mux_ok = mux_res.is_ok()
                 && std::fs::metadata(&staged_out_path).is_ok_and(|m| m.len() > 0);
 
             // Recovery 1: Automatic safe CPU fallback if a hardware GPU encoder rejected this stream
             if !mux_ok && is_burn && chosen_enc != HwEncoder::CpuX264 {
                 let _ = tokio::fs::remove_file(&staged_out_path).await;
-                let cpu_prefix = format!("English [{}]", HwEncoder::CpuX264.label());
+                let cpu_prefix = format!("{track_title} [{}]", HwEncoder::CpuX264.label());
                 let cpu_args = build_ffmpeg_mux_args_with_profile(
                     &raw_video_str,
                     &sub_in_str,
@@ -1522,6 +2036,7 @@ async fn download_single_episode(
                     task.embed_mode,
                     HwEncoder::CpuX264,
                     cap_kbps,
+                    probe.start_time_secs,
                 );
                 mux_res = run_ffmpeg_with_live_progress(
                     &ffmpeg_cmd,
@@ -1529,9 +2044,13 @@ async fn download_single_episode(
                     probe.duration_secs,
                     &base_proc_state,
                     &cpu_prefix,
+                    cancel_gen,
                     &tx,
                 )
                 .await;
+                if current_cancel_gen() != cancel_gen {
+                    return;
+                }
                 mux_ok = mux_res.is_ok()
                     && std::fs::metadata(&staged_out_path).is_ok_and(|m| m.len() > 0);
             }
@@ -1542,13 +2061,13 @@ async fn download_single_episode(
                     let clean_srt = crate::services::subsync::convert_subtitle_to_clean_srt(&raw_sub_txt);
                     let retry_srt = staging
                         .path()
-                        .join(format!("ep_{:02}.eng.recovery.srt", task.episode));
+                        .join(format!("ep_{:02}.{sub_iso}.recovery.srt", task.episode));
                     if !clean_srt.trim().is_empty()
                         && tokio::fs::write(&retry_srt, clean_srt.as_bytes()).await.is_ok()
                     {
                         let _ = tokio::fs::remove_file(&staged_out_path).await;
                         let retry_str = retry_srt.to_string_lossy().into_owned();
-                        let retry_prefix = "English [SRT recovery]";
+                        let retry_prefix = format!("{track_title} [SRT recovery]");
                         let retry_args = build_ffmpeg_mux_args_with_profile(
                             &raw_video_str,
                             &retry_str,
@@ -1562,16 +2081,21 @@ async fn download_single_episode(
                             task.embed_mode,
                             HwEncoder::CpuX264,
                             cap_kbps,
+                            probe.start_time_secs,
                         );
                         mux_res = run_ffmpeg_with_live_progress(
                             &ffmpeg_cmd,
                             &retry_args,
                             probe.duration_secs,
                             &base_proc_state,
-                            retry_prefix,
+                            &retry_prefix,
+                            cancel_gen,
                             &tx,
                         )
                         .await;
+                        if current_cancel_gen() != cancel_gen {
+                            return;
+                        }
                         mux_ok = mux_res.is_ok()
                             && std::fs::metadata(&staged_out_path).is_ok_and(|m| m.len() > 0);
                     }
@@ -1591,20 +2115,30 @@ async fn download_single_episode(
         }
     }
 
+    if current_cancel_gen() != cancel_gen {
+        return;
+    }
+
     // 4. Atomically move ONLY the single finished video (plus optional Sidecar sub) into vault!
     let final_note = if let Some(ref err) = mux_diag_err {
         format!("Saved video + sidecar (FFmpeg embed skipped: {err})")
+    } else if !sync_badge.is_empty() {
+        format!("{sync_badge} · Moving to vault…")
     } else {
         "Moving finished episode to vault…".to_string()
     };
     let _ = tx
-        .send(AppMessage::DownloadProgress(make_state(
-            DownloadStage::Finalizing,
-            100.0,
-            dl_complete_detail,
-            100.0,
-            final_note,
-        )))
+        .send(AppMessage::DownloadProgress(ActiveDownloadState {
+            anime_id: task.anime_id,
+            episode: task.episode,
+            stage: DownloadStage::Finalizing,
+            dl_pct: 100.0,
+            dl_detail: dl_complete_detail,
+            proc_pct: 100.0,
+            proc_detail: final_note,
+            needs_processing,
+            sub_summary: sub_summary.clone(),
+        }))
         .await;
 
     let moved_ok = move_file_into_vault(&produced_in_staging, &final_output)
@@ -1612,7 +2146,7 @@ async fn download_single_episode(
         .is_ok();
     if moved_ok && keep_sidecar_sub {
         if let Some((ref sub_path, ref sub_ext)) = downloaded_sub {
-            let sidecar_dst = vault.join(format!("Episode_{:02}.eng.{sub_ext}", task.episode));
+            let sidecar_dst = vault.join(format!("Episode_{:02}.{sub_iso}.{sub_ext}", task.episode));
             let _ = move_file_into_vault(sub_path, &sidecar_dst).await;
         }
     }
@@ -1640,7 +2174,7 @@ async fn download_single_episode(
                 task.anime_id,
                 task.episode,
                 final_output_str,
-                mux_diag_err,
+                mux_diag_err.or(sub_warning_note),
             ))
             .await;
     } else {
@@ -1839,6 +2373,7 @@ mod tests {
             SubEmbedMode::BurnIn,
             HwEncoder::CpuX264,
             Some(1680),
+            0.0,
         );
         assert!(burn.contains(&"libx264".to_string()));
         assert!(burn.contains(&"superfast".to_string()));
@@ -1847,7 +2382,84 @@ mod tests {
         assert!(burn.contains(&"-maxrate".to_string()));
         assert!(burn.contains(&"1680k".to_string()));
         assert!(burn.contains(&"pipe:1".to_string()));
-        assert!(burn.iter().any(|a| a.starts_with("subtitles='")));
+        assert!(burn.iter().any(|a| a.contains("setpts=PTS-STARTPTS,subtitles='")));
+    }
+
+    #[test]
+    fn test_pick_download_subtitle_language_and_fallback() {
+        use crate::api::subtitles::{SubtitleOption, SubtitleSource};
+        let opt = |code: &str, url: &str, source| SubtitleOption {
+            code: code.into(),
+            name: String::new(),
+            stream_label: String::new(),
+            url: url.into(),
+            source,
+            mirror_urls: Vec::new(),
+            provider_tag: None,
+        };
+        let native = [opt("eng", "en.vtt", SubtitleSource::StreamNative)];
+        let verified = [
+            opt("eng", "en2.srt", SubtitleSource::ImdbExact),
+            opt("spa", "es.srt", SubtitleSource::ImdbExact),
+        ];
+        let pick = |lang| {
+            pick_download_subtitle(&native, &verified, lang).map(|(s, l)| (s.url.clone(), l))
+        };
+        assert_eq!(pick("Spanish"), Some(("es.srt".to_string(), "Spanish")));
+        assert_eq!(pick("English"), Some(("en.vtt".to_string(), "English")));
+        assert_eq!(pick("French"), Some(("en.vtt".to_string(), "English")));
+        assert!(pick_download_subtitle(&[], &[], "Spanish").is_none());
+        assert_eq!(
+            pick_native_english_ref(&native, &verified).map(|s| s.url.as_str()),
+            Some("en.vtt")
+        );
+        assert_eq!(crate::state::download_sub_lang_from_default("Spanish"), "Spanish");
+        assert_eq!(crate::state::download_sub_lang_from_default("none"), "English");
+    }
+
+    #[test]
+    fn test_ffmpeg_mux_args_timestamp_hygiene_and_non_latin_burnin() {
+        let soft = build_ffmpeg_mux_args(
+            "/tmp/ep1.raw.mp4",
+            "/tmp/ep1.spa.srt",
+            "srt",
+            "/tmp/ep1.mp4",
+            "mp4",
+            "jpn",
+            "spa",
+            "Spanish",
+            0.0,
+            SubEmbedMode::SoftMux,
+        );
+        assert!(soft.contains(&"-fflags".to_string()));
+        assert!(soft.contains(&"+genpts".to_string()));
+        assert!(soft.contains(&"-avoid_negative_ts".to_string()));
+        assert!(soft.contains(&"make_zero".to_string()));
+        assert!(soft.contains(&"language=spa".to_string()));
+        assert!(soft.contains(&"title=Spanish".to_string()));
+
+        let burn_ara = build_ffmpeg_mux_args_with_profile(
+            "/tmp/ep1.raw.mp4",
+            "/tmp/ep1.ara.srt",
+            "srt",
+            "/tmp/ep1.mp4",
+            "mp4",
+            "jpn",
+            "ara",
+            "Arabic",
+            0.0,
+            SubEmbedMode::BurnIn,
+            HwEncoder::CpuX264,
+            Some(1800),
+            1.4,
+        );
+        assert!(
+            burn_ara
+                .iter()
+                .any(|a| a.contains("setpts=PTS-STARTPTS,subtitles='") && a.contains("force_style='FontName=Sans'"))
+        );
+        assert!(burn_ara.contains(&"asetpts=PTS-STARTPTS".to_string()));
+        assert!(burn_ara.contains(&"aac".to_string()));
     }
 
     #[test]
@@ -1965,6 +2577,7 @@ mod tests {
             SubEmbedMode::BurnIn,
             HwEncoder::CpuX264,
             Some(1200),
+            0.0,
         );
         let output = std::process::Command::new(&ffmpeg)
             .args(&args)
@@ -1979,5 +2592,49 @@ mod tests {
         assert!(parser.ended, "burn-in progress stream must reach progress=end");
         assert!(std::fs::metadata(&out_mp4).unwrap().len() > 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fallback_subtitle_preserves_valid_track_when_vad_inconclusive() {
+        let cands = vec![(PathBuf::from("/tmp/ep_01.ara.vtt"), "vtt".to_string())];
+
+        // Native stream subtitle is kept verbatim at 0ms with no scary warning
+        let (sub_n, badge_n, note_n) =
+            fallback_subtitle_when_vad_inconclusive(&cands, true, false, "Arabic", 1);
+        assert_eq!(sub_n.as_ref().map(|p| p.1.as_str()), Some("vtt"));
+        assert_eq!(badge_n, "Native · 0ms");
+        assert!(note_n.is_none());
+
+        // External subtitle is kept verbatim with an honest notice (never dropped to None)
+        let (sub_e, badge_e, note_e) =
+            fallback_subtitle_when_vad_inconclusive(&cands, false, false, "Arabic", 1);
+        assert_eq!(sub_e.as_ref().map(|p| p.1.as_str()), Some("vtt"));
+        assert_eq!(badge_e, "Embedded verbatim (sync inconclusive)");
+        assert!(note_e.as_deref().unwrap_or("").contains("embedded verbatim"));
+
+        // Empty candidates still reports none with warning
+        let (sub_empty, _, note_empty) =
+            fallback_subtitle_when_vad_inconclusive(&[], false, false, "Arabic", 1);
+        assert!(sub_empty.is_none());
+        assert!(note_empty.is_some());
+    }
+
+    #[test]
+    fn test_audit_regressions_escape_quote_and_ytdlp_height_cap() {
+        let escaped = escape_ffmpeg_sub_filter_path("/Users/O'Neill/Movies/ep1.srt");
+        assert_eq!(escaped, "/Users/O'\\\\\\''Neill/Movies/ep1.srt");
+
+        let args = build_yt_dlp_args_with_rate_limit(
+            "https://cdn.example/master.m3u8",
+            "/tmp/ep1.raw.mp4",
+            "https://example.com/",
+            8,
+            false,
+            false,
+            None,
+            Some(480),
+        );
+        let f_pos = args.iter().position(|a| a == "-f").expect("expected -f height cap");
+        assert!(args[f_pos + 1].contains("height<=480"));
     }
 }

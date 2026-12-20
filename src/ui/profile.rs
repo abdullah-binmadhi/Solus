@@ -193,7 +193,7 @@ fn render_single_card(
     } else {
         theme.border_idle
     };
-    let card_bg = if is_selected { BG_CARD_SELECTED } else { BG_CARD };
+    let _card_bg = if is_selected { BG_CARD_SELECTED } else { BG_CARD };
 
     let status_tag = if summary.is_active && is_selected {
         " ACTIVE · SELECTED "

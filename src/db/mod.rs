@@ -495,6 +495,38 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     let _ = sqlx::query("DELETE FROM anime_provider_sub_delays WHERE ABS(delay_ms) >= 90000;")
         .execute(pool)
         .await;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS custom_subtitles (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            anime_id    INTEGER NOT NULL,
+            episode     INTEGER NOT NULL,
+            lang_code   TEXT    NOT NULL,
+            lang_name   TEXT    NOT NULL,
+            file_path   TEXT    NOT NULL,
+            auto_sync   INTEGER NOT NULL DEFAULT 1,
+            added_at    INTEGER NOT NULL
+        );",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_custom_subs_anime_ep ON custom_subtitles(anime_id, episode);",
+    )
+    .execute(pool)
+    .await?;
+    let _ = sqlx::query(
+        "DELETE FROM custom_subtitles
+         WHERE id NOT IN (SELECT MAX(id) FROM custom_subtitles GROUP BY file_path);",
+    )
+    .execute(pool)
+    .await;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_subs_file_path ON custom_subtitles(file_path);",
+    )
+    .execute(pool)
+    .await?;
+
     let _ = sqlx::query("PRAGMA user_version = 7;").execute(pool).await;
 
     Ok(())
@@ -533,6 +565,7 @@ mod tests {
         assert!(tables.contains(&"playlist_items".to_string()));
         assert!(tables.contains(&"profile_playback_settings".to_string()));
         assert!(tables.contains(&"anime_subtitle_offsets".to_string()));
+        assert!(tables.contains(&"custom_subtitles".to_string()));
     }
 
     #[tokio::test]

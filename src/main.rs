@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 mod api;
 mod config;
 mod db;
@@ -243,6 +245,22 @@ enum AppMessage {
     DownloadComplete(i64, u32, String, Option<String>),
     /// Background episode download failed (anime_id, episode, error)
     DownloadFailed(i64, u32, String),
+    /// Result of live API key verification for an optional Tier-2 subtitle provider
+    SubApiKeyVerified {
+        provider: config::SubtitleApiProvider,
+        key: String,
+        result: Result<String, String>,
+    },
+    /// Background pre-download subtitle availability probe finished
+    DownloadSubProbeReady {
+        probe_seq: u64,
+        anime_id: i64,
+        episode: u32,
+        use_dub: bool,
+        is_hardsub_only: bool,
+        tracks: Vec<state::DetectedSubTrack>,
+        available_heights: Vec<u32>,
+    },
     /// MyAnimeList ID resolved for an anime (anime_id, mal_id)
     AnimeMalIdReady(i64, i64),
     /// Viewing telemetry and taste analytics loaded from local SQLite
@@ -486,6 +504,7 @@ async fn main() -> anyhow::Result<()> {
         if t.is_empty() { None } else { Some(t) }
     });
     let mut cfg = config::Config::load().context("Failed to load config")?;
+    api::subtitles::sync_subtitle_provider_keys(cfg.subtitle_provider_keys());
     let db_path = config::Config::db_path().context("Failed to resolve DB path")?;
     let pool    = db::init(db_path.to_str().unwrap_or(":memory:"))
         .await
@@ -1945,6 +1964,7 @@ async fn main() -> anyhow::Result<()> {
                         api::subtitles::SubtitleOption::ensure_none_option_first(&mut info.subtitles);
                         state.playback_qualities = info.qualities;
                         state.playback_sub_languages = info.subtitles;
+                        inject_saved_custom_subtitles_into_playback(&mut state, &pool).await;
                         state.playback_audio_tracks = info.audio_tracks;
                         state.playback_providers = info.providers;
                         state.dub_available = Some(info.dub_available);
@@ -2029,6 +2049,7 @@ async fn main() -> anyhow::Result<()> {
                         api::subtitles::SubtitleOption::ensure_none_option_first(&mut info.subtitles);
                         state.playback_qualities = info.qualities;
                         state.playback_sub_languages = info.subtitles;
+                        inject_saved_custom_subtitles_into_playback(&mut state, &pool).await;
                         state.playback_audio_tracks = info.audio_tracks;
                         state.playback_providers = info.providers;
                         state.dub_available = Some(info.dub_available);
@@ -2494,6 +2515,86 @@ async fn main() -> anyhow::Result<()> {
                     state.active_download = None;
                     state.show_toast(format!("Download failed for Ep {}: {}", ep, err), unix_now());
                     pump_download_queue(&mut state, &pool, &cfg, &tx);
+                }
+                AppMessage::SubApiKeyVerified { provider, key, result } => {
+                    match result {
+                        Ok(msg) => {
+                            cfg.set_subtitle_api_key(provider, Some(key));
+                            let _ = cfg.save();
+                            api::subtitles::sync_subtitle_provider_keys(cfg.subtitle_provider_keys());
+                            if let Some(ref mut modal) = state.sub_api_key_modal {
+                                if modal.provider == provider {
+                                    modal.verifying = false;
+                                    modal.status_msg = Some(Ok(format!("{msg} & saved!")));
+                                }
+                            }
+                            state.show_toast(format!("✓ {} API key verified & saved", provider.label()), unix_now());
+                        }
+                        Err(err) => {
+                            if let Some(ref mut modal) = state.sub_api_key_modal {
+                                if modal.provider == provider {
+                                    modal.verifying = false;
+                                    modal.status_msg = Some(Err(err.clone()));
+                                }
+                            }
+                            state.show_toast(format!("✗ {} key rejected: {err}", provider.label()), unix_now());
+                        }
+                    }
+                }
+                AppMessage::DownloadSubProbeReady {
+                    probe_seq,
+                    anime_id,
+                    episode,
+                    use_dub,
+                    is_hardsub_only,
+                    tracks,
+                    available_heights,
+                } => {
+                    let matches_current = probe_seq == state.download_probe_seq
+                        && state
+                            .selected_anime
+                            .as_ref()
+                            .is_some_and(|a| a.id == anime_id)
+                        && state.download_dub == use_dub;
+                    if matches_current {
+                        let preferred_iso = api::subtitles::iso639_2_for_lang(&cfg.default_sub_lang);
+                        let auto_idx = tracks
+                            .iter()
+                            .position(|t| t.is_custom)
+                            .or_else(|| {
+                                tracks
+                                    .iter()
+                                    .position(|t| api::subtitles::iso639_2_for_lang(&t.code) == preferred_iso)
+                            })
+                            .or_else(|| tracks.iter().position(|t| t.is_native && api::subtitles::iso639_2_for_lang(&t.code) == "eng"))
+                            .unwrap_or(0);
+                        state.download_sub_selected_idx = auto_idx;
+                        if let Some(track) = tracks.get(auto_idx) {
+                            state.download_sub_lang = state::download_sub_lang_from_default(&track.lang_name);
+                            if track.is_custom {
+                                state.download_custom_sub_path = track.custom_path.clone();
+                                state.download_custom_sub_autosync = track.custom_auto_sync;
+                            } else {
+                                state.download_custom_sub_path = None;
+                            }
+                        } else {
+                            state.download_custom_sub_path = None;
+                        }
+                        if !available_heights.is_empty() {
+                            state.download_quality_idx =
+                                state.download_quality_idx.min(available_heights.len());
+                        }
+                        state.download_no_sub_confirm_armed = false;
+                        state.download_sub_probe = state::DownloadSubProbeState::Ready {
+                            anime_id,
+                            episode,
+                            use_dub,
+                            is_hardsub_only,
+                            tracks,
+                            probed_episode: episode,
+                            available_heights,
+                        };
+                    }
                 }
                 AppMessage::AnimeMalIdReady(anime_id, mal_id) => {
                     state.anime_mal_ids.insert(anime_id, mal_id);
@@ -3177,6 +3278,28 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 Event::Paste(text) => {
+                    if state.screen == Screen::Settings {
+                        if let Some(ref mut modal) = state.sub_api_key_modal {
+                            let pasted = text.trim().replace(['\r', '\n'], "");
+                            if !pasted.is_empty() {
+                                modal.input = pasted;
+                                modal.status_msg = None;
+                                needs_redraw = true;
+                            }
+                            continue;
+                        }
+                    }
+                    if state.custom_sub_import.open {
+                        let pasted = text.trim().replace(['\r', '\n'], "");
+                        if !pasted.is_empty() {
+                            state.custom_sub_import.path_input = pasted;
+                            state.custom_sub_import.focus_quick_picks = false;
+                            state.custom_sub_import.lang_manually_set = false;
+                            state.custom_sub_import.refresh_validation();
+                            needs_redraw = true;
+                        }
+                        continue;
+                    }
                     if state.screen == Screen::QueueModal && state.playlist_transfer_mode.is_some() {
                         let pasted = text
                             .trim()
@@ -4089,6 +4212,26 @@ async fn handle_mouse(
         }
     }
 
+    // 0.25. Active Custom Subtitle Vault popup or Subtitle API Key popup captures mouse events
+    if state.custom_sub_import.open {
+        if matches!(mouse.kind, event::MouseEventKind::Down(event::MouseButton::Right)) {
+            let target = state.custom_sub_import.target;
+            state.custom_sub_import.close();
+            if target == state::CustomSubImportTarget::DownloadModal {
+                state.reset_download_sub_upload_sentinel_on_esc();
+            }
+            return true;
+        }
+        return false;
+    }
+    if state.screen == Screen::Settings && state.sub_api_key_modal.is_some() {
+        if matches!(mouse.kind, event::MouseEventKind::Down(event::MouseButton::Right)) {
+            state.sub_api_key_modal = None;
+            return true;
+        }
+        return false;
+    }
+
     // 0.5. Active 2-Tab Download Manager & Offline Library modal captures mouse globally
     if state.is_download_modal_open {
         let pos = ratatui::layout::Position { x: mouse.column, y: mouse.row };
@@ -4130,7 +4273,7 @@ async fn handle_mouse(
                             }
                         }
                         state::DownloadHit::StartDownload => {
-                            state.download_modal_cursor = 5;
+                            state.download_modal_cursor = 6;
                             handle_download_modal(event::KeyEvent::from(KeyCode::Enter), state, pool, cfg, tx).await;
                         }
                         state::DownloadHit::ClearQueue => {
@@ -5532,6 +5675,11 @@ async fn handle_home(
             refresh_home_cover(state, home_data, pool, tx);
         }
 
+        // Open Download Manager when Shift+D is reported as ('d', SHIFT)
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            open_download_manager(state, pool, cfg, false, tx).await;
+        }
+
         // Open detail for highlighted card
         KeyCode::Enter | KeyCode::Char('d') => {
             if let Some(anime) = active_anime(state, home_data) {
@@ -5687,7 +5835,7 @@ async fn handle_home(
             state.open_setup();
         }
         KeyCode::Char('D') => {
-            open_download_manager(state, pool, cfg, false).await;
+            open_download_manager(state, pool, cfg, false, tx).await;
         }
 
         // Open Bento Status & Tracker List Picker for the highlighted card from Home
@@ -6949,7 +7097,15 @@ async fn handle_detail(
                 }
             }
         }
-        KeyCode::Char('d') | KeyCode::PageDown => {
+        KeyCode::PageDown => {
+            if let Some(ep) = state.selected_episode {
+                let max = state.episode_list.last().copied().unwrap_or(1);
+                let target = (ep + 4).min(max);
+                state.selected_episode = Some(target);
+                preload_nearby_episode_thumbnails(state, tx);
+            }
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             if let Some(ep) = state.selected_episode {
                 let max = state.episode_list.last().copied().unwrap_or(1);
                 let target = (ep + 4).min(max);
@@ -6985,8 +7141,8 @@ async fn handle_detail(
         }
 
         // Open 2-tab offline download manager & library
-        KeyCode::Char('D') => {
-            open_download_manager(state, pool, cfg, true).await;
+        KeyCode::Char('d') | KeyCode::Char('D') => {
+            open_download_manager(state, pool, cfg, true, tx).await;
         }
 
         KeyCode::Char('Q') => {
@@ -7177,11 +7333,466 @@ async fn handle_detail(
     }
 }
 
+async fn inject_saved_custom_subtitles_into_playback(
+    state: &mut AppState,
+    pool: &sqlx::SqlitePool,
+) {
+    let Some(anime_id) = state.selected_anime.as_ref().map(|a| a.id) else {
+        return;
+    };
+    let ep = state.selected_episode.unwrap_or(1);
+    let saved = db::user::list_custom_subtitles(pool, anime_id, ep).await;
+    if saved.is_empty() {
+        return;
+    }
+    state
+        .playback_sub_languages
+        .retain(|s| s.provider_tag.as_deref() != Some("Custom ★"));
+    api::subtitles::SubtitleOption::ensure_none_option_first(&mut state.playback_sub_languages);
+    for (i, entry) in saved.into_iter().enumerate() {
+        if !std::path::Path::new(&entry.file_path).is_file() {
+            continue;
+        }
+        let opt = api::subtitles::SubtitleOption {
+            code: entry.lang_code.clone(),
+            name: format!("{} [Custom ★]", entry.lang_name),
+            stream_label: "Custom ★".to_string(),
+            url: entry.file_path,
+            source: if entry.auto_sync {
+                api::subtitles::SubtitleSource::ImdbExact
+            } else {
+                api::subtitles::SubtitleSource::StreamNative
+            },
+            mirror_urls: Vec::new(),
+            provider_tag: Some("Custom ★".to_string()),
+        };
+        let insert_at = (1 + i).min(state.playback_sub_languages.len());
+        state.playback_sub_languages.insert(insert_at, opt);
+    }
+}
+
+fn spawn_download_sub_probe(
+    state: &mut AppState,
+    pool: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    let Some(anime) = state.selected_anime.clone() else {
+        state.download_sub_probe = state::DownloadSubProbeState::Idle;
+        return;
+    };
+    let max_aired = anime.aired_episodes();
+    let probe_ep = match state.download_modal_mode {
+        0 => state.selected_episode.unwrap_or(1),
+        1 => services::downloader::parse_episode_range(&state.download_range_input, max_aired, &[])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| state.selected_episode.unwrap_or(1)),
+        _ => (1..=max_aired)
+            .find(|ep| !state.watched_episodes.contains(ep))
+            .unwrap_or(1),
+    };
+    let use_dub = state.download_dub;
+    state.download_probe_seq = state.download_probe_seq.wrapping_add(1);
+    let probe_seq = state.download_probe_seq;
+    state.download_no_sub_confirm_armed = false;
+    state.download_sub_probe = state::DownloadSubProbeState::Probing {
+        anime_id: anime.id,
+        episode: probe_ep,
+        use_dub,
+    };
+
+    let pool_clone = pool.clone();
+    let tx_clone = tx.clone();
+    let sub_keys = cfg.subtitle_provider_keys();
+    let force_ipv4 = cfg.force_ipv4;
+    let query = anime.playback_query();
+    tokio::spawn(async move {
+        let saved_customs = db::user::list_custom_subtitles(&pool_clone, anime.id, probe_ep).await;
+        let stream_fut = api::subtitles::fetch_stream_info_with_network(
+            anime.id,
+            anime.mal_id,
+            &query,
+            probe_ep,
+            use_dub,
+            force_ipv4,
+            8,
+        );
+        let ext_client = api::subtitles::build_http_client(force_ipv4, 6);
+        let ext_fut = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            api::subtitles::fetch_external_subtitles_with_keys(
+                &ext_client,
+                anime.id,
+                &query,
+                probe_ep,
+                &sub_keys,
+            ),
+        );
+        let (stream_info, ext_res) = tokio::join!(stream_fut, ext_fut);
+        let ext_subs = ext_res.unwrap_or_default();
+
+        let playable_provs: Vec<&api::subtitles::ProviderOption> = stream_info
+            .providers
+            .iter()
+            .filter(|p| {
+                if use_dub {
+                    p.supports_dub
+                } else {
+                    p.supports_sub
+                }
+            })
+            .collect();
+        let all_hardsub = !playable_provs.is_empty()
+            && playable_provs
+                .iter()
+                .all(|p| p.embedded_sub.has_baked_english());
+
+        let mut tracks: Vec<state::DetectedSubTrack> = Vec::new();
+        let mut seen_isos: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        // Collect real available video heights across playable providers (deduped, sorted descending)
+        let mut height_set: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for prov in &playable_provs {
+            for q in &prov.qualities {
+                if let Some(h) = q.height.or_else(|| api::subtitles::parse_height_from_label(&q.label)) {
+                    if (144..=4320).contains(&h) {
+                        height_set.insert(h);
+                    }
+                }
+            }
+        }
+        if height_set.is_empty() {
+            for q in &stream_info.qualities {
+                if let Some(h) = q.height.or_else(|| api::subtitles::parse_height_from_label(&q.label)) {
+                    if (144..=4320).contains(&h) {
+                        height_set.insert(h);
+                    }
+                }
+            }
+        }
+        let available_heights: Vec<u32> = height_set.into_iter().rev().collect();
+
+        // 1. User-uploaded custom subtitles first (`[Custom ★]`, newest first, deduplicated per ISO)
+        for entry in saved_customs {
+            if !std::path::Path::new(&entry.file_path).is_file() {
+                continue;
+            }
+            let iso = api::subtitles::iso639_2_for_lang(&entry.lang_code).to_string();
+            if !seen_isos.insert(iso.clone()) {
+                continue;
+            }
+            let path = entry.file_path;
+            tracks.push(state::DetectedSubTrack {
+                code: iso,
+                lang_name: entry.lang_name,
+                source_badge: "Custom ★".to_string(),
+                is_native: false,
+                is_custom: true,
+                custom_path: Some(path.clone()),
+                custom_auto_sync: entry.auto_sync,
+                url: path,
+                mirror_urls: Vec::new(),
+            });
+        }
+
+        // 2. Stream-native tracks from playable non-hardsub providers
+        for prov in &playable_provs {
+            if prov.embedded_sub.has_baked_english() {
+                continue;
+            }
+            for s in &prov.subtitles {
+                if s.is_none() || s.url.is_empty() || !s.is_stream_native() {
+                    continue;
+                }
+                let iso = api::subtitles::iso639_2_for_lang(if s.code.is_empty() { &s.name } else { &s.code }).to_string();
+                if seen_isos.insert(iso.clone()) {
+                    tracks.push(state::DetectedSubTrack {
+                        code: iso,
+                        lang_name: state::download_sub_lang_from_default(&s.name).to_string(),
+                        source_badge: "Native · 0ms".to_string(),
+                        is_native: true,
+                        is_custom: false,
+                        custom_path: None,
+                        custom_auto_sync: false,
+                        url: s.url.clone(),
+                        mirror_urls: s.mirror_urls.clone(),
+                    });
+                }
+            }
+        }
+
+        // 3. External tracks (kept even WITHOUT a StreamNative anchor because offline sync uses local audio VAD!)
+        for s in stream_info.subtitles.iter().chain(ext_subs.iter()) {
+            if s.is_none() || s.url.is_empty() {
+                continue;
+            }
+            let iso = api::subtitles::iso639_2_for_lang(if s.code.is_empty() { &s.name } else { &s.code }).to_string();
+            if seen_isos.insert(iso.clone()) {
+                let is_native = s.is_stream_native();
+                tracks.push(state::DetectedSubTrack {
+                    code: iso,
+                    lang_name: state::download_sub_lang_from_default(&s.name).to_string(),
+                    source_badge: s.source_badge(),
+                    is_native,
+                    is_custom: false,
+                    custom_path: None,
+                    custom_auto_sync: false,
+                    url: s.url.clone(),
+                    mirror_urls: s.mirror_urls.clone(),
+                });
+            }
+        }
+
+        let is_hardsub_only = all_hardsub && tracks.is_empty();
+        let _ = tx_clone
+            .send(AppMessage::DownloadSubProbeReady {
+                probe_seq,
+                anime_id: anime.id,
+                episode: probe_ep,
+                use_dub,
+                is_hardsub_only,
+                tracks,
+                available_heights,
+            })
+            .await;
+    });
+}
+
+async fn handle_custom_sub_import_key(
+    key: event::KeyEvent,
+    state: &mut AppState,
+    pool: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    match key.code {
+        KeyCode::Esc => {
+            let target = state.custom_sub_import.target;
+            state.custom_sub_import.close();
+            if target == state::CustomSubImportTarget::DownloadModal {
+                state.reset_download_sub_upload_sentinel_on_esc();
+            }
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            state.custom_sub_import.focus_quick_picks = !state.custom_sub_import.focus_quick_picks;
+        }
+        KeyCode::Up => {
+            if state.custom_sub_import.focus_quick_picks {
+                state.custom_sub_import.quick_pick_cursor =
+                    state.custom_sub_import.quick_pick_cursor.saturating_sub(1);
+                state.custom_sub_import.preview_highlighted_quick_pick();
+            } else {
+                state.custom_sub_import.existing_cursor =
+                    state.custom_sub_import.existing_cursor.saturating_sub(1);
+            }
+        }
+        KeyCode::Down => {
+            if state.custom_sub_import.focus_quick_picks {
+                let max = state.custom_sub_import.quick_picks.len().saturating_sub(1);
+                state.custom_sub_import.quick_pick_cursor =
+                    (state.custom_sub_import.quick_pick_cursor + 1).min(max);
+                state.custom_sub_import.preview_highlighted_quick_pick();
+            } else {
+                let max = state.custom_sub_import.existing_customs.len().saturating_sub(1);
+                state.custom_sub_import.existing_cursor =
+                    (state.custom_sub_import.existing_cursor + 1).min(max);
+            }
+        }
+        KeyCode::Left => {
+            let len = state::DOWNLOAD_SUB_LANGS.len();
+            state.custom_sub_import.lang_index =
+                (state.custom_sub_import.lang_index + len - 1) % len;
+            state.custom_sub_import.lang_manually_set = true;
+        }
+        KeyCode::Right => {
+            let len = state::DOWNLOAD_SUB_LANGS.len();
+            state.custom_sub_import.lang_index = (state.custom_sub_import.lang_index + 1) % len;
+            state.custom_sub_import.lang_manually_set = true;
+        }
+        KeyCode::Char('t') | KeyCode::Char('T')
+            if state.custom_sub_import.focus_quick_picks
+                || key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+        {
+            state.custom_sub_import.auto_sync = !state.custom_sub_import.auto_sync;
+        }
+        KeyCode::Delete => {
+            let cur = state.custom_sub_import.existing_cursor;
+            if let Some(entry) = state.custom_sub_import.existing_customs.get(cur).cloned() {
+                if let Ok(Some(path)) = db::user::delete_custom_subtitle(pool, entry.id).await {
+                    let _ = std::fs::remove_file(&path);
+                }
+                state.custom_sub_import.existing_customs =
+                    db::user::list_custom_subtitles(pool, state.custom_sub_import.anime_id, state.custom_sub_import.episode).await;
+                state.custom_sub_import.existing_cursor = state
+                    .custom_sub_import
+                    .existing_cursor
+                    .min(state.custom_sub_import.existing_customs.len().saturating_sub(1));
+                state.custom_sub_import.status_msg = Some(Ok("Deleted custom subtitle".to_string()));
+                if state.custom_sub_import.target == state::CustomSubImportTarget::PlayOptions {
+                    inject_saved_custom_subtitles_into_playback(state, pool).await;
+                } else {
+                    spawn_download_sub_probe(state, pool, cfg, tx);
+                }
+            }
+        }
+        KeyCode::Char('x') | KeyCode::Char('X')
+            if state.custom_sub_import.focus_quick_picks
+                || key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+        {
+            let cur = state.custom_sub_import.existing_cursor;
+            if let Some(entry) = state.custom_sub_import.existing_customs.get(cur).cloned() {
+                if let Ok(Some(path)) = db::user::delete_custom_subtitle(pool, entry.id).await {
+                    let _ = std::fs::remove_file(&path);
+                }
+                state.custom_sub_import.existing_customs =
+                    db::user::list_custom_subtitles(pool, state.custom_sub_import.anime_id, state.custom_sub_import.episode).await;
+                state.custom_sub_import.existing_cursor = state
+                    .custom_sub_import
+                    .existing_cursor
+                    .min(state.custom_sub_import.existing_customs.len().saturating_sub(1));
+                state.custom_sub_import.status_msg = Some(Ok("Deleted custom subtitle".to_string()));
+                if state.custom_sub_import.target == state::CustomSubImportTarget::PlayOptions {
+                    inject_saved_custom_subtitles_into_playback(state, pool).await;
+                } else {
+                    spawn_download_sub_probe(state, pool, cfg, tx);
+                }
+            }
+        }
+        KeyCode::Backspace if !state.custom_sub_import.focus_quick_picks => {
+            state.custom_sub_import.path_input.pop();
+            state.custom_sub_import.refresh_validation();
+        }
+        KeyCode::Char(c)
+            if !state.custom_sub_import.focus_quick_picks
+                && !key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+        {
+            state.custom_sub_import.path_input.push(c);
+            state.custom_sub_import.refresh_validation();
+        }
+        KeyCode::Enter => {
+            // When Quick Picks is focused, always import the currently highlighted pick
+            // (preserving any manual `←/→` language override via `lang_manually_set`).
+            if state.custom_sub_import.focus_quick_picks {
+                if let Some(picked) = state
+                    .custom_sub_import
+                    .quick_picks
+                    .get(state.custom_sub_import.quick_pick_cursor)
+                    .cloned()
+                {
+                    let picked_str = picked.to_string_lossy().into_owned();
+                    if state.custom_sub_import.path_input != picked_str {
+                        state.custom_sub_import.path_input = picked_str;
+                        state.custom_sub_import.refresh_validation();
+                    }
+                    if state.custom_sub_import.inspection.as_ref().is_none_or(|r| r.is_err()) {
+                        return;
+                    }
+                } else if state.custom_sub_import.path_input.is_empty() {
+                    state.custom_sub_import.status_msg = Some(Err("No subtitle file selected".to_string()));
+                    return;
+                }
+            }
+
+            let anime_id = state.custom_sub_import.anime_id;
+            let ep = state.custom_sub_import.episode;
+            let (lang_code, lang_name) = state.custom_sub_import.selected_lang();
+            let auto_sync = state.custom_sub_import.auto_sync;
+            let now = unix_now();
+
+            // Batch season folder import
+            if !state.custom_sub_import.batch_matches.is_empty() {
+                let matches = state.custom_sub_import.batch_matches.clone();
+                let mut imported = 0usize;
+                for (m_ep, m_path) in matches {
+                    if let Ok((dest, _info)) = services::subsync::import_custom_sub_to_vault(
+                        &m_path, anime_id, m_ep, lang_code, lang_name,
+                    ) {
+                        let _ = db::user::save_custom_subtitle(
+                            pool,
+                            anime_id,
+                            m_ep,
+                            lang_code,
+                            lang_name,
+                            &dest.to_string_lossy(),
+                            auto_sync,
+                            now,
+                        )
+                        .await;
+                        imported += 1;
+                    }
+                }
+                if imported > 0 {
+                    state.show_toast(
+                        format!("★ Imported {imported} {lang_name} custom subtitle(s) to vault"),
+                        now,
+                    );
+                    let target = state.custom_sub_import.target;
+                    state.custom_sub_import.close();
+                    if target == state::CustomSubImportTarget::PlayOptions {
+                        inject_saved_custom_subtitles_into_playback(state, pool).await;
+                    } else {
+                        spawn_download_sub_probe(state, pool, cfg, tx);
+                    }
+                } else {
+                    state.custom_sub_import.status_msg =
+                        Some(Err("Failed to import any matched subtitle files".to_string()));
+                }
+                return;
+            }
+
+            // Single file import
+            let cleaned = services::queue::clean_user_path(&state.custom_sub_import.path_input);
+            match services::subsync::import_custom_sub_to_vault(&cleaned, anime_id, ep, lang_code, lang_name) {
+                Ok((dest, _info)) => {
+                    let dest_str = dest.to_string_lossy().into_owned();
+                    let _ = db::user::save_custom_subtitle(
+                        pool,
+                        anime_id,
+                        ep,
+                        lang_code,
+                        lang_name,
+                        &dest_str,
+                        auto_sync,
+                        now,
+                    )
+                    .await;
+                    let target = state.custom_sub_import.target;
+                    state.custom_sub_import.close();
+                    if target == state::CustomSubImportTarget::DownloadModal {
+                        state.download_custom_sub_path = Some(dest_str);
+                        state.download_custom_sub_autosync = auto_sync;
+                        state.download_sub_lang = state::download_sub_lang_from_default(lang_name);
+                        state.download_no_sub_confirm_armed = false;
+                        state.show_toast(
+                            format!("★ Saved & selected {lang_name} [Custom ★] for Ep {ep}"),
+                            now,
+                        );
+                        spawn_download_sub_probe(state, pool, cfg, tx);
+                    } else {
+                        inject_saved_custom_subtitles_into_playback(state, pool).await;
+                        state.playback_sub_cursor = 1.min(state.playback_sub_languages.len().saturating_sub(1));
+                        state.show_toast(
+                            format!("★ Added {lang_name} [Custom ★] to Ep {ep} subtitles"),
+                            now,
+                        );
+                    }
+                }
+                Err(err) => {
+                    state.custom_sub_import.status_msg = Some(Err(err));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn open_download_manager(
     state:       &mut AppState,
     pool:        &sqlx::SqlitePool,
     cfg:         &config::Config,
     from_detail: bool,
+    tx:          &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
     state.offline_library = db::user::get_all_offline_episodes(pool).await.unwrap_or_default();
     let present_n = state.offline_library_present().len();
@@ -7210,6 +7821,12 @@ async fn open_download_manager(
             state::SubEmbedMode::SoftMux
         };
         state.download_embed_subs = !state.download_dub;
+        state.download_sub_lang = state::download_sub_lang_from_default(&cfg.default_sub_lang);
+        state.download_sub_selected_idx = 0;
+        state.download_custom_sub_path = None;
+        state.download_custom_sub_autosync = true;
+        state.download_no_sub_confirm_armed = false;
+        spawn_download_sub_probe(state, pool, cfg, tx);
     } else {
         // Opened globally without an anime detail context: open Offline Library directly!
         state.download_modal_tab = 1;
@@ -7245,14 +7862,23 @@ async fn play_offline_library_entry(
     state.is_download_modal_open = false;
     state.needs_terminal_clear = true;
 
+    let saved_custom = db::user::list_custom_subtitles(pool, entry.anime_id, entry.episode)
+        .await
+        .into_iter()
+        .find(|c| std::path::Path::new(&c.file_path).is_file());
+    let (custom_sub_lang, custom_sub_url) = match saved_custom {
+        Some(c) => (Some(c.lang_name), Some(c.file_path)),
+        None => (None, None),
+    };
+
     let opts = api::player::PlayOptions {
         title: title.clone(),
         episode: entry.episode,
         quality: cfg.quality.as_str().to_string(),
         dub: cfg.audio_mode == config::AudioMode::Dub,
         player: cfg.player.as_str().to_string(),
-        sub_lang: None,
-        sub_url: None,
+        sub_lang: custom_sub_lang,
+        sub_url: custom_sub_url,
         stream_url: Some(entry.file_path),
         ipc_socket: None,
         start_pos: None,
@@ -7289,6 +7915,10 @@ async fn handle_download_modal(
     cfg:   &config::Config,
     tx:    &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
+    if state.custom_sub_import.open {
+        handle_custom_sub_import_key(key, state, pool, cfg, tx).await;
+        return;
+    }
     if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
         state.download_modal_tab = (state.download_modal_tab + 1) % 2;
         return;
@@ -7381,15 +8011,18 @@ async fn handle_download_modal(
             state.needs_terminal_clear = true;
         }
         KeyCode::Char('j') | KeyCode::Down => {
-            state.download_modal_cursor = (state.download_modal_cursor + 1).min(5);
+            state.download_modal_cursor = (state.download_modal_cursor + 1).min(6);
         }
         KeyCode::Char('k') | KeyCode::Up => {
             state.download_modal_cursor = state.download_modal_cursor.saturating_sub(1);
         }
         KeyCode::Left | KeyCode::Char('h') => {
             match state.download_modal_cursor {
-                0 => state.download_modal_mode = (state.download_modal_mode + 2) % 3,
-                1 => state.download_quality_idx = (state.download_quality_idx + 3) % 4,
+                0 => {
+                    state.download_modal_mode = (state.download_modal_mode + 2) % 3;
+                    spawn_download_sub_probe(state, pool, cfg, tx);
+                }
+                1 => state.cycle_download_quality(false),
                 2 => state.download_container = state.download_container.toggle(),
                 3 => {
                     state.download_dub = !state.download_dub;
@@ -7399,18 +8032,26 @@ async fn handle_download_modal(
                         state.download_sub_embed_mode = state::SubEmbedMode::SoftMux;
                     }
                     state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
+                    spawn_download_sub_probe(state, pool, cfg, tx);
                 }
-                4 => {
+                4 if state.download_sub_embed_mode != state::SubEmbedMode::Off => {
+                    state.cycle_download_sub_choice(false);
+                }
+                5 => {
                     state.download_sub_embed_mode = state.download_sub_embed_mode.cycle(false);
                     state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
+                    state.download_no_sub_confirm_armed = false;
                 }
                 _ => {}
             }
         }
         KeyCode::Right | KeyCode::Char('l') => {
             match state.download_modal_cursor {
-                0 => state.download_modal_mode = (state.download_modal_mode + 1) % 3,
-                1 => state.download_quality_idx = (state.download_quality_idx + 1) % 4,
+                0 => {
+                    state.download_modal_mode = (state.download_modal_mode + 1) % 3;
+                    spawn_download_sub_probe(state, pool, cfg, tx);
+                }
+                1 => state.cycle_download_quality(true),
                 2 => state.download_container = state.download_container.toggle(),
                 3 => {
                     state.download_dub = !state.download_dub;
@@ -7420,12 +8061,31 @@ async fn handle_download_modal(
                         state.download_sub_embed_mode = state::SubEmbedMode::SoftMux;
                     }
                     state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
+                    spawn_download_sub_probe(state, pool, cfg, tx);
                 }
-                4 => {
+                4 if state.download_sub_embed_mode != state::SubEmbedMode::Off => {
+                    state.cycle_download_sub_choice(true);
+                }
+                5 => {
                     state.download_sub_embed_mode = state.download_sub_embed_mode.cycle(true);
                     state.download_embed_subs = state.download_sub_embed_mode != state::SubEmbedMode::Off;
+                    state.download_no_sub_confirm_armed = false;
                 }
                 _ => {}
+            }
+        }
+        KeyCode::Char('c') | KeyCode::Char('C') => {
+            if let Some(anime) = state.selected_anime.clone() {
+                let ep = state.selected_episode.unwrap_or(1);
+                let picks = services::subsync::scan_recent_downloads_subtitles(12);
+                let existing = db::user::list_custom_subtitles(pool, anime.id, ep).await;
+                state.custom_sub_import.open_for(
+                    state::CustomSubImportTarget::DownloadModal,
+                    anime.id,
+                    ep,
+                    picks,
+                    existing,
+                );
             }
         }
         KeyCode::Backspace => {
@@ -7441,6 +8101,42 @@ async fn handle_download_modal(
                 state.is_download_modal_open = false;
                 return;
             };
+            // Open Custom Subtitle Vault import modal ONLY when explicitly on row 4
+            // with `Upload Custom Subtitle…` selected.
+            if state.should_open_custom_sub_on_enter() {
+                let ep = state.selected_episode.unwrap_or(1);
+                let picks = services::subsync::scan_recent_downloads_subtitles(12);
+                let existing = db::user::list_custom_subtitles(pool, anime.id, ep).await;
+                state.custom_sub_import.open_for(
+                    state::CustomSubImportTarget::DownloadModal,
+                    anime.id,
+                    ep,
+                    picks,
+                    existing,
+                );
+                return;
+            }
+            // Pre-start double-Enter guard when probe confirmed zero online subtitles
+            if state.download_sub_embed_mode != state::SubEmbedMode::Off
+                && state.download_custom_sub_path.is_none()
+            {
+                if let state::DownloadSubProbeState::Ready {
+                    is_hardsub_only: false,
+                    tracks,
+                    ..
+                } = &state.download_sub_probe
+                {
+                    if tracks.is_empty() && !state.download_no_sub_confirm_armed {
+                        state.download_no_sub_confirm_armed = true;
+                        state.show_toast(
+                            "No subtitles available — press Enter again to download without subs, or select Upload Custom Subtitle…",
+                            unix_now(),
+                        );
+                        return;
+                    }
+                }
+            }
+            state.download_no_sub_confirm_armed = false;
             let max_aired = anime.aired_episodes();
             let episodes = match state.download_modal_mode {
                 0 => vec![state.selected_episode.unwrap_or(1)],
@@ -7451,25 +8147,59 @@ async fn handle_download_modal(
             if episodes.is_empty() {
                 state.show_toast("No episodes matched download selection", unix_now());
             } else {
-                let target_height: Option<u32> = match state.download_quality_idx % 4 {
-                    1 => Some(1080),
-                    2 => Some(720),
-                    3 => Some(480),
-                    _ => None,
-                };
+                let target_height = state.selected_download_target_height();
                 let embed_mode = state.download_sub_embed_mode;
                 let ext = state.download_container.ext().to_string();
                 let use_dub = state.download_dub;
                 let added = episodes.len();
+                let single_custom = if added == 1 {
+                    state.download_custom_sub_path.clone()
+                } else {
+                    None
+                };
+                let (probed_ep_opt, probed_sel) = match &state.download_sub_probe {
+                    state::DownloadSubProbeState::Ready {
+                        probed_episode,
+                        tracks,
+                        ..
+                    } => (
+                        Some(*probed_episode),
+                        tracks
+                            .get(state.download_sub_selected_idx)
+                            .filter(|t| !t.is_custom && !t.url.is_empty())
+                            .cloned(),
+                    ),
+                    _ => (None, None),
+                };
                 for ep in episodes {
                     if !state.download_queue.iter().any(|q| q.anime.id == anime.id && q.episode == ep) {
+                        let (probed_sub_url, probed_sub_mirrors, probed_sub_is_native) =
+                            if probed_ep_opt == Some(ep) && single_custom.is_none() {
+                                if let Some(ref sel) = probed_sel {
+                                    (
+                                        Some(sel.url.clone()),
+                                        sel.mirror_urls.clone(),
+                                        sel.is_native,
+                                    )
+                                } else {
+                                    (None, Vec::new(), false)
+                                }
+                            } else {
+                                (None, Vec::new(), false)
+                            };
                         state.download_queue.push_back(state::QueuedDownloadItem {
                             anime: anime.clone(),
                             episode: ep,
                             target_height,
                             embed_mode,
+                            sub_lang: state.download_sub_lang,
                             use_dub,
                             container_ext: ext.clone(),
+                            custom_sub_path: single_custom.clone(),
+                            custom_sub_autosync: state.download_custom_sub_autosync,
+                            probed_sub_url,
+                            probed_sub_mirrors,
+                            probed_sub_is_native,
                         });
                     }
                 }
@@ -7483,7 +8213,7 @@ async fn handle_download_modal(
                 let sub_summary = if embed_mode == state::SubEmbedMode::Off {
                     "No Subs".to_string()
                 } else {
-                    format!("English · {}", embed_mode.label())
+                    format!("{} · {}", state.download_sub_lang, embed_mode.label())
                 };
                 state.show_toast(
                     format!("󰇚 Queued {} ep(s) · {} · {}", added, ext.to_uppercase(), sub_summary),
@@ -7524,8 +8254,7 @@ fn pump_download_queue(
     let tx_clone = tx.clone();
 
     let wants_sub = item.embed_mode != state::SubEmbedMode::Off;
-    let needs_processing = wants_sub
-        && matches!(item.embed_mode, state::SubEmbedMode::SoftMux | state::SubEmbedMode::BurnIn);
+    let needs_processing = wants_sub;
     let sub_summary = if !wants_sub {
         "No Subtitles".to_string()
     } else {
@@ -7535,7 +8264,7 @@ fn pump_download_queue(
             state::SubEmbedMode::Sidecar => "Sidecar",
             state::SubEmbedMode::Off => "Off",
         };
-        format!("English · {m}")
+        format!("{} · {m}", item.sub_lang)
     };
 
     state.active_download = Some(state::ActiveDownloadState {
@@ -7554,6 +8283,7 @@ fn pump_download_queue(
         sub_summary,
     });
 
+    let sub_keys = cfg.subtitle_provider_keys();
     tokio::spawn(async move {
         let anime_title = item.anime.display_title().to_string();
         let query = item.anime.playback_query();
@@ -7572,26 +8302,80 @@ fn pump_download_queue(
             return;
         }
 
+        let mut sorted_providers = stream_info.providers.clone();
+        if wants_sub {
+            api::subtitles::sort_providers_for_sub_lang(&mut sorted_providers, item.sub_lang);
+        }
+        let req_iso_for_prov = api::subtitles::iso639_2_for_lang(item.sub_lang);
+        let has_playable_url = |p: &api::subtitles::ProviderOption| -> bool {
+            !p.qualities.is_empty()
+                || p.master_url.as_deref().is_some_and(|u| !u.is_empty())
+        };
+        let prov_has_sub_lang = |p: &api::subtitles::ProviderOption| -> bool {
+            p.subtitles.iter().any(|s| {
+                !s.url.is_empty()
+                    && !s.is_none()
+                    && api::subtitles::iso639_2_for_lang(if s.code.is_empty() {
+                        &s.name
+                    } else {
+                        &s.code
+                    }) == req_iso_for_prov
+            })
+        };
+        let prov_has_height = |p: &api::subtitles::ProviderOption| -> bool {
+            match item.target_height {
+                Some(target_h) => p.qualities.iter().any(|q| {
+                    !q.url.is_empty()
+                        && (q.height == Some(target_h)
+                            || q.label.contains(&format!("{target_h}p")))
+                }),
+                None => true,
+            }
+        };
+
         let chosen_provider = if wants_sub {
-            stream_info
-                .providers
+            sorted_providers
                 .iter()
                 .find(|p| {
                     !p.embedded_sub.has_baked_english()
-                        && (!p.qualities.is_empty()
-                            || p.master_url.as_deref().is_some_and(|u| !u.is_empty()))
+                        && has_playable_url(p)
+                        && prov_has_sub_lang(p)
+                        && prov_has_height(p)
                 })
-                .or_else(|| stream_info.providers.first())
+                .or_else(|| {
+                    sorted_providers.iter().find(|p| {
+                        !p.embedded_sub.has_baked_english()
+                            && has_playable_url(p)
+                            && prov_has_sub_lang(p)
+                    })
+                })
+                .or_else(|| {
+                    sorted_providers.iter().find(|p| {
+                        !p.embedded_sub.has_baked_english()
+                            && has_playable_url(p)
+                            && prov_has_height(p)
+                    })
+                })
+                .or_else(|| {
+                    sorted_providers
+                        .iter()
+                        .find(|p| !p.embedded_sub.has_baked_english() && has_playable_url(p))
+                })
+                .or_else(|| sorted_providers.first())
         } else {
-            stream_info.providers.first()
+            sorted_providers
+                .iter()
+                .find(|p| has_playable_url(p) && prov_has_height(p))
+                .or_else(|| sorted_providers.first())
         };
 
         let pick_quality_url = |quals: &[api::subtitles::QualityOption], master: Option<&String>| -> Option<String> {
             if let Some(target_h) = item.target_height {
-                if let Some(exact) = quals
-                    .iter()
-                    .find(|q| !q.url.is_empty() && q.label.contains(&format!("{target_h}p")))
-                {
+                if let Some(exact) = quals.iter().find(|q| {
+                    !q.url.is_empty()
+                        && (q.height == Some(target_h)
+                            || q.label.contains(&format!("{target_h}p")))
+                }) {
                     return Some(exact.url.clone());
                 }
             }
@@ -7605,7 +8389,16 @@ fn pump_download_queue(
         let (stream_url, referer, provider_subs) = if let Some(prov) = chosen_provider {
             let url = pick_quality_url(&prov.qualities, prov.master_url.as_ref())
                 .or_else(|| pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref()));
-            (url, prov.referer.clone(), prov.subtitles.clone())
+            // Pool subtitle tracks from ALL non-hardsub providers (chosen provider first)
+            // so a matching language track found on any sibling provider is never missed.
+            let mut merged_subs = prov.subtitles.clone();
+            for other in &sorted_providers {
+                if other.id == prov.id || other.embedded_sub.has_baked_english() {
+                    continue;
+                }
+                merged_subs.extend(other.subtitles.iter().cloned());
+            }
+            (url, prov.referer.clone(), merged_subs)
         } else {
             let url = pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref());
             (url, None, Vec::new())
@@ -7622,35 +8415,187 @@ fn pump_download_queue(
             return;
         };
 
-        let is_eng = |s: &api::subtitles::SubtitleOption| -> bool {
-            !s.url.is_empty()
-                && !s.is_none()
-                && api::subtitles::iso639_2_for_lang(
-                    if !s.code.is_empty() { &s.code } else { &s.name },
-                ) == "eng"
-        };
-        let chosen_en = if !wants_sub {
-            None
+        let provider_is_hardsub = chosen_provider
+            .is_some_and(|p| p.embedded_sub.has_baked_english());
+        // Only skip subtitle embedding on a hardsubbed English stream when the user wants English.
+        // Explicit non-English subtitles (e.g., Arabic) must still be embedded!
+        let effective_wants_sub =
+            wants_sub && !(provider_is_hardsub && item.sub_lang.eq_ignore_ascii_case("English"));
+
+        // Same verified tracks as live playback: requested language first, English as fallback.
+        // For niche/less-popular anime where pre-baking had no StreamNative anchor or timed out,
+        // do a targeted external subtitle lookup so the local-file sync engine can still align it!
+        let mut chosen_sub = if effective_wants_sub {
+            services::downloader::pick_download_subtitle(
+                &provider_subs,
+                &stream_info.subtitles,
+                item.sub_lang,
+            )
+            .map(|(opt, lang)| (opt.clone(), lang))
         } else {
-            provider_subs
-                .iter()
-                .find(|s| s.is_stream_native() && is_eng(s))
-                .or_else(|| stream_info.subtitles.iter().find(|s| s.is_stream_native() && is_eng(s)))
-                .or_else(|| provider_subs.iter().chain(stream_info.subtitles.iter()).find(|s| is_eng(s)))
+            None
         };
-        let (sub_url, sub_mirror_urls) = match chosen_en {
-            Some(en) => (Some(en.url.clone()), en.mirror_urls.clone()),
-            None => (None, Vec::new()),
+
+        let ref_eng_opt = if effective_wants_sub {
+            services::downloader::pick_native_english_ref(&provider_subs, &stream_info.subtitles)
+                .cloned()
+        } else {
+            None
+        };
+        let fallback_eng_opt = if effective_wants_sub {
+            services::downloader::pick_download_subtitle(
+                &provider_subs,
+                &stream_info.subtitles,
+                "English",
+            )
+            .map(|(opt, _)| opt.clone())
+        } else {
+            None
+        };
+
+        if effective_wants_sub && item.sub_lang != "English" {
+            let need_rescue = chosen_sub
+                .as_ref()
+                .is_none_or(|(_, resolved_lang)| *resolved_lang != item.sub_lang);
+            if need_rescue {
+                let rescue_client = api::subtitles::build_http_client(force_ipv4, 6);
+                let req_iso = api::subtitles::iso639_2_for_lang(item.sub_lang);
+                if let Ok(ext_subs) = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    api::subtitles::fetch_external_subtitles_with_keys(
+                        &rescue_client,
+                        item.anime.id,
+                        &query,
+                        item.episode,
+                        &sub_keys,
+                    ),
+                )
+                .await
+                {
+                    if let Some((rescued, rescued_lang)) =
+                        services::downloader::pick_download_subtitle(&[], &ext_subs, item.sub_lang)
+                    {
+                        if rescued_lang == item.sub_lang
+                            && api::subtitles::iso639_2_for_lang(if rescued.code.is_empty() {
+                                &rescued.name
+                            } else {
+                                &rescued.code
+                            }) == req_iso
+                        {
+                            chosen_sub = Some((rescued.clone(), rescued_lang));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Honor explicit custom subtitle OR per-episode vault custom subtitle (e.g. from batch season import)
+        let mut custom_sub_path = item
+            .custom_sub_path
+            .clone()
+            .filter(|p| std::path::Path::new(p).is_file());
+        let mut custom_sub_autosync = item.custom_sub_autosync;
+        if effective_wants_sub && custom_sub_path.is_none() {
+            let req_iso = api::subtitles::iso639_2_for_lang(item.sub_lang);
+            let saved = db::user::list_custom_subtitles(&pool_clone, item.anime.id, item.episode).await;
+            if let Some(entry) = saved.into_iter().find(|e| {
+                std::path::Path::new(&e.file_path).is_file()
+                    && api::subtitles::iso639_2_for_lang(&e.lang_code) == req_iso
+            }) {
+                custom_sub_path = Some(entry.file_path);
+                custom_sub_autosync = entry.auto_sync;
+            }
+        }
+
+        let (sub_url, sub_mirror_urls, sub_lang, sub_is_native) = if let Some(ref cpath) = custom_sub_path {
+            (Some(cpath.clone()), Vec::new(), item.sub_lang, false)
+        } else {
+            let mut merged_mirrors: Vec<String> = Vec::new();
+            let mut push_unique = |u: String| {
+                if !u.is_empty() && !merged_mirrors.contains(&u) {
+                    merged_mirrors.push(u);
+                }
+            };
+            let (mut primary, mut lang, mut is_native) = match chosen_sub {
+                Some((opt, l)) => {
+                    let native = opt.is_stream_native();
+                    for m in opt.mirror_urls {
+                        push_unique(m);
+                    }
+                    (Some(opt.url), l, native)
+                }
+                None => (None, item.sub_lang, false),
+            };
+            // Always carry over the confirmed probed URL & mirrors from the Download Modal
+            if let Some(ref probed_url) = item.probed_sub_url {
+                if !probed_url.is_empty() {
+                    if primary.is_none() || (lang != item.sub_lang) || (item.probed_sub_is_native && !is_native) {
+                        if let Some(prev) = primary.replace(probed_url.clone()) {
+                            push_unique(prev);
+                        }
+                        lang = item.sub_lang;
+                        is_native = item.probed_sub_is_native;
+                    } else if primary.as_deref() != Some(probed_url.as_str()) {
+                        push_unique(probed_url.clone());
+                    }
+                }
+            }
+            for pm in &item.probed_sub_mirrors {
+                if primary.as_deref() != Some(pm.as_str()) {
+                    push_unique(pm.clone());
+                }
+            }
+            // Append any remaining non-hardsub candidate URLs matching the resolved language as mirrors
+            let target_iso = api::subtitles::iso639_2_for_lang(lang);
+            for s in provider_subs.iter().chain(stream_info.subtitles.iter()) {
+                if s.url.is_empty() || s.is_none() {
+                    continue;
+                }
+                let s_iso = api::subtitles::iso639_2_for_lang(if s.code.is_empty() { &s.name } else { &s.code });
+                if s_iso == target_iso {
+                    if primary.as_deref() != Some(s.url.as_str()) {
+                        push_unique(s.url.clone());
+                    }
+                    for m in &s.mirror_urls {
+                        if primary.as_deref() != Some(m.as_str()) {
+                            push_unique(m.clone());
+                        }
+                    }
+                }
+            }
+            (primary, merged_mirrors, lang, is_native)
+        };
+        let ref_sub_url = ref_eng_opt.map(|r| r.url);
+        let (fallback_eng_url, fallback_eng_mirrors, fallback_eng_is_native) = if sub_lang != "English" {
+            match fallback_eng_opt {
+                Some(en) => {
+                    let is_nat = en.is_stream_native();
+                    (Some(en.url), en.mirror_urls, is_nat)
+                }
+                None => (None, Vec::new(), false),
+            }
+        } else {
+            (None, Vec::new(), false)
         };
 
         let task = services::downloader::DownloadTask {
             anime_id: item.anime.id,
             anime_title,
             episode: item.episode,
+            target_height: item.target_height,
             stream_url: s_url,
             referer,
             sub_url,
             sub_mirror_urls,
+            sub_lang,
+            requested_sub_lang: item.sub_lang,
+            sub_is_native,
+            ref_sub_url,
+            fallback_eng_url,
+            fallback_eng_mirrors,
+            fallback_eng_is_native,
+            custom_sub_path,
+            custom_sub_autosync,
             embed_mode: item.embed_mode,
             use_dub: item.use_dub,
             force_ipv4,
@@ -7805,7 +8750,26 @@ async fn handle_playback_options(
     cfg:   &mut config::Config,
     tx:    &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
+    if state.custom_sub_import.open {
+        handle_custom_sub_import_key(key, state, pool, cfg, tx).await;
+        return;
+    }
     match key.code {
+        KeyCode::Char('c') | KeyCode::Char('C') => {
+            if let Some(ref anime) = state.selected_anime {
+                let ep = state.selected_episode.unwrap_or(1);
+                let picks = services::subsync::scan_recent_downloads_subtitles(12);
+                let existing = db::user::list_custom_subtitles(pool, anime.id, ep).await;
+                state.custom_sub_import.open_for(
+                    state::CustomSubImportTarget::PlayOptions,
+                    anime.id,
+                    ep,
+                    picks,
+                    existing,
+                );
+            }
+            return;
+        }
         KeyCode::Esc | KeyCode::Char('q') => state.go_back(),
         KeyCode::Tab => {
             state.playback_focus_column = (state.playback_focus_column + 1) % 4;
@@ -7968,8 +8932,10 @@ async fn handle_playback_options(
                 let is_hardsub_provider = chosen_provider
                     .is_some_and(|p| p.embedded_sub.has_baked_english());
                 let chosen_sub = state.playback_sub_languages.get(state.playback_sub_cursor);
+                let is_explicit_custom = chosen_sub
+                    .is_some_and(|s| s.provider_tag.as_deref() == Some("Custom ★"));
                 let subtitles_disabled =
-                    is_hardsub_provider || chosen_sub.is_some_and(|s| s.is_none());
+                    (!is_explicit_custom && is_hardsub_provider) || chosen_sub.is_some_and(|s| s.is_none());
                 let sub_lang = if subtitles_disabled {
                     Some("none".to_string())
                 } else {
@@ -8281,6 +9247,105 @@ async fn handle_settings(
     cfg: &mut config::Config,
     tx: &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
+    if state.sub_api_key_modal.is_some() {
+        match key.code {
+            KeyCode::Esc => {
+                state.sub_api_key_modal = None;
+            }
+            KeyCode::Char('o') | KeyCode::Char('O')
+                if key.modifiers.contains(event::KeyModifiers::CONTROL)
+                    || state.sub_api_key_modal.as_ref().is_some_and(|m| m.input.is_empty()) =>
+            {
+                if let Some(ref modal) = state.sub_api_key_modal {
+                    let url = modal.provider.key_url().to_string();
+                    let _ = services::oauth::open_browser(&url);
+                    state.show_toast(format!("Opened {url}"), unix_now());
+                }
+            }
+            KeyCode::Tab => {
+                if let Some(ref mut modal) = state.sub_api_key_modal {
+                    if modal.input.is_empty() {
+                        if let Some(existing) = cfg.stored_subtitle_api_key(modal.provider) {
+                            modal.input = existing;
+                        }
+                    }
+                    modal.show_key = !modal.show_key;
+                }
+            }
+            KeyCode::Char('v') | KeyCode::Char('V')
+                if state.sub_api_key_modal.as_ref().is_some_and(|m| m.input.is_empty())
+                    && !key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+            {
+                if let Some(ref mut modal) = state.sub_api_key_modal {
+                    if let Some(existing) = cfg.stored_subtitle_api_key(modal.provider) {
+                        modal.input = existing;
+                    }
+                    modal.show_key = !modal.show_key;
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X')
+                if key.modifiers.contains(event::KeyModifiers::CONTROL)
+                    || state.sub_api_key_modal.as_ref().is_some_and(|m| m.input.is_empty()) =>
+            {
+                if let Some(modal) = state.sub_api_key_modal.as_mut() {
+                    let provider = modal.provider;
+                    cfg.set_subtitle_api_key(provider, None);
+                    let _ = cfg.save();
+                    api::subtitles::sync_subtitle_provider_keys(cfg.subtitle_provider_keys());
+                    modal.input.clear();
+                    let msg = if cfg.is_subtitle_api_key_from_env(provider) {
+                        format!(
+                            "Cleared saved key ({} env var still active)",
+                            provider.env_var()
+                        )
+                    } else {
+                        format!("Removed {} API key", provider.label())
+                    };
+                    modal.status_msg = Some(Ok(msg.clone()));
+                    state.show_toast(msg, unix_now());
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(ref mut modal) = state.sub_api_key_modal {
+                    modal.input.pop();
+                    modal.status_msg = None;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(ref mut modal) = state.sub_api_key_modal {
+                    let key_trimmed = modal.input.trim().to_string();
+                    if key_trimmed.is_empty() {
+                        modal.status_msg = Some(Err("Paste an API key first (or press [o] to get a free one)".to_string()));
+                    } else if !modal.verifying {
+                        modal.verifying = true;
+                        modal.status_msg = None;
+                        let provider = modal.provider;
+                        let tx_clone = tx.clone();
+                        let force_ipv4 = cfg.force_ipv4;
+                        tokio::spawn(async move {
+                            let client = api::subtitles::build_http_client(force_ipv4, 5);
+                            let res = api::subtitles::verify_subtitle_provider_key(&client, provider, &key_trimmed).await;
+                            let _ = tx_clone
+                                .send(AppMessage::SubApiKeyVerified {
+                                    provider,
+                                    key: key_trimmed,
+                                    result: res,
+                                })
+                                .await;
+                        });
+                    }
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(event::KeyModifiers::CONTROL) => {
+                if let Some(ref mut modal) = state.sub_api_key_modal {
+                    modal.input.push(c);
+                    modal.status_msg = None;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     if let Some(mut dd) = state.settings_dropdown.take() {
         match key.code {
             KeyCode::Esc => return,
@@ -8850,6 +9915,20 @@ async fn execute_hub_action(
                 "◈ Signage Collision Guard: Disabled"
             };
             state.show_toast(msg, unix_now());
+        }
+        SubProviderWyzie | SubProviderSubDl | SubProviderJimaku => {
+            let provider = match item.id {
+                SubProviderWyzie => config::SubtitleApiProvider::Wyzie,
+                SubProviderSubDl => config::SubtitleApiProvider::SubDl,
+                _ => config::SubtitleApiProvider::Jimaku,
+            };
+            state.sub_api_key_modal = Some(state::SubApiKeyModal {
+                provider,
+                input: String::new(),
+                show_key: false,
+                verifying: false,
+                status_msg: None,
+            });
         }
         CastScan => {
             state.overlay_base = state.current_base_screen();
@@ -14361,7 +15440,9 @@ async fn start_playback(
         && !opts.embedded_sub.has_baked_english()
     {
         if let (Some(ref s_url), Some(ref sub_p)) = (&state.active_stream_url_for_sync, &sub_path_for_ctx) {
-            if !sub_p.starts_with("http://")
+            let is_vault_custom = sub_p.contains("/custom_subs/") || sub_p.contains("\\custom_subs\\");
+            if !is_vault_custom
+                && !sub_p.starts_with("http://")
                 && !sub_p.starts_with("https://")
                 && !services::subsync::has_sub_v6_synced_marker(sub_p)
             {

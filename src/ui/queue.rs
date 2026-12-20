@@ -451,7 +451,7 @@ fn render_session_queue_pane(
                 PrefetchStatus::Queued => CYAN,
                 PrefetchStatus::Stale => Color::Rgb(255, 140, 80),
             };
-            let row_bg = if selected { BG_CARD_ACTIVE } else { BG_MODAL };
+            let _row_bg = if selected { BG_CARD_ACTIVE } else { BG_MODAL };
 
             lines.push(Line::from(vec![
                 Span::styled(
@@ -680,7 +680,7 @@ fn render_saved_playlists_pane(
                 ));
             }
             let selected = idx == state.playlist_cursor;
-            let row_bg = if selected { BG_CARD_ACTIVE } else { BG_MODAL };
+            let _row_bg = if selected { BG_CARD_ACTIVE } else { BG_MODAL };
             let ptr = if selected { " ▶ ◈ " } else { "   ◈ " };
             let count_tag = if pl.loop_default {
                 format!("{} items · Loop", pl.item_count)
@@ -775,7 +775,7 @@ fn render_saved_playlists_pane(
             .take(avail)
         {
             let selected = editing_items && i == state.playlist_item_cursor;
-            let row_bg = if selected { BG_CARD_ACTIVE } else { BG_MODAL };
+            let _row_bg = if selected { BG_CARD_ACTIVE } else { BG_MODAL };
             let mode = if it.dub { "DUB" } else { "SUB" };
             let sub_short = short_lang_code(&it.sub_lang);
             let right_meta = format!("{} · {} · {}", mode, it.quality, sub_short);
@@ -1119,7 +1119,7 @@ pub fn render_batch_queue_modal(frame: &mut Frame, state: &AppState, cfg: &Confi
 
     for (idx, label, desc) in options {
         let sel = state.batch_queue_mode == idx;
-        let bg = if sel { BG_CARD_ACTIVE } else { BG_MODAL };
+        let _bg = if sel { BG_CARD_ACTIVE } else { BG_MODAL };
         let line = Line::from(vec![
             Span::styled(if sel { " ▶ " } else { "   " }, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled(label, Style::default().fg(Color::White).add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() })),

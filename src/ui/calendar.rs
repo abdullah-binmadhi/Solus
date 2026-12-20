@@ -525,7 +525,7 @@ fn render_timeline_pane(
     let other_total = entries.len().saturating_sub(tracked_total);
 
     let emerald = Color::Rgb(80, 250, 123);
-    let row_hl_bg = Color::Rgb(36, 38, 56);
+    let _row_hl_bg = Color::Rgb(36, 38, 56);
     let title_width = (inner.width as usize).saturating_sub(4).max(10);
 
     // Pre-build structured blocks per entry so scroll bounds match wrapped line heights accurately

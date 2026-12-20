@@ -2,7 +2,7 @@
 //! Generates a rotating 1280x720 CRT/Y2K-styled loading card embedded in the player
 //! playlist so users see instant artwork and progress instead of a blank black window.
 
-use image::{imageops, DynamicImage, GenericImageView, Rgba, RgbaImage};
+use image::{imageops, DynamicImage, Rgba, RgbaImage};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -428,6 +428,7 @@ fn glyph_5x7(c: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::GenericImageView;
 
     #[test]
     fn test_next_loading_variant_cycles_all_eleven_themes() {

@@ -109,12 +109,12 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
     state.update_modal_scroll = scroll;
 }
 
-const WHATS_NEW_V2_1_SPLIT_VIDEO_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_1_split_video.jpg");
-const WHATS_NEW_V2_1_DISPLAY_MODES_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_1_display_modes.jpg");
-const WHATS_NEW_V2_1_POPUP_SIZE_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_1_popup_size.jpg");
+const WHATS_NEW_V2_2_DOWNLOADER_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_2_downloader.jpg");
+const WHATS_NEW_V2_2_CUSTOM_SUB_VAULT_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_2_custom_sub_vault.jpg");
+const WHATS_NEW_V2_2_SUB_PROVIDERS_PNG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_2_sub_providers.png");
 
 pub const UPDATE_MODAL_SLIDE_COUNT: usize = 3;
 
@@ -149,19 +149,19 @@ fn render_notes_with_gallery(
 
         let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_SLIDE_COUNT] = [
             (
-                " Preview 1/3 · Split-Screen Terminal Video ",
-                "__whats_new_v2_1_split_video__",
-                WHATS_NEW_V2_1_SPLIT_VIDEO_JPG,
+                " Preview 1/3 · Multi-Language Offline Downloads ",
+                "__whats_new_v2_2_downloader__",
+                WHATS_NEW_V2_2_DOWNLOADER_JPG,
             ),
             (
-                " Preview 2/3 · Five Ways to Watch & Downloads ",
-                "__whats_new_v2_1_display_modes__",
-                WHATS_NEW_V2_1_DISPLAY_MODES_JPG,
+                " Preview 2/3 · Custom Subtitle Vault ",
+                "__whats_new_v2_2_custom_sub_vault__",
+                WHATS_NEW_V2_2_CUSTOM_SUB_VAULT_JPG,
             ),
             (
-                " Preview 3/3 · Popup Sizing & Cover Styles ",
-                "__whats_new_v2_1_popup_size__",
-                WHATS_NEW_V2_1_POPUP_SIZE_JPG,
+                " Preview 3/3 · Optional Subtitle Providers ",
+                "__whats_new_v2_2_sub_providers__",
+                WHATS_NEW_V2_2_SUB_PROVIDERS_PNG,
             ),
         ];
 
@@ -733,9 +733,14 @@ fn render_post_update_welcome(
 
     render_tab_bar(frame, chunks[0], active_tab, accent, &mut state.update_modal_tab_hitboxes);
 
+    let display_ver = if _version_label.trim().is_empty() {
+        "v2.2.0"
+    } else {
+        _version_label.trim()
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Welcome to Solus v2.1.0 — here's what's new for you:",
+            format!("Welcome to Solus {display_ver} — here's what's new for you:"),
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
         )))
         .alignment(Alignment::Center),
@@ -893,7 +898,7 @@ mod tests {
         assert!(dl_text.contains("Episodes stay in your queue until 90% completion"));
 
         // 3. PostUpdateWelcome phase (Tab 1 What's New + 3-slide preview gallery + Tab 2 Shoutouts)
-        state.open_post_update_welcome("v2.1.0".to_string(), default_current_release_notes());
+        state.open_post_update_welcome("v2.2.0".to_string(), default_current_release_notes());
         state.update_modal_tab = 0;
         for (idx, expected) in [
             (0, "Preview 1/3"),
@@ -903,7 +908,7 @@ mod tests {
             state.update_modal_slide = idx;
             terminal.draw(|f| render_overlay(f, &mut state)).unwrap();
             let welcome_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-            assert!(welcome_text.contains("Solus Just Got Better! (v2.1.0)"));
+            assert!(welcome_text.contains("Solus Just Got Better! (v2.2.0)"));
             assert!(welcome_text.contains(expected), "missing {expected}");
             assert!(welcome_text.contains("Continue"));
             assert!(state.update_modal_tab_hitboxes[0].is_some());
@@ -918,6 +923,7 @@ mod tests {
         terminal.draw(|f| render_overlay(f, &mut state)).unwrap();
         let shout_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(shout_text.contains("Community Shoutouts"));
-        assert!(shout_text.contains("Yawnos"));
+        assert!(shout_text.contains("@AleReb"));
+        assert!(shout_text.contains("second contribution"));
     }
 }

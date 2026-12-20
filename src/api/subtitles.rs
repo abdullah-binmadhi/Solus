@@ -376,6 +376,8 @@ pub struct SubtitleOption {
     pub source: SubtitleSource,
     #[serde(default)]
     pub mirror_urls: Vec<String>,
+    #[serde(default)]
+    pub provider_tag: Option<String>,
 }
 
 /// Explicit subtitle preference for launch intent, queue persistence, and profile defaults.
@@ -620,6 +622,20 @@ impl SubtitleOption {
             url: String::new(),
             source: SubtitleSource::StreamNative,
             mirror_urls: Vec::new(),
+            provider_tag: Some("Native".to_string()),
+        }
+    }
+
+    pub fn source_badge(&self) -> String {
+        if let Some(ref tag) = self.provider_tag {
+            if !tag.trim().is_empty() {
+                return tag.clone();
+            }
+        }
+        match self.source {
+            SubtitleSource::StreamNative => "Native · 0ms".to_string(),
+            SubtitleSource::ImdbExact => "OpenSubtitles".to_string(),
+            SubtitleSource::ExternalVerified => "Verified".to_string(),
         }
     }
 
@@ -714,6 +730,7 @@ impl SubtitleOption {
             url: String::new(),
             source: SubtitleSource::StreamNative,
             mirror_urls: Vec::new(),
+            provider_tag: None,
         }
     }
 
@@ -2039,9 +2056,10 @@ where
         let aid = identity.anilist_id;
         let q = query_title.clone();
         tokio::spawn(async move {
+            let keys = configured_subtitle_provider_keys();
             let subs = tokio::time::timeout(
-                Duration::from_millis(4500),
-                fetch_external_subtitles(&c, aid, &q, episode),
+                Duration::from_millis(5500),
+                fetch_external_subtitles_with_keys(&c, aid, &q, episode, &keys),
             )
             .await
             .unwrap_or_default();
@@ -2421,6 +2439,7 @@ async fn parse_megaplay_embed(
                         url: src.to_string(),
                         source: SubtitleSource::StreamNative,
                         mirror_urls: Vec::new(),
+                        provider_tag: Some("Native · 0ms".to_string()),
                     });
                 }
             }
@@ -2991,6 +3010,7 @@ struct AniZipMappingData {
 #[derive(Debug, Deserialize)]
 struct AniZipMappingDetails {
     imdb_id: Option<String>,
+    themoviedb_id: Option<serde_json::Value>,
     #[serde(rename = "type")]
     media_type: Option<String>,
 }
@@ -3256,37 +3276,511 @@ pub fn matches_episode(series_ep: &str, filename: &str, target_ep: u32) -> bool 
     false
 }
 
-/// Fetch verified community multi-language subtitle tracks via AniZip mapping,
-/// Stremio OpenSubtitles v3 (exact IMDb+Season+Episode), and IMDb-locked OpenSubtitles REST.
-/// Never allows cross-anime or wrong-season contamination and preserves up to 3 mirrors per language.
+static CONFIGURED_SUB_KEYS: std::sync::OnceLock<
+    std::sync::RwLock<crate::config::SubtitleProviderKeys>,
+> = std::sync::OnceLock::new();
+
+pub fn sync_subtitle_provider_keys(keys: crate::config::SubtitleProviderKeys) {
+    let lock = CONFIGURED_SUB_KEYS.get_or_init(|| {
+        std::sync::RwLock::new(crate::config::SubtitleProviderKeys::default())
+    });
+    if let Ok(mut guard) = lock.write() {
+        *guard = keys;
+    }
+}
+
+pub fn configured_subtitle_provider_keys() -> crate::config::SubtitleProviderKeys {
+    let lock = CONFIGURED_SUB_KEYS.get_or_init(|| {
+        std::sync::RwLock::new(crate::config::SubtitleProviderKeys::default())
+    });
+    lock.read().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Sanitize decorative anime title symbols (`★`, `☆`, `♥`, `♪`, `・`, `×`) for search fallbacks
+/// so titles like `Lovely★Complex` become `Lovely Complex`.
+pub fn sanitize_subtitle_search_title(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| match c {
+            '★' | '☆' | '♥' | '❤' | '♪' | '♫' | '・' | '×' | '◆' | '◇' | '●' | '○'
+            | '※' | '～' | '〜' => ' ',
+            _ => c,
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_tmdb_id(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Number(n) => n.as_u64().map(|v| v.to_string()),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_valid_http_url(u: &str) -> bool {
+    let t = u.trim();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+fn is_valid_imdb_id(id: &str) -> bool {
+    id.strip_prefix("tt")
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Detect an explicit delimited language tag inside a Jimaku subtitle filename (e.g. `.en.srt`, `[EN]`).
+/// Returns `None` for normal Japanese anime filenames so title words never hijack the language.
+fn detect_jimaku_explicit_lang(fname: &str) -> Option<(String, String)> {
+    let stem = std::path::Path::new(fname)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fname);
+    for tok in stem
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .rev()
+        .take(4)
+    {
+        let t = tok.to_ascii_lowercase();
+        match t.as_str() {
+            "en" | "eng" | "english" => return Some(("eng".to_string(), "English".to_string())),
+            "ar" | "ara" | "arabic" => return Some(("ara".to_string(), "Arabic (العربية)".to_string())),
+            "es" | "spa" | "spanish" => return Some(("spa".to_string(), "Spanish (Español)".to_string())),
+            "fr" | "fra" | "fre" | "french" => return Some(("fra".to_string(), "French (Français)".to_string())),
+            "de" | "ger" | "deu" | "german" => return Some(("ger".to_string(), "German (Deutsch)".to_string())),
+            "pt-br" | "pob" => return Some(("por-br".to_string(), "Portuguese (Brazil)".to_string())),
+            "pt" | "por" | "portuguese" => return Some(("por".to_string(), "Portuguese (Português)".to_string())),
+            "ru" | "rus" | "russian" => return Some(("rus".to_string(), "Russian (Русский)".to_string())),
+            "zh" | "zho" | "chs" | "sc" => return Some(("zho".to_string(), "Chinese (Simplified / 简体中文)".to_string())),
+            "zht" | "cht" | "tc" => return Some(("zho-tw".to_string(), "Chinese (Traditional / 繁體中文)".to_string())),
+            "ko" | "kor" | "korean" => return Some(("kor".to_string(), "Korean (한국어)".to_string())),
+            "ja" | "jp" | "jpn" | "japanese" => return Some(("jpn".to_string(), "Japanese (日本語)".to_string())),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parse Wyzie Subs JSON response (`GET https://sub.wyzie.io/search`).
+pub fn parse_wyzie_json(body: &serde_json::Value) -> Vec<(String, String, String)> {
+    let Some(arr) = body.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(url) = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| is_valid_http_url(s))
+        else {
+            continue;
+        };
+        let lang = item
+            .get("language")
+            .and_then(|v| v.as_str())
+            .unwrap_or("eng");
+        let display = item
+            .get("display")
+            .and_then(|v| v.as_str())
+            .unwrap_or(lang);
+        let (code, name) = resolve_lang_meta(display, lang);
+        out.push((code, name, url.to_string()));
+    }
+    out
+}
+
+/// Parse SubDL API JSON response (`GET https://api.subdl.com/api/v1/subtitles`).
+pub fn parse_subdl_json(body: &serde_json::Value) -> Vec<(String, String, String)> {
+    let Some(arr) = body.get("subtitles").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut single_ep = Vec::new();
+    let mut multi_ep = Vec::new();
+    for item in arr {
+        let Some(raw_url) = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let full_url = if is_valid_http_url(raw_url) {
+            raw_url.to_string()
+        } else if raw_url.starts_with('/') {
+            format!("https://dl.subdl.com{raw_url}")
+        } else if !raw_url.contains("://") && !raw_url.starts_with("file:") {
+            format!("https://dl.subdl.com/{raw_url}")
+        } else {
+            continue;
+        };
+        let is_full_season = item
+            .get("full_season")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ep_from = item.get("episode_from").and_then(|v| v.as_u64());
+        let ep_end = item.get("episode_end").and_then(|v| v.as_u64());
+        let is_multi_range = match (ep_from, ep_end) {
+            (Some(a), Some(b)) if b > a => true,
+            _ => false,
+        };
+        let lang_code = item
+            .get("language")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lang_name = item
+            .get("lang")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // Never pass `release_name` as the language label (torrent words hijack substring matching).
+        let label = lang_name.or(lang_code).unwrap_or("eng");
+        let code_in = lang_code.or(lang_name).unwrap_or("eng");
+        let (code, name) = resolve_lang_meta(label, code_in);
+        if is_full_season || is_multi_range {
+            multi_ep.push((code, name, full_url));
+        } else {
+            single_ep.push((code, name, full_url));
+        }
+    }
+    // Always prioritize single-episode SubDL archives ahead of full-season packs.
+    single_ep.extend(multi_ep);
+    single_ep
+}
+
+/// Parse Jimaku.cc entry files JSON (`GET /api/entries/{id}/files?episode={ep}`).
+pub fn parse_jimaku_files_json(body: &serde_json::Value) -> Vec<(String, String, String)> {
+    let Some(arr) = body.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(url) = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| is_valid_http_url(s))
+        else {
+            continue;
+        };
+        let fname = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(url);
+        let lower = fname.to_ascii_lowercase();
+        let is_sub = lower.ends_with(".srt")
+            || lower.ends_with(".ass")
+            || lower.ends_with(".ssa")
+            || lower.ends_with(".vtt");
+        if !is_sub {
+            continue;
+        }
+        // Jimaku is primarily Japanese anime subtitles; only override on explicit delimited lang tags.
+        let (code, name) = detect_jimaku_explicit_lang(fname)
+            .unwrap_or_else(|| ("jpn".to_string(), "Japanese (日本語)".to_string()));
+        out.push((code, name, url.to_string()));
+    }
+    out
+}
+
+async fn fetch_wyzie_subtitles(
+    client: &reqwest::Client,
+    imdb_id: Option<&str>,
+    tmdb_id: Option<&str>,
+    season: u32,
+    episode: u32,
+    is_movie: bool,
+    api_key: &str,
+) -> Vec<(String, String, String)> {
+    let valid_imdb = imdb_id.filter(|id| is_valid_imdb_id(id));
+    let Some(id) = valid_imdb.or(tmdb_id) else {
+        return Vec::new();
+    };
+    let season_s = season.to_string();
+    let ep_s = episode.to_string();
+    let mut params: Vec<(&str, &str)> = vec![("id", id), ("key", api_key)];
+    if !is_movie {
+        params.push(("season", &season_s));
+        params.push(("episode", &ep_s));
+    }
+    let Ok(resp) = client
+        .get("https://sub.wyzie.io/search")
+        .query(&params)
+        .header("X-API-Key", api_key)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    parse_wyzie_json(&json)
+}
+
+async fn fetch_subdl_subtitles(
+    client: &reqwest::Client,
+    imdb_id: Option<&str>,
+    tmdb_id: Option<&str>,
+    season: u32,
+    episode: u32,
+    is_movie: bool,
+    api_key: &str,
+) -> Vec<(String, String, String)> {
+    let valid_imdb = imdb_id.filter(|id| is_valid_imdb_id(id));
+    let season_s = season.to_string();
+    let ep_s = episode.to_string();
+    let mut params: Vec<(&str, &str)> = vec![("api_key", api_key)];
+    if let Some(imdb) = valid_imdb {
+        params.push(("imdb_id", imdb));
+    } else if let Some(tmdb) = tmdb_id {
+        params.push(("tmdb_id", tmdb));
+    } else {
+        return Vec::new();
+    }
+    if is_movie {
+        params.push(("type", "movie"));
+    } else {
+        params.push(("season_number", &season_s));
+        params.push(("episode_number", &ep_s));
+        params.push(("type", "tv"));
+    }
+    let Ok(resp) = client
+        .get("https://api.subdl.com/api/v1/subtitles")
+        .query(&params)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    parse_subdl_json(&json)
+}
+
+async fn fetch_jimaku_subtitles(
+    client: &reqwest::Client,
+    anilist_id: i64,
+    episode: u32,
+    api_key: &str,
+) -> Vec<(String, String, String)> {
+    let aid_s = anilist_id.to_string();
+    let Ok(resp) = client
+        .get("https://jimaku.cc/api/entries/search")
+        .query(&[("anilist_id", aid_s.as_str())])
+        .header("Authorization", api_key)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(entries) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let Some(entry_id) = entries
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|e| e.get("id"))
+        .and_then(|v| v.as_i64())
+    else {
+        return Vec::new();
+    };
+    let files_base = format!("https://jimaku.cc/api/entries/{entry_id}/files");
+    let ep_s = episode.to_string();
+    let Ok(fresp) = client
+        .get(&files_base)
+        .query(&[("episode", ep_s.as_str())])
+        .header("Authorization", api_key)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if fresp.status().is_success() {
+        if let Ok(files_json) = fresp.json::<serde_json::Value>().await {
+            let parsed = parse_jimaku_files_json(&files_json);
+            if !parsed.is_empty() || episode > 1 {
+                return parsed;
+            }
+        }
+    }
+    // Movie fallback: Jimaku movie entries store files without an episode number.
+    if episode == 1 {
+        if let Ok(mresp) = client
+            .get(&files_base)
+            .header("Authorization", api_key)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            if mresp.status().is_success() {
+                if let Ok(files_json) = mresp.json::<serde_json::Value>().await {
+                    return parse_jimaku_files_json(&files_json);
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Fast live key check for the Settings -> Subtitle Providers API Key Box.
+pub async fn verify_subtitle_provider_key(
+    client: &reqwest::Client,
+    provider: crate::config::SubtitleApiProvider,
+    api_key: &str,
+) -> Result<String, String> {
+    let key: String = api_key.trim().chars().filter(|c| !c.is_control()).collect();
+    if key.is_empty() {
+        return Err("API key cannot be empty".to_string());
+    }
+    let req = match provider {
+        crate::config::SubtitleApiProvider::Wyzie => client
+            .get("https://sub.wyzie.io/search")
+            .query(&[
+                ("id", "tt0944947"),
+                ("season", "1"),
+                ("episode", "1"),
+                ("key", key.as_str()),
+            ])
+            .header("X-API-Key", key.as_str()),
+        crate::config::SubtitleApiProvider::SubDl => client
+            .get("https://api.subdl.com/api/v1/subtitles")
+            .query(&[
+                ("api_key", key.as_str()),
+                ("imdb_id", "tt0944947"),
+                ("season_number", "1"),
+                ("episode_number", "1"),
+                ("type", "tv"),
+            ]),
+        crate::config::SubtitleApiProvider::Jimaku => client
+            .get("https://jimaku.cc/api/entries/search")
+            .query(&[("anilist_id", "1")])
+            .header("Authorization", key.as_str()),
+    };
+    let resp = req
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "Request timed out (check connection)".to_string()
+            } else {
+                format!("Network error: {e}")
+            }
+        })?;
+    let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return if code == 401 || code == 403 {
+            Err(format!("Invalid API key (HTTP {code})"))
+        } else {
+            Err(format!("Provider returned HTTP {code}"))
+        };
+    }
+    let json = resp
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| "Unexpected non-JSON response from provider".to_string())?;
+    match provider {
+        crate::config::SubtitleApiProvider::SubDl => {
+            if json.get("status").and_then(|v| v.as_bool()) == Some(true) {
+                Ok(format!("Verified {} key", provider.label()))
+            } else {
+                let err_msg = json
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Invalid SubDL API key");
+                Err(err_msg.to_string())
+            }
+        }
+        crate::config::SubtitleApiProvider::Wyzie | crate::config::SubtitleApiProvider::Jimaku => {
+            if json.is_array() {
+                Ok(format!("Verified {} key", provider.label()))
+            } else {
+                let err_msg = json
+                    .get("error")
+                    .or_else(|| json.get("message"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Unexpected response payload");
+                Err(err_msg.to_string())
+            }
+        }
+    }
+}
+
+/// Fetch verified community multi-language subtitle tracks using built-in zero-key Tier-1 sources only.
 pub async fn fetch_external_subtitles(
     client: &reqwest::Client,
     anilist_id: i64,
     query_title: &str,
     episode: u32,
 ) -> Vec<SubtitleOption> {
-    let anizip_url = format!("https://api.ani.zip/mappings?anilist_id={}", anilist_id);
-    let Ok(resp) = client.get(&anizip_url).timeout(Duration::from_secs(4)).send().await else {
-        return Vec::new();
-    };
-    let Ok(parsed) = resp.json::<AniZipMappingData>().await else {
-        return Vec::new();
-    };
+    fetch_external_subtitles_with_keys(
+        client,
+        anilist_id,
+        query_title,
+        episode,
+        &crate::config::SubtitleProviderKeys::default(),
+    )
+    .await
+}
 
+/// Fetch verified community multi-language subtitle tracks via Tier-1 built-in zero-key providers
+/// (Stremio OpenSubtitles v3 + OpenSubtitles REST) plus optional Tier-2 API-key providers
+/// (Wyzie Subs, SubDL, Jimaku.cc) whenever the user has configured a key or env var.
+pub async fn fetch_external_subtitles_with_keys(
+    client: &reqwest::Client,
+    anilist_id: i64,
+    query_title: &str,
+    episode: u32,
+    keys: &crate::config::SubtitleProviderKeys,
+) -> Vec<SubtitleOption> {
     let mut options: Vec<SubtitleOption> = Vec::new();
     let mut code_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut push_candidate = |code: String, name: String, url: String, source: SubtitleSource| {
-        if url.is_empty() {
+    let mut per_provider_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut push_candidate = |code: String, name: String, url: String, source: SubtitleSource, provider_tag: &str| {
+        let url = url.trim().to_string();
+        if !is_valid_http_url(&url) {
+            return;
+        }
+        let prov_key = (code.clone(), provider_tag.to_string());
+        let prov_cnt = per_provider_counts.entry(prov_key).or_insert(0);
+        if *prov_cnt >= 2 {
             return;
         }
         if let Some(&idx) = code_to_idx.get(&code) {
             let slot = &mut options[idx];
-            if slot.url != url && !slot.mirror_urls.contains(&url) && slot.mirror_urls.len() < 3 {
+            if slot.url != url && !slot.mirror_urls.contains(&url) && slot.mirror_urls.len() < 6 {
                 slot.mirror_urls.push(url);
+                *prov_cnt += 1;
             }
         } else {
             let idx = options.len();
             code_to_idx.insert(code.clone(), idx);
+            *prov_cnt += 1;
             options.push(SubtitleOption {
                 code,
                 name: name.clone(),
@@ -3294,177 +3788,318 @@ pub async fn fetch_external_subtitles(
                 url,
                 source,
                 mirror_urls: Vec::new(),
+                provider_tag: Some(provider_tag.to_string()),
             });
         }
     };
 
-    let mut mapped_season = 1u32;
-    let mut mapped_ep = episode;
-    let mut mapped_abs_ep = episode;
-    if let Some(ep_info) = parsed.episodes.get(&episode.to_string()) {
-        mapped_season = ep_info.season_number.unwrap_or(1);
-        mapped_ep = ep_info.episode_number.unwrap_or(episode);
-        mapped_abs_ep = ep_info.absolute_episode_number.unwrap_or(mapped_ep);
-    }
-
-    let imdb_id = parsed
-        .mappings
-        .as_ref()
-        .and_then(|m| m.imdb_id.clone())
-        .filter(|id| !id.is_empty());
-    let imdb_digits = imdb_id.as_deref().and_then(normalize_imdb_digits);
-    let is_movie = parsed
-        .mappings
-        .as_ref()
-        .and_then(|m| m.media_type.as_deref())
-        .map(|t| t.eq_ignore_ascii_case("movie"))
-        .unwrap_or(false);
-
-    let mut search_titles = Vec::new();
-    if !query_title.is_empty() {
-        search_titles.push(query_title.to_string());
-    }
-    if let Some(en) = parsed.titles.get("en").filter(|s| !s.is_empty()) {
-        if !search_titles.contains(en) {
-            search_titles.push(en.clone());
-        }
-    }
-    if let Some(xjat) = parsed.titles.get("x-jat").filter(|s| !s.is_empty()) {
-        if !search_titles.contains(xjat) {
-            search_titles.push(xjat.clone());
-        }
-    }
-
-    // 1. Stremio OpenSubtitles v3 addon via exact IMDb + Season + Episode (clean UTF-8 .srt!)
-    if let Some(ref imdb_id_str) = imdb_id {
-        let query_url = if is_movie {
-            format!("https://opensubtitles-v3.strem.io/subtitles/movie/{}.json", imdb_id_str)
-        } else {
-            format!(
-                "https://opensubtitles-v3.strem.io/subtitles/series/{}:{}:{}.json",
-                imdb_id_str, mapped_season, mapped_ep
+    // Launch Jimaku immediately at t=0 concurrently with ani.zip + IMDB/TMDB providers!
+    let jimaku_fut = async {
+        if let Some(ref key) = keys.jimaku {
+            tokio::time::timeout(
+                Duration::from_millis(3800),
+                fetch_jimaku_subtitles(client, anilist_id, episode, key),
             )
-        };
-
-        if let Ok(sub_resp) = client.get(&query_url).timeout(Duration::from_secs(4)).send().await {
-            if let Ok(sub_data) = sub_resp.json::<StremioSubtitlesPayload>().await {
-                for item in sub_data.subtitles {
-                    let Some(url) = item.url.filter(|u| !u.is_empty()) else {
-                        continue;
-                    };
-                    let lang = item.lang.as_deref().unwrap_or("eng");
-                    let label = item.subtitle_file_name.as_deref().unwrap_or(lang);
-                    let (code, name) = resolve_lang_meta(label, lang);
-                    push_candidate(code, name, url, SubtitleSource::ImdbExact);
-                }
-            }
-        }
-    }
-
-    // 2. OpenSubtitles REST API — STRICTLY IMDb + Season + Episode locked (zero fuzzy text guessing!)
-    let mut query_urls = Vec::new();
-    if let Some(ref digits) = imdb_digits {
-        if is_movie {
-            query_urls.push(format!("https://rest.opensubtitles.org/search/imdbid-{digits}"));
-            for lf in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-spa", "sublanguageid-ind"] {
-                query_urls.push(format!("https://rest.opensubtitles.org/search/imdbid-{digits}/{lf}"));
-            }
+            .await
+            .unwrap_or_default()
         } else {
-            query_urls.push(format!(
-                "https://rest.opensubtitles.org/search/episode-{mapped_ep}/imdbid-{digits}/season-{mapped_season}"
-            ));
-            for lf in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-spa", "sublanguageid-fra", "sublanguageid-ind"] {
-                query_urls.push(format!(
-                    "https://rest.opensubtitles.org/search/episode-{mapped_ep}/imdbid-{digits}/season-{mapped_season}/{lf}"
-                ));
-            }
-        }
-    }
-
-    let search_futs = query_urls.into_iter().map(|query_path| {
-        let client = client.clone();
-        async move {
-            let req = client
-                .get(&query_path)
-                .header("User-Agent", "TemporaryUserAgent")
-                .timeout(Duration::from_secs(3));
-
-            if let Ok(resp) = req.send().await {
-                if let Ok(items) = resp.json::<Vec<OpenSubtitlesItem>>().await {
-                    return items;
-                }
-            }
             Vec::new()
         }
-    });
-
-    let mut all_items: Vec<OpenSubtitlesItem> = futures_util::future::join_all(search_futs)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
-
-    // Rank highest-downloaded and cleanest formats (.srt/.vtt before heavy .ass) first
-    all_items.sort_by_key(|it| {
-        let fmt_bonus: i64 = match it.sub_format.as_deref().unwrap_or("") {
-            "srt" | "vtt" => 10_000,
-            _ => 0,
-        };
-        let dl_cnt = it
-            .sub_downloads_cnt
-            .as_deref()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        std::cmp::Reverse(dl_cnt + fmt_bonus)
-    });
-
-    let src_tier = if imdb_digits.is_some() {
-        SubtitleSource::ImdbExact
-    } else {
-        SubtitleSource::ExternalVerified
     };
 
-    for it in all_items {
-        let fn_str = it.sub_file_name.as_deref().unwrap_or("");
-        let Some(dl_url) = it.sub_download_link.filter(|u| !u.is_empty()) else {
-            continue;
+    let anizip_pipeline_fut = async {
+        let anizip_url = format!("https://api.ani.zip/mappings?anilist_id={}", anilist_id);
+        let parsed_opt = match tokio::time::timeout(
+            Duration::from_millis(2200),
+            client.get(&anizip_url).timeout(Duration::from_millis(2200)).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp.json::<AniZipMappingData>().await.ok(),
+            _ => None,
         };
-        let ok = if is_movie {
-            imdb_digits.is_some()
-                || verify_external_subtitle_candidate(
+        let Some(parsed) = parsed_opt else {
+            return None;
+        };
+
+        let mut mapped_season = 1u32;
+        let mut mapped_ep = episode;
+        let mut mapped_abs_ep = episode;
+        if let Some(ep_info) = parsed.episodes.get(&episode.to_string()) {
+            mapped_season = ep_info.season_number.unwrap_or(1);
+            mapped_ep = ep_info.episode_number.unwrap_or(episode);
+            mapped_abs_ep = ep_info.absolute_episode_number.unwrap_or(mapped_ep);
+        }
+
+        let imdb_id = parsed
+            .mappings
+            .as_ref()
+            .and_then(|m| m.imdb_id.clone())
+            .filter(|id| is_valid_imdb_id(id));
+        let tmdb_id = parsed
+            .mappings
+            .as_ref()
+            .and_then(|m| m.themoviedb_id.as_ref())
+            .and_then(parse_tmdb_id);
+        let imdb_digits = imdb_id.as_deref().and_then(normalize_imdb_digits);
+        let is_movie = parsed
+            .mappings
+            .as_ref()
+            .and_then(|m| m.media_type.as_deref())
+            .map(|t| t.eq_ignore_ascii_case("movie"))
+            .unwrap_or(false);
+
+        let mut search_titles = Vec::new();
+        if !query_title.is_empty() {
+            search_titles.push(query_title.to_string());
+            let sanitized = sanitize_subtitle_search_title(query_title);
+            if !sanitized.is_empty() && !search_titles.contains(&sanitized) {
+                search_titles.push(sanitized);
+            }
+        }
+        if let Some(en) = parsed.titles.get("en").filter(|s| !s.is_empty()) {
+            if !search_titles.contains(en) {
+                search_titles.push(en.clone());
+            }
+            let sanitized = sanitize_subtitle_search_title(en);
+            if !sanitized.is_empty() && !search_titles.contains(&sanitized) {
+                search_titles.push(sanitized);
+            }
+        }
+        if let Some(xjat) = parsed.titles.get("x-jat").filter(|s| !s.is_empty()) {
+            if !search_titles.contains(xjat) {
+                search_titles.push(xjat.clone());
+            }
+        }
+
+        let stremio_fut = async {
+            let Some(ref imdb_id_str) = imdb_id else {
+                return Vec::new();
+            };
+            let query_url = if is_movie {
+                format!("https://opensubtitles-v3.strem.io/subtitles/movie/{}.json", imdb_id_str)
+            } else {
+                format!(
+                    "https://opensubtitles-v3.strem.io/subtitles/series/{}:{}:{}.json",
+                    imdb_id_str, mapped_season, mapped_ep
+                )
+            };
+            let mut out = Vec::new();
+            if let Ok(Ok(sub_resp)) = tokio::time::timeout(
+                Duration::from_millis(3000),
+                client.get(&query_url).timeout(Duration::from_millis(3000)).send(),
+            )
+            .await
+            {
+                if let Ok(sub_data) = sub_resp.json::<StremioSubtitlesPayload>().await {
+                    for item in sub_data.subtitles {
+                        let Some(url) = item.url.filter(|u| is_valid_http_url(u)) else {
+                            continue;
+                        };
+                        let lang = item.lang.as_deref().unwrap_or("eng");
+                        let label = item.subtitle_file_name.as_deref().unwrap_or(lang);
+                        let (code, name) = resolve_lang_meta(label, lang);
+                        out.push((code, name, url));
+                    }
+                }
+            }
+            out
+        };
+
+        let os_rest_fut = async {
+            let mut query_urls = Vec::new();
+            if let Some(ref digits) = imdb_digits {
+                if is_movie {
+                    query_urls.push(format!("https://rest.opensubtitles.org/search/imdbid-{digits}"));
+                    for lf in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-spa", "sublanguageid-ind"] {
+                        query_urls.push(format!("https://rest.opensubtitles.org/search/imdbid-{digits}/{lf}"));
+                    }
+                } else {
+                    query_urls.push(format!(
+                        "https://rest.opensubtitles.org/search/episode-{mapped_ep}/imdbid-{digits}/season-{mapped_season}"
+                    ));
+                    for lf in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-spa", "sublanguageid-fra", "sublanguageid-ind"] {
+                        query_urls.push(format!(
+                            "https://rest.opensubtitles.org/search/episode-{mapped_ep}/imdbid-{digits}/season-{mapped_season}/{lf}"
+                        ));
+                    }
+                }
+            }
+            let search_futs = query_urls.into_iter().map(|query_path| {
+                let client = client.clone();
+                async move {
+                    let req = client
+                        .get(&query_path)
+                        .header("User-Agent", "TemporaryUserAgent")
+                        .timeout(Duration::from_millis(2800));
+                    if let Ok(resp) = req.send().await {
+                        if let Ok(items) = resp.json::<Vec<OpenSubtitlesItem>>().await {
+                            return items;
+                        }
+                    }
+                    Vec::new()
+                }
+            });
+            let mut all_items: Vec<OpenSubtitlesItem> = tokio::time::timeout(
+                Duration::from_millis(3000),
+                futures_util::future::join_all(search_futs),
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect();
+            all_items.sort_by_key(|it| {
+                let fmt_bonus: i64 = match it.sub_format.as_deref().unwrap_or("") {
+                    "srt" | "vtt" => 10_000,
+                    _ => 0,
+                };
+                let dl_cnt = it
+                    .sub_downloads_cnt
+                    .as_deref()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                std::cmp::Reverse(dl_cnt.saturating_add(fmt_bonus))
+            });
+            all_items
+        };
+
+        let wyzie_fut = async {
+            if let Some(ref key) = keys.wyzie {
+                tokio::time::timeout(
+                    Duration::from_millis(3000),
+                    fetch_wyzie_subtitles(
+                        client,
+                        imdb_id.as_deref(),
+                        tmdb_id.as_deref(),
+                        mapped_season,
+                        mapped_ep,
+                        is_movie,
+                        key,
+                    ),
+                )
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let subdl_fut = async {
+            if let Some(ref key) = keys.subdl {
+                tokio::time::timeout(
+                    Duration::from_millis(3000),
+                    fetch_subdl_subtitles(
+                        client,
+                        imdb_id.as_deref(),
+                        tmdb_id.as_deref(),
+                        mapped_season,
+                        mapped_ep,
+                        is_movie,
+                        key,
+                    ),
+                )
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let (stremio_items, all_items, wyzie_items, subdl_items) =
+            tokio::join!(stremio_fut, os_rest_fut, wyzie_fut, subdl_fut);
+        Some((
+            stremio_items,
+            all_items,
+            wyzie_items,
+            subdl_items,
+            imdb_digits,
+            is_movie,
+            mapped_season,
+            mapped_ep,
+            mapped_abs_ep,
+            search_titles,
+        ))
+    };
+
+    let (pipeline_res, jimaku_items) = tokio::join!(anizip_pipeline_fut, jimaku_fut);
+
+    if let Some((
+        stremio_items,
+        all_items,
+        wyzie_items,
+        subdl_items,
+        imdb_digits,
+        is_movie,
+        mapped_season,
+        mapped_ep,
+        mapped_abs_ep,
+        search_titles,
+    )) = pipeline_res
+    {
+        for (code, name, url) in stremio_items {
+            push_candidate(code, name, url, SubtitleSource::ImdbExact, "OpenSubtitles");
+        }
+
+        let src_tier = if imdb_digits.is_some() {
+            SubtitleSource::ImdbExact
+        } else {
+            SubtitleSource::ExternalVerified
+        };
+
+        for it in all_items {
+            let fn_str = it.sub_file_name.as_deref().unwrap_or("");
+            let Some(dl_url) = it.sub_download_link.filter(|u| is_valid_http_url(u)) else {
+                continue;
+            };
+            let ok = if is_movie {
+                imdb_digits.is_some()
+                    || verify_external_subtitle_candidate(
+                        imdb_digits.as_deref(),
+                        1,
+                        1,
+                        1,
+                        &search_titles,
+                        it.series_imdb_parent.as_deref(),
+                        it.id_movie_imdb.as_deref(),
+                        Some("1"),
+                        Some("1"),
+                        it.movie_name.as_deref().or(it.movie_release_name.as_deref()),
+                        fn_str,
+                    )
+            } else {
+                verify_external_subtitle_candidate(
                     imdb_digits.as_deref(),
-                    1,
-                    1,
-                    1,
+                    mapped_season,
+                    mapped_ep,
+                    mapped_abs_ep,
                     &search_titles,
                     it.series_imdb_parent.as_deref(),
                     it.id_movie_imdb.as_deref(),
-                    Some("1"),
-                    Some("1"),
+                    it.series_season.as_deref(),
+                    it.series_episode.as_deref(),
                     it.movie_name.as_deref().or(it.movie_release_name.as_deref()),
                     fn_str,
                 )
-        } else {
-            verify_external_subtitle_candidate(
-                imdb_digits.as_deref(),
-                mapped_season,
-                mapped_ep,
-                mapped_abs_ep,
-                &search_titles,
-                it.series_imdb_parent.as_deref(),
-                it.id_movie_imdb.as_deref(),
-                it.series_season.as_deref(),
-                it.series_episode.as_deref(),
-                it.movie_name.as_deref().or(it.movie_release_name.as_deref()),
-                fn_str,
-            )
-        };
-        if !ok {
-            continue;
+            };
+            if !ok {
+                continue;
+            }
+            let lang_id = it.sub_language_id.as_deref().unwrap_or("eng");
+            let (code, name) = resolve_lang_meta(fn_str, lang_id);
+            push_candidate(code, name, dl_url, src_tier, "OpenSubtitles");
         }
-        let lang_id = it.sub_language_id.as_deref().unwrap_or("eng");
-        let (code, name) = resolve_lang_meta(fn_str, lang_id);
-        push_candidate(code, name, dl_url, src_tier);
+
+        for (code, name, url) in wyzie_items {
+            push_candidate(code, name, url, SubtitleSource::ImdbExact, "Wyzie");
+        }
+        for (code, name, url) in subdl_items {
+            push_candidate(code, name, url, SubtitleSource::ImdbExact, "SubDL");
+        }
+    }
+
+    for (code, name, url) in jimaku_items {
+        push_candidate(code, name, url, SubtitleSource::ExternalVerified, "Jimaku");
     }
 
     prioritize_subtitles(&mut options);
@@ -3671,12 +4306,13 @@ fn deobfuscate_blob(blob_b64: &str) -> Option<String> {
 }
 
 pub fn resolve_lang_meta(label: &str, lang: &str) -> (String, String) {
-    let l_lower = label.to_lowercase();
-    let lang_lower = if lang.is_empty() {
+    let l_lower = label.trim().to_lowercase();
+    let lang_lower = if lang.trim().is_empty() {
         l_lower.clone()
     } else {
-        lang.to_lowercase()
+        lang.trim().to_lowercase().replace('_', "-")
     };
+    let lang_base = lang_lower.split('-').next().unwrap_or(lang_lower.as_str());
 
     // Specific regional checks first
     if l_lower.contains("latin") || l_lower.contains("latam") || l_lower.contains("es-419") || lang_lower == "es-419" {
@@ -3685,95 +4321,101 @@ pub fn resolve_lang_meta(label: &str, lang: &str) -> (String, String) {
     if l_lower.contains("espana") || l_lower.contains("españa") || l_lower.contains("castilian") || l_lower.contains("castellano") || l_lower.contains("spain") || lang_lower == "es-es" {
         return ("spa-es".to_string(), "Spanish (Castilian/Spain)".to_string());
     }
-    if l_lower.contains("brasil") || l_lower.contains("brazil") || lang_lower == "pt-br" || lang_lower == "pob" {
+    if l_lower.contains("brasil") || l_lower.contains("brazil") || lang_lower == "pt-br" || lang_lower == "br-pt" || lang_lower == "pob" || lang_lower.contains("brazil") {
         return ("por-br".to_string(), "Portuguese (Brazil)".to_string());
     }
     if l_lower.contains("portugal") || lang_lower == "pt-pt" {
         return ("por-pt".to_string(), "Portuguese (Portugal)".to_string());
     }
+    if l_lower.contains("traditional") || lang_lower == "zht" || lang_lower == "zh-tw" || lang_lower == "zh-hant" || lang_lower == "zh-hk" {
+        return ("zho-tw".to_string(), "Chinese (Traditional / 繁體中文)".to_string());
+    }
+    if lang_lower == "zh-cn" || lang_lower == "zh-hans" || lang_lower == "zh-bg" {
+        return ("zho".to_string(), "Chinese (Simplified / 简体中文)".to_string());
+    }
 
-    // General language checks
-    if l_lower.contains("arab") || l_lower.contains("العربية") || lang_lower == "ar" || lang_lower == "ara" {
+    // General language checks (match ISO-639-1/2 base subtag, full language names, and label hints)
+    if l_lower.contains("arab") || l_lower.contains("العربية") || lang_base == "ar" || lang_base == "ara" || lang_lower.contains("arab") {
         ("ara".to_string(), "Arabic (العربية)".to_string())
-    } else if l_lower.contains("russ") || l_lower.contains("русский") || lang_lower == "ru" || lang_lower == "rus" {
+    } else if l_lower.contains("russ") || l_lower.contains("русский") || lang_base == "ru" || lang_base == "rus" || lang_lower.contains("russ") {
         ("rus".to_string(), "Russian (Русский)".to_string())
-    } else if l_lower.contains("hind") || l_lower.contains("हिन्दी") || lang_lower == "hi" || lang_lower == "hin" {
+    } else if l_lower.contains("hind") || l_lower.contains("हिन्दी") || lang_base == "hi" || lang_base == "hin" || lang_lower.contains("hind") {
         ("hin".to_string(), "Hindi (हिन्दी)".to_string())
-    } else if l_lower.contains("indo") || l_lower.contains("bahasa indonesia") || lang_lower == "id" || lang_lower == "ind" {
+    } else if l_lower.contains("indo") || l_lower.contains("bahasa indonesia") || lang_base == "id" || lang_base == "ind" || lang_lower.contains("indo") {
         ("ind".to_string(), "Indonesian (Bahasa Indonesia)".to_string())
-    } else if l_lower.contains("urdu") || l_lower.contains("اردو") || lang_lower == "ur" || lang_lower == "urd" {
+    } else if l_lower.contains("urdu") || l_lower.contains("اردو") || lang_base == "ur" || lang_base == "urd" || lang_lower.contains("urdu") {
         ("urd".to_string(), "Urdu (اردو)".to_string())
-    } else if l_lower.contains("engl") || lang_lower == "en" || lang_lower == "eng" {
+    } else if l_lower.contains("engl") || lang_base == "en" || lang_base == "eng" || lang_lower.contains("engl") {
         ("eng".to_string(), "English".to_string())
-    } else if l_lower.contains("span") || l_lower.contains("espanol") || l_lower.contains("español") || lang_lower == "es" || lang_lower == "spa" {
+    } else if l_lower.contains("span") || l_lower.contains("espanol") || l_lower.contains("español") || lang_base == "es" || lang_base == "spa" || lang_lower.contains("span") {
         ("spa".to_string(), "Spanish (Español)".to_string())
-    } else if l_lower.contains("fren") || l_lower.contains("francais") || l_lower.contains("français") || lang_lower == "fr" || lang_lower == "fra" || lang_lower == "fre" {
+    } else if l_lower.contains("fren") || l_lower.contains("francais") || l_lower.contains("français") || lang_base == "fr" || lang_base == "fra" || lang_base == "fre" || lang_lower.contains("fren") {
         ("fra".to_string(), "French (Français)".to_string())
-    } else if l_lower.contains("germ") || l_lower.contains("deutsch") || lang_lower == "de" || lang_lower == "ger" || lang_lower == "deu" {
+    } else if l_lower.contains("germ") || l_lower.contains("deutsch") || lang_base == "de" || lang_base == "ger" || lang_base == "deu" || lang_lower.contains("germ") {
         ("ger".to_string(), "German (Deutsch)".to_string())
-    } else if l_lower.contains("ital") || lang_lower == "it" || lang_lower == "ita" {
+    } else if l_lower.contains("ital") || lang_base == "it" || lang_base == "ita" || lang_lower.contains("ital") {
         ("ita".to_string(), "Italian (Italiano)".to_string())
-    } else if l_lower.contains("port") || lang_lower == "pt" || lang_lower == "por" {
+    } else if l_lower.contains("port") || lang_base == "pt" || lang_base == "por" || lang_lower.contains("port") {
         ("por".to_string(), "Portuguese (Português)".to_string())
-    } else if l_lower.contains("turk") || l_lower.contains("türk") || lang_lower == "tr" || lang_lower == "tur" {
+    } else if l_lower.contains("turk") || l_lower.contains("türk") || lang_base == "tr" || lang_base == "tur" || lang_lower.contains("turk") {
         ("tur".to_string(), "Turkish (Türkçe)".to_string())
-    } else if l_lower.contains("viet") || l_lower.contains("việt") || lang_lower == "vi" || lang_lower == "vie" {
+    } else if l_lower.contains("viet") || l_lower.contains("việt") || lang_base == "vi" || lang_base == "vie" || lang_lower.contains("viet") {
         ("vie".to_string(), "Vietnamese (Tiếng Việt)".to_string())
-    } else if l_lower.contains("japan") || l_lower.contains("日本語") || lang_lower == "ja" || lang_lower == "jpn" {
+    } else if l_lower.contains("japan") || l_lower.contains("日本語") || lang_base == "ja" || lang_base == "jpn" || lang_lower.contains("japan") {
         ("jpn".to_string(), "Japanese (日本語)".to_string())
-    } else if l_lower.contains("traditional") || lang_lower == "zht" {
-        ("zho-tw".to_string(), "Chinese (Traditional / 繁體中文)".to_string())
-    } else if l_lower.contains("chin") || l_lower.contains("mandarin") || l_lower.contains("中文") || lang_lower == "zh" || lang_lower == "zho" || lang_lower == "chi" {
+    } else if l_lower.contains("chin") || l_lower.contains("mandarin") || l_lower.contains("中文") || lang_base == "zh" || lang_base == "zho" || lang_base == "chi" || lang_lower.contains("chin") {
         ("zho".to_string(), "Chinese (Simplified / 简体中文)".to_string())
-    } else if l_lower.contains("kore") || l_lower.contains("한국어") || lang_lower == "ko" || lang_lower == "kor" {
+    } else if l_lower.contains("kore") || l_lower.contains("한국어") || lang_base == "ko" || lang_base == "kor" || lang_lower.contains("kore") {
         ("kor".to_string(), "Korean (한국어)".to_string())
-    } else if l_lower.contains("poli") || l_lower.contains("polsk") || lang_lower == "pl" || lang_lower == "pol" {
+    } else if l_lower.contains("poli") || l_lower.contains("polsk") || lang_base == "pl" || lang_base == "pol" || lang_lower.contains("poli") {
         ("pol".to_string(), "Polish (Polski)".to_string())
-    } else if l_lower.contains("thai") || l_lower.contains("ไทย") || lang_lower == "th" || lang_lower == "tha" {
+    } else if l_lower.contains("thai") || l_lower.contains("ไทย") || lang_base == "th" || lang_base == "tha" || lang_lower.contains("thai") {
         ("tha".to_string(), "Thai (ไทย)".to_string())
-    } else if l_lower.contains("dutc") || l_lower.contains("neder") || lang_lower == "nl" || lang_lower == "nld" || lang_lower == "dut" {
+    } else if l_lower.contains("dutc") || l_lower.contains("neder") || lang_base == "nl" || lang_base == "nld" || lang_base == "dut" || lang_lower.contains("dutc") {
         ("nld".to_string(), "Dutch (Nederlands)".to_string())
-    } else if l_lower.contains("swed") || l_lower.contains("svensk") || lang_lower == "sv" || lang_lower == "swe" {
+    } else if l_lower.contains("swed") || l_lower.contains("svensk") || lang_base == "sv" || lang_base == "swe" || lang_lower.contains("swed") {
         ("swe".to_string(), "Swedish (Svenska)".to_string())
-    } else if l_lower.contains("gree") || l_lower.contains("ελλην") || lang_lower == "el" || lang_lower == "ell" || lang_lower == "gre" {
+    } else if l_lower.contains("gree") || l_lower.contains("ελλην") || lang_base == "el" || lang_base == "ell" || lang_base == "gre" || lang_lower.contains("gree") {
         ("ell".to_string(), "Greek (Ελληνικά)".to_string())
-    } else if l_lower.contains("hebr") || l_lower.contains("עברי") || lang_lower == "he" || lang_lower == "heb" {
+    } else if l_lower.contains("hebr") || l_lower.contains("עברי") || lang_base == "he" || lang_base == "heb" || lang_lower.contains("hebr") {
         ("heb".to_string(), "Hebrew (עברית)".to_string())
-    } else if l_lower.contains("pers") || l_lower.contains("fars") || l_lower.contains("فارسی") || lang_lower == "fa" || lang_lower == "fas" || lang_lower == "per" {
+    } else if l_lower.contains("pers") || l_lower.contains("fars") || l_lower.contains("فارسی") || lang_base == "fa" || lang_base == "fas" || lang_base == "per" || lang_lower.contains("pers") || lang_lower.contains("fars") {
         ("fas".to_string(), "Persian (فارسی)".to_string())
-    } else if l_lower.contains("taga") || l_lower.contains("fili") || lang_lower == "tl" || lang_lower == "tgl" || lang_lower == "fil" {
+    } else if l_lower.contains("taga") || l_lower.contains("fili") || lang_base == "tl" || lang_base == "tgl" || lang_base == "fil" {
         ("fil".to_string(), "Tagalog".to_string())
-    } else if l_lower.contains("ukra") || l_lower.contains("україн") || lang_lower == "uk" || lang_lower == "ukr" {
+    } else if l_lower.contains("ukra") || l_lower.contains("україн") || lang_base == "uk" || lang_base == "ukr" || lang_lower.contains("ukra") {
         ("ukr".to_string(), "Ukrainian (Українська)".to_string())
-    } else if l_lower.contains("czec") || l_lower.contains("češ") || lang_lower == "cs" || lang_lower == "ces" || lang_lower == "cze" {
+    } else if l_lower.contains("czec") || l_lower.contains("češ") || lang_base == "cs" || lang_base == "ces" || lang_base == "cze" || lang_lower.contains("czec") {
         ("ces".to_string(), "Czech (Čeština)".to_string())
-    } else if l_lower.contains("hung") || l_lower.contains("magy") || lang_lower == "hu" || lang_lower == "hun" {
+    } else if l_lower.contains("hung") || l_lower.contains("magy") || lang_base == "hu" || lang_base == "hun" || lang_lower.contains("hung") {
         ("hun".to_string(), "Hungarian (Magyar)".to_string())
-    } else if l_lower.contains("roma") || l_lower.contains("româ") || lang_lower == "ro" || lang_lower == "ron" || lang_lower == "rum" {
+    } else if l_lower.contains("roma") || l_lower.contains("româ") || lang_base == "ro" || lang_base == "ron" || lang_base == "rum" || lang_lower.contains("roma") {
         ("ron".to_string(), "Romanian (Română)".to_string())
-    } else if l_lower.contains("dani") || l_lower.contains("dansk") || lang_lower == "da" || lang_lower == "dan" {
+    } else if l_lower.contains("dani") || l_lower.contains("dansk") || lang_base == "da" || lang_base == "dan" || lang_lower.contains("dani") {
         ("dan".to_string(), "Danish (Dansk)".to_string())
-    } else if l_lower.contains("finn") || l_lower.contains("suom") || lang_lower == "fi" || lang_lower == "fin" {
+    } else if l_lower.contains("finn") || l_lower.contains("suom") || lang_base == "fi" || lang_base == "fin" || lang_lower.contains("finn") {
         ("fin".to_string(), "Finnish (Suomi)".to_string())
-    } else if l_lower.contains("norw") || l_lower.contains("norsk") || lang_lower == "no" || lang_lower == "nor" {
+    } else if l_lower.contains("norw") || l_lower.contains("norsk") || lang_base == "no" || lang_base == "nor" || lang_lower.contains("norw") {
         ("nor".to_string(), "Norwegian (Norsk)".to_string())
-    } else if l_lower.contains("mala") || l_lower.contains("melayu") || lang_lower == "ms" || lang_lower == "msa" || lang_lower == "may" {
+    } else if l_lower.contains("mala") || l_lower.contains("melayu") || lang_base == "ms" || lang_base == "msa" || lang_base == "may" {
         ("msa".to_string(), "Malay (Bahasa Melayu)".to_string())
-    } else if l_lower.contains("serb") || lang_lower == "srp" || lang_lower == "scc" {
+    } else if l_lower.contains("serb") || lang_base == "sr" || lang_base == "srp" || lang_base == "scc" || lang_lower.contains("serb") {
         ("srp".to_string(), "Serbian (Srpski)".to_string())
-    } else if l_lower.contains("bulg") || lang_lower == "bul" {
+    } else if l_lower.contains("bulg") || lang_base == "bg" || lang_base == "bul" || lang_lower.contains("bulg") {
         ("bul".to_string(), "Bulgarian (Български)".to_string())
-    } else if l_lower.contains("croat") || lang_lower == "hrv" || lang_lower == "scr" {
+    } else if l_lower.contains("croat") || lang_base == "hr" || lang_base == "hrv" || lang_base == "scr" || lang_lower.contains("croat") {
         ("hrv".to_string(), "Croatian (Hrvatski)".to_string())
-    } else if l_lower.contains("tami") || lang_lower == "tam" {
+    } else if l_lower.contains("tami") || lang_base == "ta" || lang_base == "tam" || lang_lower.contains("tami") {
         ("tam".to_string(), "Tamil (தமிழ்)".to_string())
-    } else if l_lower.contains("beng") || lang_lower == "ben" {
+    } else if l_lower.contains("beng") || lang_base == "bn" || lang_base == "ben" || lang_lower.contains("beng") {
         ("ben".to_string(), "Bengali (বাংলা)".to_string())
-    } else if l_lower.contains("malayalam") || lang_lower == "mal" {
+    } else if l_lower.contains("malayalam") || lang_base == "ml" || lang_base == "mal" {
         ("mal".to_string(), "Malayalam (മലയാളം)".to_string())
-    } else if l_lower.contains("alba") || lang_lower == "alb" || lang_lower == "sqi" {
+    } else if l_lower.contains("alba") || lang_base == "sq" || lang_base == "alb" || lang_base == "sqi" || lang_lower.contains("alba") {
         ("sqi".to_string(), "Albanian (Shqip)".to_string())
-    } else if l_lower.contains("slov") || lang_lower == "slv" || lang_lower == "slo" {
+    } else if l_lower.contains("slovak") || lang_base == "sk" || lang_base == "slk" || lang_base == "slo" || lang_lower.contains("slovak") {
+        ("slk".to_string(), "Slovak (Slovenčina)".to_string())
+    } else if l_lower.contains("sloven") || lang_base == "sl" || lang_base == "slv" || lang_lower.contains("sloven") {
         ("slv".to_string(), "Slovenian (Slovenščina)".to_string())
     } else {
         // Fallback: Never drop a valid subtitle track, but sanitize scraped anime filenames
@@ -3872,6 +4514,7 @@ fn map_subtitles(subs: &[serde_json::Value]) -> Vec<SubtitleOption> {
                 url: src.to_string(),
                 source: SubtitleSource::StreamNative,
                 mirror_urls: Vec::new(),
+                provider_tag: Some("Native · 0ms".to_string()),
             });
         }
     }
@@ -4451,6 +5094,7 @@ mod tests {
             url: "https://example.com/ar.vtt".to_string(),
             source: SubtitleSource::StreamNative,
             mirror_urls: Vec::new(),
+            provider_tag: None,
         };
         assert_eq!(opt_ara.lang_keyword(), "Arabic");
 
@@ -4461,6 +5105,7 @@ mod tests {
             url: "https://example.com/es.vtt".to_string(),
             source: SubtitleSource::StreamNative,
             mirror_urls: Vec::new(),
+            provider_tag: None,
         };
         assert_eq!(opt_spa.lang_keyword(), "Spanish");
     }
@@ -4511,12 +5156,12 @@ mod tests {
     #[test]
     fn test_prioritize_subtitles_orders_core_languages_first() {
         let mut subs = vec![
-            SubtitleOption { code: "spa".to_string(), name: "Spanish".to_string(), stream_label: "Spanish".to_string(), url: "spa.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
-            SubtitleOption { code: "rus".to_string(), name: "Russian".to_string(), stream_label: "Russian".to_string(), url: "rus.srt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
-            SubtitleOption { code: "fre".to_string(), name: "French".to_string(), stream_label: "French".to_string(), url: "fre.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
-            SubtitleOption { code: "eng".to_string(), name: "English".to_string(), stream_label: "English".to_string(), url: "eng.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
-            SubtitleOption { code: "ind".to_string(), name: "Indonesian".to_string(), stream_label: "Indonesian".to_string(), url: "ind.srt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
-            SubtitleOption { code: "ara".to_string(), name: "Arabic".to_string(), stream_label: "Arabic".to_string(), url: "ara.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "spa".to_string(), name: "Spanish".to_string(), stream_label: "Spanish".to_string(), url: "spa.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new(), provider_tag: None },
+            SubtitleOption { code: "rus".to_string(), name: "Russian".to_string(), stream_label: "Russian".to_string(), url: "rus.srt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new(), provider_tag: None },
+            SubtitleOption { code: "fre".to_string(), name: "French".to_string(), stream_label: "French".to_string(), url: "fre.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new(), provider_tag: None },
+            SubtitleOption { code: "eng".to_string(), name: "English".to_string(), stream_label: "English".to_string(), url: "eng.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new(), provider_tag: None },
+            SubtitleOption { code: "ind".to_string(), name: "Indonesian".to_string(), stream_label: "Indonesian".to_string(), url: "ind.srt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new(), provider_tag: None },
+            SubtitleOption { code: "ara".to_string(), name: "Arabic".to_string(), stream_label: "Arabic".to_string(), url: "ara.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new(), provider_tag: None },
         ];
 
         prioritize_subtitles(&mut subs);
@@ -4699,6 +5344,7 @@ mod tests {
                 url: "https://example.com/ar.vtt".into(),
                 source: SubtitleSource::StreamNative,
                 mirror_urls: Vec::new(),
+                provider_tag: None,
             },
         ];
         assert_eq!(
@@ -4958,5 +5604,97 @@ index-f1.m3u8
             megaplay_key,
             zoko_key
         );
+    }
+
+    #[test]
+    fn test_sanitize_subtitle_search_title_strips_decorative_symbols() {
+        assert_eq!(sanitize_subtitle_search_title("Lovely★Complex"), "Lovely Complex");
+        assert_eq!(sanitize_subtitle_search_title("K-ON!♪ ★ Special☆"), "K-ON! Special");
+        assert_eq!(sanitize_subtitle_search_title("Hunter×Hunter"), "Hunter Hunter");
+    }
+
+    #[test]
+    fn test_tier2_subtitle_json_parsers() {
+        let wyzie = serde_json::json!([
+            {"url": "https://sub.wyzie.io/dl/1.srt", "language": "ar", "display": "Arabic"},
+            {"url": "https://sub.wyzie.io/dl/2.vtt", "language": "en", "display": "English"}
+        ]);
+        let w = parse_wyzie_json(&wyzie);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].0, "ara");
+        assert_eq!(w[0].2, "https://sub.wyzie.io/dl/1.srt");
+
+        let subdl = serde_json::json!({
+            "status": true,
+            "subtitles": [
+                {"url": "/subtitle/12345.zip", "lang": "AR", "release_name": "Lovely.Complex.E01.Arabic"}
+            ]
+        });
+        let s = parse_subdl_json(&subdl);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, "ara");
+        assert_eq!(s[0].2, "https://dl.subdl.com/subtitle/12345.zip");
+
+        let jimaku = serde_json::json!([
+            {"name": "Lovely.Complex.01.ass", "url": "https://jimaku.cc/dl/ep1.ass"},
+            {"name": "readme.txt", "url": "https://jimaku.cc/dl/readme.txt"}
+        ]);
+        let j = parse_jimaku_files_json(&jimaku);
+        assert_eq!(j.len(), 1);
+        assert_eq!(j[0].2, "https://jimaku.cc/dl/ep1.ass");
+    }
+
+    #[test]
+    fn test_audit_regressions_subdl_jimaku_and_lang_meta() {
+        // SubDL full language name + torrent release_name with misleading substrings + season pack deprioritized
+        let subdl = serde_json::json!({
+            "status": true,
+            "subtitles": [
+                {
+                    "url": "/subtitle/season-pack.zip",
+                    "lang": "english",
+                    "language": "EN",
+                    "full_season": true,
+                    "release_name": "Romance.Behind.The.Window.S01.1080p"
+                },
+                {
+                    "url": "/subtitle/ep1.zip",
+                    "lang": "arabic",
+                    "language": "AR",
+                    "episode_from": 1,
+                    "episode_end": 1,
+                    "release_name": "Hospital.Report.S01E01.BluRay"
+                },
+                {
+                    "url": "/etc/passwd",
+                    "lang": "english",
+                    "language": "EN"
+                }
+            ]
+        });
+        let s = parse_subdl_json(&subdl);
+        assert_eq!(s[0].0, "ara", "single-ep Arabic must rank first and not be hijacked by 'Hospital'/'Report'");
+        assert_eq!(s[0].2, "https://dl.subdl.com/subtitle/ep1.zip");
+        assert_eq!(s[1].0, "eng", "full-season pack must sort after single-ep entries");
+
+        // Jimaku title words like 'Persona' or 'Romance' must stay Japanese unless explicit lang tag exists
+        let jimaku = serde_json::json!([
+            {"name": "Persona.5.Romance.01.ass", "url": "https://jimaku.cc/dl/p5.ass"},
+            {"name": "Persona.5.01.en.srt", "url": "https://jimaku.cc/dl/p5.en.srt"},
+            {"name": "evil.srt", "url": "/etc/passwd"}
+        ]);
+        let j = parse_jimaku_files_json(&jimaku);
+        assert_eq!(j.len(), 2, "non-HTTP URLs must be rejected");
+        assert_eq!(j[0].0, "jpn");
+        assert_eq!(j[1].0, "eng");
+
+        // BCP-47 regional tags, 2-letter codes, and Slovak vs Slovenian
+        assert_eq!(resolve_lang_meta("", "pt-BR").0, "por-br");
+        assert_eq!(resolve_lang_meta("", "zh-TW").0, "zho-tw");
+        assert_eq!(resolve_lang_meta("", "en-US").0, "eng");
+        assert_eq!(resolve_lang_meta("", "ar-SA").0, "ara");
+        assert_eq!(resolve_lang_meta("Slovak", "sk").0, "slk");
+        assert_eq!(resolve_lang_meta("Slovenian", "sl").0, "slv");
+        assert_eq!(resolve_lang_meta("", "sr").0, "srp");
     }
 }
