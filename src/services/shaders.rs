@@ -603,10 +603,39 @@ pub fn mpv_mastering_kv_flags_with_hwdec(
     dev: &DeviceProfile,
     caps: &PlayerCapabilities,
 ) -> Vec<String> {
+    mpv_mastering_kv_flags_with_backend(
+        shader_mode,
+        perf,
+        deband,
+        motion,
+        hwdec_mode,
+        crate::config::GpuBackendPreference::Auto,
+        crate::services::platform::WaylandCompatTier::Standard,
+        has_shaders,
+        dev,
+        caps,
+    )
+}
+
+/// High-precision `libmpv` / `libplacebo` mastering flags with explicit GPU backend & Wayland recovery tier.
+#[allow(clippy::too_many_arguments)]
+pub fn mpv_mastering_kv_flags_with_backend(
+    shader_mode: Anime4KMode,
+    perf: PerformanceMode,
+    deband: DebandMode,
+    motion: MotionMode,
+    hwdec_mode: crate::config::HwdecMode,
+    gpu_backend: crate::config::GpuBackendPreference,
+    wayland_tier: crate::services::platform::WaylandCompatTier,
+    has_shaders: bool,
+    dev: &DeviceProfile,
+    caps: &PlayerCapabilities,
+) -> Vec<String> {
     let resolved_hwdec = hwdec_mode.resolve_mpv_hwdec(dev, caps);
+    let resolved_gpu_api = caps.effective_gpu_api_with_pref(dev, gpu_backend, wayland_tier);
     let mut kv = vec![
         format!("vo={}", caps.effective_vo()),
-        format!("gpu-api={}", caps.effective_gpu_api(dev)),
+        format!("gpu-api={resolved_gpu_api}"),
         format!("hwdec={resolved_hwdec}"),
         "vd-lavc-dr=yes".to_string(),
         "target-prim=auto".to_string(),
@@ -614,6 +643,25 @@ pub fn mpv_mastering_kv_flags_with_hwdec(
         "dither-depth=auto".to_string(),
         "tone-mapping=spline".to_string(),
     ];
+    // Proactively disable conflicting Wayland colorspace hints on Hyprland + Vulkan or Safe Wayland tiers
+    let disable_colorspace_hint = matches!(
+        wayland_tier,
+        crate::services::platform::WaylandCompatTier::SafeColorSurface
+            | crate::services::platform::WaylandCompatTier::OpenGlFallback
+    ) || gpu_backend == crate::config::GpuBackendPreference::SafeWayland
+        || (crate::services::platform::is_hyprland_session()
+            && resolved_gpu_api == "vulkan");
+    if disable_colorspace_hint {
+        kv.push("target-colorspace-hint=no".to_string());
+    }
+    if matches!(
+        wayland_tier,
+        crate::services::platform::WaylandCompatTier::SafeColorSurface
+            | crate::services::platform::WaylandCompatTier::OpenGlFallback
+    ) || gpu_backend == crate::config::GpuBackendPreference::SafeWayland
+    {
+        kv.push("wayland-content-type=none".to_string());
+    }
     if hwdec_mode.uses_vd_queue(dev, caps) {
         kv.push("vd-queue-enable=yes".to_string());
         kv.push("vd-queue-max-bytes=512MiB".to_string());

@@ -242,6 +242,13 @@ fn extract_client_message_f64_arg(line: &str, arg_idx: usize) -> Option<f64> {
     }
 }
 
+fn extract_client_message_str_arg(line: &str, arg_idx: usize) -> Option<String> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let args = v.get("args")?.as_array()?;
+    let item = args.get(arg_idx)?;
+    item.as_str().map(|s| s.trim().to_string())
+}
+
 /// Push live host thermal & power telemetry into running `mpv` for the Resource/Thermal HUD.
 pub fn send_host_thermal_snapshot(snap: &crate::services::platform::PowerThermalSnapshot) -> bool {
     let batt_s = if snap.on_battery { "1" } else { "0" };
@@ -682,6 +689,52 @@ pub fn check_skip_interval<'a>(
     None
 }
 
+/// Duration-aware AniSkip interval check preventing premature seeks before duration is known
+/// and blocking skips whose target lies within 2 seconds of EOF (avoids instant EOF jumps).
+pub fn check_skip_interval_with_duration<'a>(
+    pos: f64,
+    duration: f64,
+    intervals: &'a [SkipResult],
+    skipped_types: &HashSet<String>,
+) -> Option<&'a SkipResult> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    for item in intervals {
+        let key = format!("{}:{:.1}", item.skip_type, item.interval.start_time);
+        if skipped_types.contains(&key) {
+            continue;
+        }
+        if item.interval.end_time >= (duration - 2.0).max(0.0) {
+            continue;
+        }
+        if pos >= item.interval.start_time - 0.5 && pos < item.interval.end_time - 1.0 {
+            return Some(item);
+        }
+    }
+    None
+}
+
+fn is_file_loaded_event(line: &str) -> bool {
+    if !line.contains("file-loaded") {
+        return false;
+    }
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("event").and_then(Value::as_str).map(|e| e == "file-loaded"))
+        .unwrap_or(false)
+}
+
+fn is_start_file_event(line: &str) -> bool {
+    if !line.contains("start-file") {
+        return false;
+    }
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("event").and_then(Value::as_str).map(|e| e == "start-file"))
+        .unwrap_or(false)
+}
+
 /// Calculate whether the completion percentage has crossed the 85% threshold.
 pub fn is_completion_threshold_reached(pos: f64, duration: f64) -> bool {
     if duration < 60.0 {
@@ -712,7 +765,7 @@ async fn run_mpv_ipc_monitor(config: IpcMonitorConfig) {
             let mid = if let Some(m) = mal_hint {
                 Some(m)
             } else {
-                let client = reqwest::Client::builder()
+                let client = crate::services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
                     .connect_timeout(Duration::from_secs(3))
                     .timeout(Duration::from_secs(4))
                     .build()
@@ -832,6 +885,9 @@ async fn drive_ipc_stream<S>(
         r#"{"command": ["observe_property", 8, "cache-speed"]}"#,
         r#"{"command": ["observe_property", 9, "demuxer-cache-state"]}"#,
         r#"{"command": ["observe_property", 10, "sub-delay"]}"#,
+        r#"{"command": ["observe_property", 11, "seekable"]}"#,
+        r#"{"command": ["observe_property", 12, "pause"]}"#,
+        r#"{"command": ["observe_property", 13, "volume"]}"#,
     ];
     for cmd in observe_cmds {
         let _ = writer_half.write_all(format!("{}\n", cmd).as_bytes()).await;
@@ -843,6 +899,8 @@ async fn drive_ipc_stream<S>(
     let mut reader = BufReader::new(reader_half).lines();
     let mut current_pos = 0.0;
     let mut current_duration = 0.0;
+    let mut file_loaded = false;
+    let mut is_seekable = false;
     let mut last_saved_pos = 0.0;
     let mut last_save_time = tokio::time::Instant::now();
     let mut scrobbled = false;
@@ -962,6 +1020,26 @@ async fn drive_ipc_stream<S>(
                     continue;
                 }
 
+                if line.contains("client-message") && line.contains("solus-ipc-set-quality") {
+                    if let Some(h) = extract_client_message_f64_arg(&line, 1) {
+                        let target_h = h.round().clamp(240.0, 2160.0) as u32;
+                        let _ = tx.send(AppMessage::PlayerQualitySelected(target_h)).await;
+                    }
+                    continue;
+                }
+
+                if line.contains("client-message") && line.contains("solus-ipc-set-upscale") {
+                    if let Some(mode_str) = extract_client_message_str_arg(&line, 1) {
+                        let mode = match mode_str.to_ascii_lowercase().as_str() {
+                            "balanced" => crate::config::Anime4KMode::Balanced,
+                            "ultra" => crate::config::Anime4KMode::Ultra,
+                            _ => crate::config::Anime4KMode::Off,
+                        };
+                        let _ = tx.send(AppMessage::PlayerUpscaleSelected(mode)).await;
+                    }
+                    continue;
+                }
+
                 if let Some(pos) = parse_playlist_pos_change(&line) {
                     if pos >= 1 {
                         stream_started = true;
@@ -1072,6 +1150,38 @@ async fn drive_ipc_stream<S>(
                         .await;
                 }
 
+                if is_start_file_event(&line) {
+                    file_loaded = false;
+                    is_seekable = false;
+                    current_duration = 0.0;
+                }
+                if is_file_loaded_event(&line) {
+                    file_loaded = true;
+                }
+                if let Some(sk) = parse_bool_property_change(&line, "seekable") {
+                    is_seekable = sk;
+                }
+                if let Some(is_paused) = parse_bool_property_change(&line, "pause") {
+                    let _ = tx
+                        .send(AppMessage::MprisTelemetry {
+                            paused: Some(is_paused),
+                            pos: Some(current_pos),
+                            dur: Some(current_duration),
+                            volume: None,
+                        })
+                        .await;
+                }
+                if let Some(vol) = parse_numeric_property_change(&line, "volume") {
+                    let _ = tx
+                        .send(AppMessage::MprisTelemetry {
+                            paused: None,
+                            pos: None,
+                            dur: None,
+                            volume: Some((vol / 100.0).clamp(0.0, 1.5)),
+                        })
+                        .await;
+                }
+
                 if let Some((name, val)) = parse_property_change(&line) {
                     match name.as_str() {
                         "sub-delay" => {
@@ -1086,9 +1196,14 @@ async fn drive_ipc_stream<S>(
                         "time-pos" => {
                             current_pos = val;
 
-                            // 1. Auto-skip intro / outro
-                            if auto_skip_intro {
-                                if let Some(to_skip) = check_skip_interval(current_pos, &skip_intervals, &skipped_intervals) {
+                            // 1. Auto-skip intro / outro (strictly deferred until stream is loaded & seekable)
+                            if auto_skip_intro && file_loaded && is_seekable {
+                                if let Some(to_skip) = check_skip_interval_with_duration(
+                                    current_pos,
+                                    current_duration,
+                                    &skip_intervals,
+                                    &skipped_intervals,
+                                ) {
                                     let key = format!("{}:{:.1}", to_skip.skip_type, to_skip.interval.start_time);
                                     skipped_intervals.insert(key);
 
@@ -1346,9 +1461,9 @@ mod tests {
         let (server_read, _server_write) = tokio::io::split(server_io);
         let mut lines = BufReader::new(server_read).lines();
 
-        // First ten commands must be observe_property subscriptions (+ init script-message)
+        // First thirteen commands must be observe_property subscriptions (+ init script-message)
         let mut observed = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..13 {
             let line = lines.next_line().await.unwrap().unwrap();
             assert!(line.contains("observe_property"));
             observed.push(line);
@@ -1360,6 +1475,7 @@ mod tests {
         assert!(observed[6].contains("cache-buffering-state"));
         assert!(observed[7].contains("cache-speed"));
         assert!(observed[8].contains("demuxer-cache-state"));
+        assert!(observed[10].contains("seekable"));
         assert_eq!(
             get_active_socket_path().as_deref(),
             Some(r"\\.\pipe\solus-mpv-1-1")

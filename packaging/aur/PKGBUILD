@@ -1,0 +1,24 @@
+# Maintainer: Abdullah Binmadhi <https://github.com/abdullah-binmadhi/Solus>
+pkgname=solus-bin
+pkgver=3.0.0
+pkgrel=1
+pkgdesc="Fast, ad-free terminal anime theatre & AniList/MyAnimeList companion powered by Ratatui and mpv"
+arch=('x86_64' 'aarch64')
+url="https://github.com/abdullah-binmadhi/Solus"
+license=('MIT')
+depends=('mpv' 'ffmpeg')
+optdepends=(
+    'yt-dlp: Turbo offline episode downloads'
+    'aria2: Accelerated direct MP4 downloads'
+    'ani-cli: Optional fallback anime provider'
+)
+provides=('solus')
+conflicts=('solus')
+source_x86_64=("solus-${pkgver}-x86_64::https://github.com/abdullah-binmadhi/Solus/releases/download/v${pkgver}/solus-linux-x86_64")
+source_aarch64=("solus-${pkgver}-aarch64::https://github.com/abdullah-binmadhi/Solus/releases/download/v${pkgver}/solus-linux-aarch64")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    install -Dm755 "${srcdir}/solus-${pkgver}-${CARCH}" "${pkgdir}/usr/bin/solus"
+}

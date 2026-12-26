@@ -344,10 +344,12 @@ impl ResolvedStreamLadder {
 }
 
 pub fn build_http_client(force_ipv4: bool, timeout_secs: u64) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(timeout_secs.clamp(3, 6)))
-        .timeout(Duration::from_secs(timeout_secs.max(4)));
+    let mut builder = crate::services::proxy::apply_runtime_app_proxy(
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(timeout_secs.clamp(3, 6)))
+            .timeout(Duration::from_secs(timeout_secs.max(4))),
+    );
     if force_ipv4 {
         builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     }

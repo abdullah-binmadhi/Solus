@@ -52,8 +52,11 @@ pub struct MalClient {
 
 impl MalClient {
     pub fn new(client_id: Option<String>, access_token: Option<String>) -> Self {
+        let http = crate::services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
+            http,
             client_id: client_id
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| Some(crate::config::DEFAULT_MAL_CLIENT_ID.to_string())),

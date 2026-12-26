@@ -140,6 +140,11 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, anime: &A
         }
     }
     right_items.push((
+        "[s] Settings".to_string(),
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        Some(DetailHit::SettingsBtn),
+    ));
+    right_items.push((
         "❖ Notes".to_string(),
         Style::default().fg(emerald).add_modifier(Modifier::BOLD),
         Some(DetailHit::NotesBtn),
@@ -157,7 +162,7 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, anime: &A
             crate::ui::bidi::display_width(s) as u16 + if i == 0 { 0 } else { 3 }
         })
         .sum::<u16>()
-        .saturating_add(2);
+        .saturating_add(1);
 
     let ctx_w = crate::ui::bidi::display_width(ctx_label) as u16;
     let fixed_left = back_w + 2 + ctx_w;
@@ -181,7 +186,7 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, anime: &A
         spans.push(Span::raw(" ".repeat(gap)));
     }
 
-    let mut rx = area.x + area.width.saturating_sub(right_w);
+    let mut rx = area.x.saturating_add(used_left).saturating_add(gap as u16);
     for (idx, (lbl, style, hit_opt)) in right_items.into_iter().enumerate() {
         if idx > 0 {
             spans.push(Span::styled(" · ", Style::default().fg(theme.divider)));

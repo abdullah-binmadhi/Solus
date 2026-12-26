@@ -1152,7 +1152,10 @@ async fn handle_remote_action(
 
                 if let Some(ref url) = target_url {
                     if url.starts_with("http://") || url.starts_with("https://") {
-                        let client = reqwest::Client::new();
+                        let client = crate::services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+                            .timeout(std::time::Duration::from_secs(10))
+                            .build()
+                            .unwrap_or_else(|_| reqwest::Client::new());
                         let aid = anime_id.unwrap_or(0);
                         let (local_path, _) = crate::services::subsync::ensure_synchronized_subtitle(
                             &client,

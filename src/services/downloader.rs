@@ -646,6 +646,10 @@ pub fn build_yt_dlp_args_with_rate_limit(
         "--referer".to_string(),
         referer.to_string(),
     ];
+    if let Some(proxy_url) = crate::services::proxy::active_ytdlp_proxy() {
+        args.push("--proxy".to_string());
+        args.push(proxy_url);
+    }
     if let Some(h) = target_height.filter(|&h| (144..=4320).contains(&h)) {
         args.push("-f".to_string());
         args.push(format!(

@@ -90,7 +90,10 @@ pub async fn exchange_mal_code(
     verifier: &str,
     now: i64,
 ) -> Result<OAuthSessionResult> {
-    let http = reqwest::Client::new();
+    let http = crate::services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let redirect = mal_redirect_uri();
     let resp = http
         .post("https://myanimelist.net/v1/oauth2/token")

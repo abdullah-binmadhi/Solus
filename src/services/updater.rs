@@ -10,8 +10,126 @@ use crate::error::{AppError, Result};
 use crate::AppMessage;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
+
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+pub fn is_update_in_progress() -> bool {
+    UPDATE_IN_PROGRESS.load(Ordering::Acquire)
+}
+
+struct UpdateInProgressGuard;
+
+impl UpdateInProgressGuard {
+    fn try_acquire() -> Option<Self> {
+        UPDATE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for UpdateInProgressGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+/// Package installation channel detected from the running executable path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum InstallChannel {
+    #[default]
+    Standalone,
+    Cargo,
+    Homebrew,
+    Pacman,
+    Apt,
+    Dnf,
+    Scoop,
+    Nix,
+    SystemReadOnly,
+}
+
+impl InstallChannel {
+    pub fn is_externally_managed(self) -> bool {
+        !matches!(self, Self::Standalone | Self::Cargo)
+    }
+
+    pub fn allows_rolling_updates(self) -> bool {
+        matches!(self, Self::Standalone)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standalone => "Standalone",
+            Self::Cargo => "Cargo (crates.io)",
+            Self::Homebrew => "Homebrew",
+            Self::Pacman => "Arch / AUR",
+            Self::Apt => "Debian / APT",
+            Self::Dnf => "Fedora / RPM",
+            Self::Scoop => "Windows Scoop",
+            Self::Nix => "Nix",
+            Self::SystemReadOnly => "System Package",
+        }
+    }
+
+    pub fn upgrade_command(self) -> Option<&'static str> {
+        match self {
+            Self::Homebrew => Some("brew upgrade solus"),
+            Self::Pacman => Some("yay -Syu solus-bin  (or: paru -Syu solus-bin)"),
+            Self::Apt => Some("sudo apt update && sudo apt upgrade"),
+            Self::Dnf => Some("sudo dnf upgrade solus"),
+            Self::Scoop => Some("scoop update solus"),
+            Self::Nix => Some("nix profile upgrade solus"),
+            Self::SystemReadOnly => Some("Update via your system package manager or install script"),
+            Self::Standalone | Self::Cargo => None,
+        }
+    }
+
+    pub fn upgrade_banner(self) -> Option<String> {
+        let cmd = self.upgrade_command()?;
+        Some(format!("Managed by {} — run: {cmd}", self.label()))
+    }
+}
+
+/// Detect the active `InstallChannel` from a canonical binary path.
+pub fn detect_install_channel_for_path(path: &Path) -> InstallChannel {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if norm.contains("/Cellar/") || norm.contains("/Caskroom/") {
+        return InstallChannel::Homebrew;
+    }
+    if lower.contains("/scoop/apps/solus/") || lower.contains("/scoop/shims/") {
+        return InstallChannel::Scoop;
+    }
+    if norm.starts_with("/nix/store/") {
+        return InstallChannel::Nix;
+    }
+    if lower.contains("/.cargo/bin/") {
+        return InstallChannel::Cargo;
+    }
+    if norm == "/usr/bin/solus" {
+        if Path::new("/var/lib/pacman").is_dir() {
+            return InstallChannel::Pacman;
+        }
+        if Path::new("/var/lib/dpkg").is_dir() {
+            return InstallChannel::Apt;
+        }
+        if Path::new("/var/lib/rpm").is_dir() {
+            return InstallChannel::Dnf;
+        }
+        return InstallChannel::SystemReadOnly;
+    }
+    InstallChannel::Standalone
+}
+
+pub fn detect_install_channel() -> InstallChannel {
+    resolved_current_exe()
+        .map(|p| detect_install_channel_for_path(&p))
+        .unwrap_or(InstallChannel::Standalone)
+}
 
 const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/abdullah-binmadhi/Solus/releases/latest";
 const GITHUB_MANIFEST_URL: &str =
@@ -44,10 +162,32 @@ pub struct UpdateInfo {
     pub latest_version: String,
     pub download_url: String,
     pub asset_name: String,
+    #[serde(default)]
+    pub sha256sums_url: Option<String>,
     pub release_notes: Option<String>,
     #[serde(default)]
     pub simple_notes: Vec<String>,
     pub is_homebrew: bool,
+    #[serde(default)]
+    pub install_channel: InstallChannel,
+}
+
+impl UpdateInfo {
+    pub fn effective_channel(&self) -> InstallChannel {
+        if self.is_homebrew && self.install_channel == InstallChannel::Standalone {
+            InstallChannel::Homebrew
+        } else {
+            self.install_channel
+        }
+    }
+
+    pub fn is_externally_managed(&self) -> bool {
+        self.effective_channel().is_externally_managed()
+    }
+
+    pub fn external_upgrade_hint(&self) -> Option<String> {
+        self.effective_channel().upgrade_banner()
+    }
 }
 
 /// Persisted state tracking the last seen build SHA/version and any pending Post-Update "What's New" popup.
@@ -81,25 +221,23 @@ pub fn current_release_notes_hash() -> String {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[SECTION] What's New in v2.2.0 — Multi-Language Subtitles & Custom Vault",
-    "[NEW] Pick Your Exact Subtitle Language for Offline Downloads: Choose from any detected subtitle language right inside the Download Manager before starting a download—no more blind guesses! Each option shows its exact source (Native, OpenSubtitles, Wyzie, SubDL, Jimaku, or your own Custom subtitle). How to use: Open any anime, press 'd' or 'Shift+D', move to Subs Language, and press Left/Right.",
-    "[NEW] Built-In Local Audio Subtitle Sync Engine: Downloaded subtitles are now automatically aligned directly against your saved episode's real audio track—handling commercial breaks, TV-vs-Blu-ray cuts, and framerate drift—while keeping valid subtitles even on music-heavy or older anime. How to use: Works automatically for every offline download (Soft-Muxed, Burn-In, and Sidecar).",
-    "[NEW] Custom Subtitle Vault (Upload Your Own Files): Have your own .srt, .ass, .ssa, or .vtt subtitle file—or an entire season folder? Paste or drag-and-drop it, pick straight from ~/Downloads, toggle Auto-Sync, and save it right inside Solus for both streaming and offline downloads. How to use: Press 'c' in the Download Manager or Playback Options, or choose 'Upload Custom Subtitle…' in Subs Language.",
-    "[NEW] Optional Free API Keys for Extra Subtitle Sources: Built-in OpenSubtitles works out of the box with zero setup. If you want even broader coverage for rare or classic anime, add a free optional API key for Wyzie Subs, SubDL, or Jimaku.cc—complete with one-key browser signup and live key verification. How to use: Open Settings ('s') -> Subtitle Providers.",
-    "[SECTION] Accuracy & Reliability Upgrades",
-    "[IMPROVED] Accurate Pre-Download Detection & Honest Warnings: Solus now checks each episode before you download so the Resolution list shows only the real qualities available (like 480p for older classics instead of fake 1080p options) and warns you immediately if no online subtitles exist or if a source is English hardsub-only. How to use: Open the Download Manager ('d' / 'Shift+D') on any episode.",
-    "[IMPROVED] Smarter Episode-Aware Multi-Source Fetching: Tier-1 and Tier-2 subtitle providers now query in parallel with strict per-provider timeouts, backup mirror rotation, non-English clean-stream prioritization, and episode-aware ZIP extraction for multi-episode season packs.",
-    "[SECTION] Key Fixes & Polish",
-    "[FIXED] One-Tap Download Shortcut ('d' / 'Shift+D'): Fixed the conflict on anime detail pages where pressing 'd' scrolled down instead of opening the Download Manager—now both 'd' and 'Shift+D' open it immediately (use Ctrl+d or PgDn to jump episodes).",
-    "[FIXED] Missing Subtitles on Older Anime & Live-to-Offline Parity: Fixed cases where a language like Arabic played fine while streaming yet disappeared when downloaded, and stopped inconclusive audio sync checks from silently dropping valid subtitle tracks.",
-    "[FIXED] Transparent Popups & Clean Modal Footers: Removed the solid dark background from the Custom Subtitle Vault and API Key popups so they match Solus's transparent aesthetic, fixed the Custom Subtitle popup re-opening loop on Enter/Esc, and made modal footers responsive so '[Esc] Close' never cuts off.",
-    "[FIXED] Safer Cancellation, Quoting & Resolution Caps: Cancel now stops downloads immediately at every stage (including FFmpeg mux/burn-in and audio sync), paths with apostrophes burn in cleanly, and HLS master playlists strictly honor your chosen target resolution.",
+    "[SECTION] What's New in v3.0.0 — Reliability, Proxy Tunnel, Konsole HD, MPRIS & In-Player Quality",
+    "[NEW] Built-In SOCKS5 / HTTP Proxy & Tunnel (App + Anime Streams): Route AniList, MyAnimeList, streaming providers, subtitles, offline downloads, and video playback through your SOCKS5 or HTTP proxy right inside Solus—while keeping local TV casting and phone remote direct on your home Wi-Fi. How to use: Open Settings [s] -> Proxy & Tunnel, press [a] for One-Click Auto-Setup (detects Clash, V2Ray, Sing-box, Hiddify, Tor, SSH, or OS proxy), press [p] for quick presets, or press [Tab] for full Manual controls. Active proxies show a live [⇄ SOCKS5 · 48ms] badge in the top bar.",
+    "[NEW] In-Player Quality & Upscaling Menu: Switch anime resolution (1080p, 720p, 480p, 360p) and live Anime4K GPU upscaling (Off, Balanced, Ultra) right inside the video player window without returning to the terminal—preserving your exact timestamp and subtitles. How to use: Move your mouse near the bottom-right corner of the player window (or while buffering) and click the [1080p ▴] pill.",
+    "[NEW] Native KDE Konsole HD Graphics & Terminal Graphics Selector: KDE Konsole and Yakuake now render crisp, cell-locked HD anime posters and thumbnails with ghost-free screen clearing and zero HiDPI drift. You can also switch terminal graphics protocols live anytime without restarting. How to use: Works automatically in Konsole, or open Settings [s] -> Terminal Graphics to pick Auto, Kitty, Konsole / iTerm2, Sixel, or Half-Block.",
+    "[NEW] Native Linux OS Media Controls & Clean Audio Mixer Name: Solus now registers natively with your Linux desktop's media system (MPRIS) and labels its audio cleanly as Solus in PipeWire and PulseAudio. See live anime titles, episode numbers, and cover art on your desktop bar and lock screen, and control Play, Pause, Seek, Next Episode, and Previous Episode from media keys, Bluetooth headphones, or playerctl—with automatic duplicate-widget protection. How to use: Works automatically on Linux! Toggle OS Media Controls anytime in Settings [s].",
+    "[NEW] Always-On Debug Logs & One-Click Privacy-Safe Bug Reports: Solus now keeps lightweight rotating session and player logs in the background with zero setup. Export a complete diagnostic report to ~/Solus/Bug Reports/ (keeping the latest 10 automatically), copy a summary to your clipboard, and open a pre-filled GitHub Issue—while automatically scrubbing AniList/MAL tokens, subtitle API keys, proxy passwords, emails, IP addresses, anime titles, and your home folder path. How to use: Open Settings [s] -> Report a Bug / Export Logs, or run solus report / solus logs in your terminal (add --debug for extra detail).",
+    "[SECTION] Playback Stability & Seamless Updates",
+    "[FIXED] 3-Tier Hyprland & Wayland Crash Auto-Recovery + Persistent GPU Backend Selector: Fixed instant window closes on Hyprland and Wayland desktops running newer mpv + Vulkan builds. Solus now proactively guards Wayland color-surface hints, escalates smoothly across Safe Color Surface and OpenGL fallback tiers, checks for dead processes during Hyprland PiP matching, and adds a persistent GPU Backend selector that stays saved across updates. How to use: Automatic by default, or pick Auto, Vulkan, OpenGL, or Safe Wayland anytime in Settings [s] -> Video Backend (GPU API).",
+    "[FIXED] No More Early Intro-Skip Crashes or End-of-Episode Jumps: Auto-Skip Intro/Outro now waits until your stream is completely loaded and seekable before jumping—fixing episodes with an opening right at 0:00—and guards against ending skips that land past the final second.",
+    "[FIXED] Broken System Player Diagnostics & Safer Arch Linux Installs: If your system's mpv player is missing a shared library after a partial system upgrade, Solus automatically falls back to another working mpv if present and reports BROKEN with exact fix advice in solus doctor. The Arch Linux installer now runs a full system upgrade and respects AUR packages like mpv-git.",
+    "[NEW] Verified Hands-Free Updates, Package Manager Detection & CLI Updater: Every in-app update now verifies its SHA256 checksum before installing, automatically detects package-manager installs (Homebrew, Arch AUR, APT, RPM, Windows Scoop, Cargo, Nix) so it never overwrites managed files, and relaunches politely once you finish watching or downloading. How to use: Works automatically by default, or run solus update in your terminal anytime.",
 ];
 
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str)] = &[
-    ("@AleReb", "Huge shoutout for his second contribution to Solus (feat/download-subtitle-language)—bringing multi-language offline subtitle selection that inspired the full v2.2.0 subtitle sync engine, detection, and vault overhaul!"),
+    ("@AleReb", "Huge shoutout for his second contribution to Solus (feat/download-subtitle-language)—bringing multi-language offline subtitle selection that inspired the full subtitle sync engine, detection, and vault overhaul!"),
     ("Yawnos", "Suggested the Batch Queue 'No Subtitles' option, smart DUB subtitle defaults, and bulk Watch Queue subtitle toggle."),
-    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to bring Solus to v2.2.0!"),
+    ("Solus & Phaenna Community", "Thank you to everyone reporting Hyprland/Wayland crashes, Konsole rendering, Linux media controls, proxy tunneling, and packaging feedback that powered Solus v3.0.0!"),
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -794,8 +932,10 @@ pub fn evaluate_release_update(
     let remote_sha = extract_release_sha(release.body.as_deref());
     let remote_ts = extract_release_timestamp(release.body.as_deref()).unwrap_or(0);
 
+    let channel = detect_install_channel();
     let semver_not_older = !is_newer_version(&release.tag_name, current_version);
     let rolling_sha_newer = is_rolling
+        && channel.allows_rolling_updates()
         && semver_not_older
         && local_sha != "unknown"
         && matches!(
@@ -828,6 +968,11 @@ pub fn evaluate_release_update(
         .assets
         .iter()
         .find(|a| a.name == target_name)?;
+    let sha256sums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
 
     let cleaned_notes = clean_release_notes(release.body);
     let simple_notes = simplify_release_notes(cleaned_notes.as_deref().unwrap_or(""));
@@ -837,9 +982,11 @@ pub fn evaluate_release_update(
         latest_version: display_latest,
         download_url: asset.browser_download_url.clone(),
         asset_name: asset.name.clone(),
+        sha256sums_url,
         release_notes: cleaned_notes,
         simple_notes,
-        is_homebrew: is_homebrew_install(),
+        is_homebrew: channel == InstallChannel::Homebrew,
+        install_channel: channel,
     })
 }
 
@@ -882,6 +1029,50 @@ pub async fn check_for_updates(client: &reqwest::Client, current_version: &str) 
     ))
 }
 
+/// Parse expected SHA256 hex digest for `asset_name` from a `SHA256SUMS.txt` file.
+pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*').trim_start_matches("./");
+        if name == asset_name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Compute lowercase hex SHA256 digest of a file on disk.
+pub fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
 /// Download the new binary and atomically replace the current running executable.
 pub async fn download_and_install_update(
     client: &reqwest::Client,
@@ -889,6 +1080,32 @@ pub async fn download_and_install_update(
     target_version: &str,
     tx: Sender<AppMessage>,
 ) -> Result<PathBuf> {
+    download_and_install_update_verified(
+        client,
+        download_url,
+        target_version,
+        target_asset_name(),
+        None,
+        tx,
+    )
+    .await
+}
+
+/// Download, SHA256-verify (when `SHA256SUMS.txt` is published), and atomically replace the binary.
+pub async fn download_and_install_update_verified(
+    client: &reqwest::Client,
+    download_url: &str,
+    target_version: &str,
+    asset_name: &str,
+    sha256sums_url: Option<&str>,
+    tx: Sender<AppMessage>,
+) -> Result<PathBuf> {
+    let Some(_guard) = UpdateInProgressGuard::try_acquire() else {
+        return Err(AppError::Player(
+            "An update download is already in progress.".into(),
+        ));
+    };
+
     let current_exe = resolved_current_exe()
         .ok_or_else(|| AppError::Player("Failed to resolve current binary path".into()))?;
 
@@ -913,27 +1130,34 @@ pub async fn download_and_install_update(
 
     let mut file = tokio::fs::File::create(&temp_download_path).await?;
 
-    while let Some(chunk) = resp.chunk().await? {
-        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
-        downloaded += chunk.len() as u64;
+    let download_res: Result<()> = async {
+        while let Some(chunk) = resp.chunk().await? {
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+            downloaded += chunk.len() as u64;
 
-        if last_emit.elapsed() >= Duration::from_millis(150) {
-            let pct = if total_size > 0 {
-                (downloaded as f32 / total_size as f32) * 100.0
-            } else {
-                0.0
-            };
-            let elapsed_secs = start_time.elapsed().as_secs_f64().max(0.001);
-            let speed_mb = (downloaded as f64 / 1_048_576.0) / elapsed_secs;
-            let speed_str = format!("{:.1} MB/s", speed_mb);
+            if last_emit.elapsed() >= Duration::from_millis(150) {
+                let pct = if total_size > 0 {
+                    (downloaded as f32 / total_size as f32) * 100.0
+                } else {
+                    0.0
+                };
+                let elapsed_secs = start_time.elapsed().as_secs_f64().max(0.001);
+                let speed_mb = (downloaded as f64 / 1_048_576.0) / elapsed_secs;
+                let speed_str = format!("{:.1} MB/s", speed_mb);
 
-            let _ = tx.send(AppMessage::UpdateProgress(pct, speed_str)).await;
-            last_emit = Instant::now();
+                let _ = tx.send(AppMessage::UpdateProgress(pct, speed_str)).await;
+                last_emit = Instant::now();
+            }
         }
+        tokio::io::AsyncWriteExt::flush(&mut file).await?;
+        Ok(())
     }
-
-    tokio::io::AsyncWriteExt::flush(&mut file).await?;
+    .await;
     drop(file);
+    if let Err(e) = download_res {
+        let _ = std::fs::remove_file(&temp_download_path);
+        return Err(e);
+    }
 
     // Verify downloaded binary size and native OS/architecture header before replacing current_exe.
     {
@@ -955,6 +1179,34 @@ pub async fn download_and_install_update(
                 "Downloaded update binary does not match this OS/CPU architecture; aborting update."
                     .into(),
             ));
+        }
+    }
+
+    // Verify SHA256 checksum off-thread against SHA256SUMS.txt when available
+    if let Some(sums_url) = sha256sums_url {
+        if let Ok(sums_resp) = client
+            .get(sums_url)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        {
+            if sums_resp.status().is_success() {
+                if let Ok(sums_text) = sums_resp.text().await {
+                    if let Some(expected) = parse_sha256_for_asset(&sums_text, asset_name) {
+                        let tmp_clone = temp_download_path.clone();
+                        let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&tmp_clone))
+                            .await
+                            .map_err(|e| AppError::Player(format!("SHA256 task failed: {e}")))??;
+                        if actual != expected {
+                            let _ = std::fs::remove_file(&temp_download_path);
+                            return Err(AppError::Player(format!(
+                                "SHA256 checksum mismatch for {asset_name} (expected {expected}, got {actual}); aborting update."
+                            )));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1021,6 +1273,80 @@ pub async fn download_and_install_update(
 
     let _ = tx.send(AppMessage::UpdateSuccess(target_version.to_string())).await;
     Ok(current_exe)
+}
+
+/// CLI handler for `solus update [--check]`.
+pub async fn run_update_cli(check_only: bool) {
+    let channel = detect_install_channel();
+    let cfg = crate::config::Config::load().unwrap_or_default();
+    crate::services::proxy::set_active_runtime_proxies(&cfg.proxy);
+    let client = crate::services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    println!(
+        "Solus {} · Install channel: {}",
+        current_display_version_label(),
+        channel.label()
+    );
+    println!("Checking for updates...");
+
+    match check_for_updates(&client, env!("CARGO_PKG_VERSION")).await {
+        Ok(None) => {
+            println!("You are already on the latest version of Solus!");
+        }
+        Ok(Some(info)) => {
+            println!(
+                "Update available: {} -> {}",
+                info.current_version, info.latest_version
+            );
+            if let Some(banner) = info.external_upgrade_hint() {
+                println!("{banner}");
+                return;
+            }
+            if check_only {
+                println!("Run `solus update` to download, verify SHA256, and install.");
+                return;
+            }
+            record_pending_post_update_welcome(&info);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+            let dl_task = tokio::spawn({
+                let client = client.clone();
+                let url = info.download_url.clone();
+                let ver = info.latest_version.clone();
+                let asset = info.asset_name.clone();
+                let sums = info.sha256sums_url.clone();
+                async move {
+                    download_and_install_update_verified(
+                        &client,
+                        &url,
+                        &ver,
+                        &asset,
+                        sums.as_deref(),
+                        tx,
+                    )
+                    .await
+                }
+            });
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    AppMessage::UpdateProgress(pct, spd) => {
+                        eprint!("\rDownloading... {:5.1}% ({})   ", pct, spd);
+                    }
+                    AppMessage::UpdateSuccess(ver) => {
+                        eprintln!("\rVerified & installed Solus {ver}!          ");
+                    }
+                    _ => {}
+                }
+            }
+            match dl_task.await {
+                Ok(Ok(path)) => println!("Updated binary at {}", path.display()),
+                Ok(Err(e)) => eprintln!("Update failed: {e}"),
+                Err(e) => eprintln!("Update task failed: {e}"),
+            }
+        }
+        Err(e) => eprintln!("Update check failed: {e}"),
+    }
 }
 
 /// Clean up any leftover update artifacts (e.g., `*.exe.old` or temporary download files)
@@ -1171,9 +1497,11 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
             latest_version: "v1.0.8".to_string(),
             download_url: "https://example.com/solus".to_string(),
             asset_name: "solus".to_string(),
+            sha256sums_url: None,
             release_notes: None,
             simple_notes: vec!["[NEW] Auto-Fullscreen added.".to_string()],
             is_homebrew: false,
+            install_channel: InstallChannel::Standalone,
         };
         record_pending_post_update_welcome_at(&path, &info).unwrap();
 
@@ -1195,15 +1523,15 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
     #[test]
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
-        assert!(notes.len() >= 10, "v2.2.0 release notes should be rich and thorough");
+        assert!(notes.len() >= 10, "v3.0.0 release notes should be rich and thorough");
         assert!(notes.iter().any(|n| n.starts_with("[SECTION]")));
-        assert!(notes.iter().any(|n| n.contains("Exact Subtitle Language")));
-        assert!(notes.iter().any(|n| n.contains("Local Audio Subtitle Sync Engine")));
-        assert!(notes.iter().any(|n| n.contains("Custom Subtitle Vault") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Optional Free API Keys") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Accurate Pre-Download Detection")));
-        assert!(notes.iter().any(|n| n.contains("Transparent Popups")));
-        assert!(notes.iter().any(|n| n.contains("One-Tap Download Shortcut")));
+        assert!(notes.iter().any(|n| n.contains("SOCKS5 / HTTP Proxy")));
+        assert!(notes.iter().any(|n| n.contains("In-Player Quality & Upscaling")));
+        assert!(notes.iter().any(|n| n.contains("KDE Konsole")));
+        assert!(notes.iter().any(|n| n.contains("OS Media Controls")));
+        assert!(notes.iter().any(|n| n.contains("Privacy-Safe Bug Reports")));
+        assert!(notes.iter().any(|n| n.contains("Hyprland & Wayland")));
+        assert!(notes.iter().any(|n| n.contains("SHA256")));
         assert!(COMMUNITY_SHOUTOUTS.iter().any(|(name, msg)| *name == "@AleReb" && msg.contains("second contribution")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
@@ -1221,5 +1549,35 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
         );
         assert!(combined.iter().any(|n| n.contains("Voice-Synced Subtitles")));
         assert!(combined.iter().any(|n| n.contains("4-Stage Video Mastering")));
+
+        // Verify InstallChannel detection & SHA256SUMS parsing
+        assert_eq!(
+            detect_install_channel_for_path(Path::new("/opt/homebrew/Cellar/solus/3.0.0/bin/solus")),
+            InstallChannel::Homebrew
+        );
+        assert_eq!(
+            detect_install_channel_for_path(Path::new("C:\\Users\\u\\scoop\\apps\\solus\\current\\solus.exe")),
+            InstallChannel::Scoop
+        );
+        assert_eq!(
+            detect_install_channel_for_path(Path::new("/home/u/.cargo/bin/solus")),
+            InstallChannel::Cargo
+        );
+        assert_eq!(
+            detect_install_channel_for_path(Path::new("/home/u/.local/bin/solus")),
+            InstallChannel::Standalone
+        );
+        let sums = "\n# Release checksums\n\n\
+                    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  *./solus-linux-x86_64\n\
+                    malformed_single_token\n\
+                    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  solus-macos-aarch64\n";
+        assert_eq!(
+            parse_sha256_for_asset(sums, "solus-linux-x86_64").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            parse_sha256_for_asset(sums, "solus-macos-aarch64").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
     }
 }

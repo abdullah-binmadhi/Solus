@@ -510,6 +510,7 @@ impl TurboProxyState {
 #[derive(Debug)]
 pub struct HlsProxyServer {
     pub addr: SocketAddr,
+    pub proxy_gen: u64,
     lookahead_depth: Arc<AtomicUsize>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -525,12 +526,15 @@ impl HlsProxyServer {
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let mut builder = reqwest::Client::builder()
-            .user_agent(PROXY_UA)
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(18))
-            .pool_max_idle_per_host(16);
+        let proxy_gen = crate::services::proxy::proxy_generation();
+        let mut builder = crate::services::proxy::apply_runtime_stream_proxy(
+            reqwest::Client::builder()
+                .user_agent(PROXY_UA)
+                .tcp_nodelay(true)
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(18))
+                .pool_max_idle_per_host(16),
+        );
         if force_ipv4 {
             builder =
                 builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
@@ -565,6 +569,7 @@ impl HlsProxyServer {
 
         Ok(Self {
             addr,
+            proxy_gen,
             lookahead_depth: depth_handle,
             shutdown_tx: Some(shutdown_tx),
         })

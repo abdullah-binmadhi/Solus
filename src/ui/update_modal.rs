@@ -109,12 +109,12 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
     state.update_modal_scroll = scroll;
 }
 
-const WHATS_NEW_V2_2_DOWNLOADER_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_2_downloader.jpg");
-const WHATS_NEW_V2_2_CUSTOM_SUB_VAULT_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_2_custom_sub_vault.jpg");
-const WHATS_NEW_V2_2_SUB_PROVIDERS_PNG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_2_sub_providers.png");
+const WHATS_NEW_V3_0_PROXY_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v3_0_proxy_tunnel.jpg");
+const WHATS_NEW_V3_0_QUALITY_MPRIS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v3_0_quality_menu.jpg");
+const WHATS_NEW_V3_0_RELIABILITY_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v3_0_reliability_diagnostics.jpg");
 
 pub const UPDATE_MODAL_SLIDE_COUNT: usize = 3;
 
@@ -149,19 +149,19 @@ fn render_notes_with_gallery(
 
         let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_SLIDE_COUNT] = [
             (
-                " Preview 1/3 · Multi-Language Offline Downloads ",
-                "__whats_new_v2_2_downloader__",
-                WHATS_NEW_V2_2_DOWNLOADER_JPG,
+                " Preview 1/3 · SOCKS5 / HTTP Proxy & Tunnel ",
+                "__whats_new_v3_0_proxy_tunnel__",
+                WHATS_NEW_V3_0_PROXY_JPG,
             ),
             (
-                " Preview 2/3 · Custom Subtitle Vault ",
-                "__whats_new_v2_2_custom_sub_vault__",
-                WHATS_NEW_V2_2_CUSTOM_SUB_VAULT_JPG,
+                " Preview 2/3 · Quality, Upscaling & MPRIS ",
+                "__whats_new_v3_0_quality_menu__",
+                WHATS_NEW_V3_0_QUALITY_MPRIS_JPG,
             ),
             (
-                " Preview 3/3 · Optional Subtitle Providers ",
-                "__whats_new_v2_2_sub_providers__",
-                WHATS_NEW_V2_2_SUB_PROVIDERS_PNG,
+                " Preview 3/3 · Wayland Recovery, Konsole & Logs ",
+                "__whats_new_v3_0_reliability_diagnostics__",
+                WHATS_NEW_V3_0_RELIABILITY_JPG,
             ),
         ];
 
@@ -518,11 +518,14 @@ fn render_available(
     .alignment(Alignment::Center);
     frame.render_widget(safety, chunks[3]);
 
-    let action_line = if info.is_homebrew {
+    let action_line = if info.is_externally_managed() {
+        let hint = info
+            .external_upgrade_hint()
+            .unwrap_or_else(|| "Update via your package manager".to_string());
         Line::from(vec![
             Span::styled("[Esc] ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             Span::styled(
-                "Close  (Run 'brew upgrade solus' in your terminal)",
+                format!("Close  ({hint})"),
                 Style::default().fg(Color::Rgb(200, 200, 220)),
             ),
         ])
@@ -868,12 +871,14 @@ mod tests {
             latest_version: "v1.0.8 (87f9ca4)".to_string(),
             download_url: "https://example.com/solus".to_string(),
             asset_name: "solus-macos-aarch64".to_string(),
+            sha256sums_url: None,
             release_notes: Some("Automated build for commit `87f9ca4`: feat: add auto_fullscreen toggle".to_string()),
             simple_notes: vec![
                 "[NEW] Added an Auto-Fullscreen setting in the Control Hub.".to_string(),
                 "[FIXED] Episodes stay in your queue until 90% completion.".to_string(),
             ],
             is_homebrew: false,
+            install_channel: crate::services::updater::InstallChannel::Standalone,
         };
 
         // 1. Available phase

@@ -316,17 +316,14 @@ pub struct AniListClient {
 
 impl AniListClient {
     pub fn new() -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            token: None,
-        }
+        Self::with_token(None)
     }
 
     pub fn with_token(token: Option<String>) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            token,
-        }
+        let http = crate::services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http, token }
     }
 
     /// Low-level GraphQL POST. Returns raw JSON value.

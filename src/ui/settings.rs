@@ -43,6 +43,8 @@ pub enum HubActionId {
     HomeRows,
     ModalProportion,
     ThumbnailStyle,
+    TerminalGraphics,
+    ProxyTunnel,
     DownloadFragments,
     DownloadRateLimit,
     NetworkMode,
@@ -62,7 +64,9 @@ pub enum HubActionId {
     RemoteArtMode,
     PlaybackEngine,
     VideoDisplayMode,
+    GpuBackend,
     HwdecMode,
+    MprisControls,
     PerformanceMode,
     Anime4kMode,
     DebandMode,
@@ -77,6 +81,7 @@ pub enum HubActionId {
     WhatsNewNotes,
     AutoUpdateMode,
     HealthDoctor,
+    ReportBug,
     AniListSync,
     OpenCalendar,
 }
@@ -230,6 +235,67 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
             current: cfg.thumbnail_style.index(),
         },
     };
+    let term_gfx_item = HubItem {
+        id: HubActionId::TerminalGraphics,
+        cat_idx: 5,
+        category: "◈ APPEARANCE & MODE",
+        label: "Terminal Graphics",
+        keywords: "terminal graphics kitty konsole iterm2 sixel halfblock protocol covers",
+        badge: format!("[ {} ▾ ]", cfg.terminal_graphics.label()),
+        description: "Switch live between Auto (native Kitty/Ghostty/Konsole detection), Kitty, Konsole / iTerm2, Sixel, or Half-Block cover rendering.",
+        kind: HubActionKind::Cycle {
+            options: vec!["Auto", "Kitty", "Konsole / iTerm2", "Sixel", "Half-Block"],
+            current: cfg.terminal_graphics.index(),
+        },
+    };
+    let proxy_badge = if cfg.proxy.enabled {
+        format!("[ ⇄ {} · ON ]", cfg.proxy.protocol_badge())
+    } else {
+        "[ Direct (OFF) ]".to_string()
+    };
+    let proxy_item = HubItem {
+        id: HubActionId::ProxyTunnel,
+        cat_idx: 1,
+        category: "◈ NETWORK & STREAMING",
+        label: "Proxy & Tunnel (SOCKS5 / HTTP)",
+        keywords: "proxy socks5 http tunnel vpn clash v2ray sing-box tor bypass region",
+        badge: proxy_badge,
+        description: "Route AniList, MAL, providers, subtitles, hls_proxy, mpv & downloads through SOCKS5/HTTP with 1-click auto-detect (LAN Cast & Remote stay direct).",
+        kind: HubActionKind::Launch("Configure"),
+    };
+    let gpu_backend_item = HubItem {
+        id: HubActionId::GpuBackend,
+        cat_idx: 2,
+        category: "❖ VISUAL & PLAYBACK ENGINE",
+        label: "Video Backend (GPU API)",
+        keywords: "gpu api vulkan opengl wayland hyprland surface crash recovery backend",
+        badge: format!("[ {} ▾ ]", cfg.gpu_backend.label()),
+        description: "Persistent mpv GPU API preference (Auto with 3-tier Wayland/Hyprland crash recovery, Vulkan, OpenGL, or Safe Wayland).",
+        kind: HubActionKind::Cycle {
+            options: vec!["Auto", "Vulkan", "OpenGL", "Safe Wayland"],
+            current: cfg.gpu_backend.index(),
+        },
+    };
+    let mpris_item = HubItem {
+        id: HubActionId::MprisControls,
+        cat_idx: 2,
+        category: "❖ VISUAL & PLAYBACK ENGINE",
+        label: "OS Media Controls (Linux MPRIS)",
+        keywords: "mpris dbus linux media keys lockscreen playerctl waybar gnome kde pipewire",
+        badge: if cfg.mpris_enabled { "[✓] ON".into() } else { "[ ] OFF".into() },
+        description: "Expose live anime title, episode, cover art & Play/Pause/Next/Prev controls to Linux desktop widgets, lock screens, Bluetooth & playerctl.",
+        kind: HubActionKind::Toggle(cfg.mpris_enabled),
+    };
+    let report_bug_item = HubItem {
+        id: HubActionId::ReportBug,
+        cat_idx: 5,
+        category: "◈ SYSTEM & DIAGNOSTICS",
+        label: "Report a Bug / Export Logs",
+        keywords: "bug report export logs diagnostics github issue crash debug",
+        badge: "[ Export & Open ]".into(),
+        description: "Save a privacy-scrubbed diagnostic report (tokens, keys, IPs & home paths stripped) to ~/Solus/Bug Reports/ and open a pre-filled GitHub Issue.",
+        kind: HubActionKind::Execute("Export"),
+    };
     let dl_frag_idx = match cfg.download_concurrent_fragments {
         0..=5 => 0,
         6..=10 => 1,
@@ -302,7 +368,11 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
             home_rows_item,
             modal_prop_item,
             thumb_style_item,
+            term_gfx_item,
+            proxy_item,
             video_disp_item,
+            gpu_backend_item,
+            mpris_item,
             HubItem {
                 id: HubActionId::PerformanceMode,
                 cat_idx: 2,
@@ -461,6 +531,7 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
                 description: "Read release notes and community contributor shoutouts.",
                 kind: HubActionKind::Launch("Open"),
             },
+            report_bug_item,
         ];
     }
 
@@ -470,7 +541,12 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
         home_rows_item,
         modal_prop_item,
         thumb_style_item,
+        term_gfx_item,
+        proxy_item,
         video_disp_item,
+        gpu_backend_item,
+        mpris_item,
+        report_bug_item,
         dl_frag_item,
         dl_rate_item,
         // ── 1. NETWORK & STREAMING ────────────────────────────────────────────
@@ -949,7 +1025,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState, cfg: &config::Con
     let area = crate::state::modal_rect_for(
         full,
         &crate::state::Screen::Settings,
-        cfg.modal_proportion,
+        state.modal_proportion,
         state.is_sprout_mode(),
     );
     frame.render_widget(Clear, area);
@@ -982,7 +1058,14 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState, cfg: &config::Con
     let inner = outer_block.inner(area);
     frame.render_widget(outer_block, area);
 
-    if inner.width < 32 || inner.height < 12 {
+    if inner.width < 28 || inner.height < 10 {
+        frame.render_widget(
+            Paragraph::new("Terminal too small for Settings — enlarge window or press [Esc].")
+                .style(Style::default().fg(theme.text_dim))
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
         return;
     }
 
@@ -992,7 +1075,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState, cfg: &config::Con
 
     let is_compact = full.width < 96 || full.height < 28;
     if is_compact {
-        render_compact_hub(frame, inner, state, cfg, &filtered, selected_idx, selected_item.as_ref(), &theme);
+        render_compact_hub(frame, area, inner, state, cfg, &filtered, selected_idx, selected_item.as_ref(), &theme);
         return;
     }
 
@@ -1299,6 +1382,7 @@ fn render_settings_dropdown_if_open(
 #[allow(clippy::too_many_arguments)]
 fn render_compact_hub(
     frame: &mut Frame,
+    modal_area: Rect,
     inner: Rect,
     state: &mut AppState,
     cfg: &config::Config,
@@ -1367,8 +1451,8 @@ fn render_compact_hub(
     ];
     frame.render_widget(Paragraph::new(summary_text), s_inner);
     render_footer_keybar(frame, rows[4], theme);
-    render_settings_dropdown_if_open(frame, inner, state, theme);
-    render_sub_api_key_modal_if_open(frame, inner, state, cfg, theme);
+    render_settings_dropdown_if_open(frame, modal_area, state, theme);
+    render_sub_api_key_modal_if_open(frame, modal_area, state, cfg, theme);
 }
 
 fn net_mode_color(mode: NetworkMode, theme: &ThemePalette) -> Color {

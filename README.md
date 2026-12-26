@@ -7,7 +7,7 @@
      ───────  \   ╰───╯   /  ───────    ███████║╚██████╔╝███████╗╚██████╔╝███████║
         '   /  '-._____.-'  \   '       ╚══════╝ ╚═════╝ ╚══════╝ ╚═════╝ ╚══════╝
           /     /   |   \     \         ───────────────────────────────────────────
-              '     *     '             Fast, Ad-Free Terminal Anime Theatre · v2.0
+              '     *     '             Fast, Ad-Free Terminal Anime Theatre · v3.0
 ```
 
 **Solus** is a fast, lightweight anime theatre and AniList / MyAnimeList companion that runs right inside your terminal—with crisp cover art, sharper Anime4K video quality, verified always-in-sync subtitles, automatic intro & outro skipping, Sprout & Savage modes, and a fraction of the memory a web browser uses.
@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/a7c6c35f-ac28-49ef-bb0f-fbfc72bc4177
 
 ## Solus vs. Anime Sites in a Web Browser
 
-| Feature | Anime Sites in a Browser | Solus v2.0 |
+| Feature | Anime Sites in a Browser | Solus v3.0 |
 | :--- | :--- | :--- |
 | **Memory (RAM) Usage** | Heavy (~900 MB – 2.5 GB+ per session) | Featherweight (~17 MB on launch) |
 | **App Size** | Full browser engine (500 MB – 1 GB+) | Tiny single app (~15 MB) |
@@ -47,7 +47,7 @@ https://github.com/user-attachments/assets/a7c6c35f-ac28-49ef-bb0f-fbfc72bc4177
 - **Upgraded Live Anime Search (`/`):** Explore trending and seasonal anime even before typing a letter. Filter by **Format** (TV/Movie/OVA), **Airing Status**, **Season**, **Sort**, or **Genre** chips, and flip between a visual **Poster Grid** and **Split Preview**.
 - **Click-Everything Mouse + Keyboard Freedom:** Click anime posters, calendar days, inline Settings dropdowns, episode tiles, and the top-right **Help `[?]`** shortcut guide—or fly effortlessly with full keyboard shortcuts.
 - **Fast, Clean 2-Step Offline Downloader (`Shift+D`):** Download single episodes, ranges, or all unwatched episodes at full speed in **MP4** or **MKV** with built-in or burned-in, locally audio-synced subtitles in the language you choose. Track both **Stream Download** and **Processing** live on two progress bars while your movie folder stays spotless with only your finished episode.
-- **Handy Extras Built In:** Live **AniList + MyAnimeList** two-way syncing, **Tailored** recommendations, **Watch Queue & Playlists**, **7-Day Release Calendar**, **Taste Analytics**, **Mobile Phone QR Remote**, **Smart TV Casting**, multiple local profiles, and 1-click self-updates.
+- **Handy Extras Built In:** Live **AniList + MyAnimeList** two-way syncing, **Built-In SOCKS5/HTTP Proxy & Tunnel**, **In-Player Quality & Upscaling Menu**, **Native KDE Konsole HD Graphics**, **Linux MPRIS OS Media Controls**, **3-Tier Hyprland/Wayland Crash Recovery**, **One-Click Privacy-Safe Bug Reports**, **Tailored** recommendations, **Watch Queue & Playlists**, **7-Day Release Calendar**, **Taste Analytics**, **Mobile Phone QR Remote**, **Smart TV Casting**, multiple local profiles, and SHA256-verified hands-free updates.
 
 ---
 
@@ -203,7 +203,10 @@ solus
 Handy CLI commands:
 ```bash
 solus --version          # Show Solus version
-solus doctor             # Check mpv, ffmpeg, yt-dlp & graphics setup
+solus doctor             # Check mpv, ffmpeg, yt-dlp, GPU/Wayland, Konsole & install channel
+solus update             # Check, verify SHA256, and update Solus from the terminal
+solus report             # Export a privacy-scrubbed bug report to ~/Solus/Bug Reports/
+solus logs --tail 120    # View recent scrubbed session & mpv logs (--debug for verbose)
 solus remote --port 8485 # Launch standalone phone remote server
 solus --profile Alice    # Open directly into a local profile
 ```

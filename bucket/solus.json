@@ -1,0 +1,27 @@
+{
+    "version": "3.0.0",
+    "description": "Fast, ad-free terminal anime theatre & AniList/MyAnimeList companion powered by Ratatui and mpv",
+    "homepage": "https://github.com/abdullah-binmadhi/Solus",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/abdullah-binmadhi/Solus/releases/download/v3.0.0/solus-windows-x86_64.exe#/solus.exe"
+        }
+    },
+    "bin": "solus.exe",
+    "suggest": {
+        "mpv": "extras/mpv",
+        "ffmpeg": "main/ffmpeg",
+        "yt-dlp": "main/yt-dlp"
+    },
+    "checkver": {
+        "github": "https://github.com/abdullah-binmadhi/Solus"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/abdullah-binmadhi/Solus/releases/download/v$version/solus-windows-x86_64.exe#/solus.exe"
+            }
+        }
+    }
+}

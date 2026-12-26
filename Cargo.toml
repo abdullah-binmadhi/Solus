@@ -1,6 +1,6 @@
 [package]
 name = "solus"
-version = "2.2.0"
+version = "3.0.0"
 edition = "2021"
 description = "Solus — A high-definition terminal anime theatre, discovery crucible, and AniList companion powered by Ratatui and mpv"
 authors = ["Abdullah Binmadhi", "Logan"]
@@ -9,6 +9,17 @@ readme = "README.md"
 repository = "https://github.com/abdullah-binmadhi/Solus"
 keywords = ["anime", "tui", "terminal", "cli", "solus"]
 categories = ["command-line-utilities"]
+exclude = [
+    ".github/",
+    "docs/",
+    "scripts/",
+    "packaging/",
+    "bucket/",
+    "Formula/",
+    "install.sh",
+    "install.ps1",
+    "RELEASE-CHECKLIST.md",
+]
 
 [[bin]]
 name = "solus"
@@ -25,7 +36,7 @@ image         = "0.25"
 tokio         = { version = "1", features = ["full"] }
 
 # HTTP + API
-reqwest       = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest       = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 
 # Database
 sqlx          = { version = "0.8", features = ["sqlite", "runtime-tokio", "macros"] }
@@ -47,6 +58,7 @@ directories   = "5"
 fuzzy-matcher = "0.3"
 rand          = "0.8"
 base64        = "0.22"
+sha2          = "0.10"
 aes           = "0.8"
 cbc           = { version = "0.1", features = ["std"] }
 flate2        = "1.0"
@@ -58,6 +70,9 @@ futures-util = "0.3.34"
 unicode-bidi  = "0.3"
 unicode-width = "0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+mpris-server  = { version = "0.11", features = ["tokio"] }
+
 [dev-dependencies]
 tempfile   = "3"
 
@@ -66,3 +81,22 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[package.metadata.binstall]
+pkg-fmt = "bin"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/solus-linux-x86_64"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/solus-linux-aarch64"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/solus-macos-aarch64"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/solus-macos-x86_64"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/solus-windows-x86_64.exe"

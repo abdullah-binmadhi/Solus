@@ -62,12 +62,29 @@ struct Cli {
     /// Disable launching the LAN Mobile Companion Remote server
     #[arg(long)]
     no_remote: bool,
+
+    /// Enable verbose debug logging to ~/.cache/solus/logs/solus.log
+    #[arg(long)]
+    debug: bool,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run System Doctor runtime dependency & GPU diagnostic
     Doctor,
+    /// Export a privacy-scrubbed bug report to ~/Solus/Bug Reports/ and open GitHub Issues
+    Report,
+    /// Print recent scrubbed Solus & mpv session logs
+    Logs {
+        #[arg(short = 'n', long, default_value_t = 120)]
+        tail: usize,
+    },
+    /// Check for and install Solus updates from the terminal (with SHA256 verification)
+    Update {
+        /// Only check whether an update is available without installing
+        #[arg(long)]
+        check: bool,
+    },
     /// Start standalone LAN Mobile Companion Remote QR server
     Remote {
         #[arg(short, long, default_value_t = 8485)]
@@ -353,6 +370,23 @@ enum AppMessage {
         cached_sub_path: Option<String>,
         result:          services::subsync::SpeechVadSyncResult,
     },
+    /// Built-in Proxy auto-detection finished
+    ProxyDetectDone(Option<services::proxy::DetectedProxy>),
+    /// Built-in Proxy live connection test finished
+    ProxyTestDone(services::proxy::ProxyTestResult),
+    /// Native Linux MPRIS2 D-Bus media transport command
+    MprisCommand(services::mpris::MprisCommand),
+    /// Live mpv pause/volume/position snapshot for MPRIS synchronization
+    MprisTelemetry {
+        paused: Option<bool>,
+        pos: Option<f64>,
+        dur: Option<f64>,
+        volume: Option<f64>,
+    },
+    /// User picked a resolution from the in-player mpv Quality drop-up menu
+    PlayerQualitySelected(u32),
+    /// User picked an Anime4K upscaling preset from the in-player mpv menu (or `[a]` key)
+    PlayerUpscaleSelected(config::Anime4KMode),
     /// Async episode or audio stream switch resolution completed
     StreamSwitchReady {
         switch_gen:       u64,
@@ -461,6 +495,18 @@ async fn main() -> anyhow::Result<()> {
                 services::doctor::run_doctor();
                 return Ok(());
             }
+            Commands::Report => {
+                services::diagnostics::run_report_cli();
+                return Ok(());
+            }
+            Commands::Logs { tail } => {
+                services::diagnostics::run_logs_cli(tail);
+                return Ok(());
+            }
+            Commands::Update { check } => {
+                services::updater::run_update_cli(check).await;
+                return Ok(());
+            }
             Commands::Remote { port } => {
                 let cfg = config::Config::load().unwrap_or_default();
                 let state_arc = std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -498,12 +544,17 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // ── Diagnostics & Panic Hook ──────────────────────────────────────────────
+    let _ = services::diagnostics::init_session_log(cli.debug);
+    services::diagnostics::install_panic_hook();
+
     // ── Config + DB ───────────────────────────────────────────────────────────
     let cli_profile = cli.profile.and_then(|s| {
         let t = s.trim().to_string();
         if t.is_empty() { None } else { Some(t) }
     });
     let mut cfg = config::Config::load().context("Failed to load config")?;
+    services::proxy::set_active_runtime_proxies(&cfg.proxy);
     api::subtitles::sync_subtitle_provider_keys(cfg.subtitle_provider_keys());
     let db_path = config::Config::db_path().context("Failed to resolve DB path")?;
     let pool    = db::init(db_path.to_str().unwrap_or(":memory:"))
@@ -695,31 +746,12 @@ async fn main() -> anyhow::Result<()> {
     let mut picker = ratatui_image::picker::Picker::new((10, 20));
 
     picker.guess_protocol();
-    let in_zellij = std::env::var_os("ZELLIJ").is_some()
-        || std::env::var_os("ZELLIJ_SESSION_NAME").is_some();
-    let in_tmux = std::env::var_os("TMUX").is_some();
-    let in_screen = std::env::var_os("STY").is_some();
-    let in_multiplexer = in_zellij || in_tmux || in_screen;
-    if !in_multiplexer {
-        if std::env::var("KITTY_WINDOW_ID").is_ok()
-            || std::env::var("TERM").map(|t| t.contains("kitty")).unwrap_or(false)
-            || should_force_ghostty_kitty(
-                std::env::var("TERM_PROGRAM").ok().as_deref(),
-                std::env::var("TERM").ok().as_deref(),
-                in_tmux,
-                in_screen,
-                in_zellij,
-            )
-        {
-            picker.protocol_type = ratatui_image::picker::ProtocolType::Kitty;
-        }
-        if std::env::var("WEZTERM_EXECUTABLE").is_ok()
-            || std::env::var("TERM_PROGRAM").map(|t| t.contains("WezTerm")).unwrap_or(false)
-        {
-            picker.protocol_type = ratatui_image::picker::ProtocolType::Iterm2;
-        }
-    }
+    ui::components::cover::apply_terminal_graphics_mode(&mut picker, cfg.terminal_graphics);
     state.picker = Some(picker);
+    sync_runtime_proxy_state(&mut state, &cfg).await;
+    if cfg.mpris_enabled {
+        state.mpris = services::mpris::MprisHandle::start(tx.clone()).await;
+    }
     if has_cached {
         start_home_preload(&home_data, &mut state, &pool, &tx);
     }
@@ -795,6 +827,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 AppMessage::PlaybackLog(line) => {
+                    services::diagnostics::append_mpv_log_line(&line);
                     let trimmed = line.trim();
                     if trimmed == "__SOLUS_AUDIO_CYCLE__" {
                         cycle_active_playback_audio(&mut state, &pool, &cfg, &tx).await;
@@ -1157,6 +1190,214 @@ async fn main() -> anyhow::Result<()> {
                         state.show_toast(format!("◈ {}", result.reason), unix_now());
                     }
                 }
+                AppMessage::ProxyDetectDone(found) => {
+                    state.proxy_modal.is_detecting = false;
+                    match found {
+                        Some(det) => {
+                            let _ = cfg.proxy.apply_raw_url(&det.url);
+                            cfg.proxy.enabled = true;
+                            let _ = cfg.save();
+                            state.proxy_modal.last_detected_source = Some(det.source.clone());
+                            state.proxy_modal.health = state::ProxyHealthStatus::Connected {
+                                latency_ms: det.latency_ms,
+                                detail: format!("{} · AniList reachable", det.label),
+                            };
+                            sync_runtime_proxy_state(&mut state, &cfg).await;
+                            state.show_toast(
+                                format!(
+                                    "◈ Proxy connected: {} ({}ms)",
+                                    det.label, det.latency_ms
+                                ),
+                                unix_now(),
+                            );
+                        }
+                        None => {
+                            state.proxy_modal.health = state::ProxyHealthStatus::Error(
+                                "No running local/OS proxy found — pick a preset [p] or type one".to_string(),
+                            );
+                            state.show_toast(
+                                "No local proxy detected (Clash/V2Ray/Sing-box/Tor/OS env)",
+                                unix_now(),
+                            );
+                        }
+                    }
+                }
+                AppMessage::ProxyTestDone(res) => {
+                    state.proxy_modal.is_testing = false;
+                    if res.ok {
+                        let ms = res.latency_ms.unwrap_or(1);
+                        state.proxy_modal.health = state::ProxyHealthStatus::Connected {
+                            latency_ms: ms,
+                            detail: res.message.clone(),
+                        };
+                        update_proxy_top_bar_badge(&mut state, &cfg);
+                        state.show_toast(
+                            format!("◈ Proxy OK · {} · {}ms", res.protocol_label, ms),
+                            unix_now(),
+                        );
+                    } else {
+                        state.proxy_modal.health =
+                            state::ProxyHealthStatus::Error(res.message.clone());
+                        state.show_toast(format!("Proxy test failed: {}", res.message), unix_now());
+                    }
+                }
+                AppMessage::MprisTelemetry {
+                    paused,
+                    pos,
+                    dur,
+                    volume,
+                } => {
+                    if let Some(p) = paused {
+                        state.mpris_paused = p;
+                    }
+                    if let Some(v) = volume {
+                        state.mpris_volume = v;
+                    }
+                    if let Some(p) = pos {
+                        state.live_playback.last_time_pos = p;
+                    }
+                    if let Some(d) = dur {
+                        if d > 0.0 {
+                            state.live_playback.last_duration = d;
+                        }
+                    }
+                    push_mpris_snapshot(&state);
+                }
+                AppMessage::MprisCommand(cmd) => {
+                    use services::mpris::MprisCommand;
+                    match cmd {
+                        MprisCommand::Play => {
+                            let _ = services::ipc::try_send_via_active_monitor(
+                                r#"{"command":["set_property","pause",false]}"#,
+                            );
+                        }
+                        MprisCommand::Pause => {
+                            let _ = services::ipc::try_send_via_active_monitor(
+                                r#"{"command":["set_property","pause",true]}"#,
+                            );
+                        }
+                        MprisCommand::PlayPause => {
+                            let _ = services::ipc::try_send_via_active_monitor(
+                                r#"{"command":["cycle","pause"]}"#,
+                            );
+                        }
+                        MprisCommand::Stop => {
+                            state.stop_player();
+                        }
+                        MprisCommand::Seek(delta) => {
+                            let payload = serde_json::json!({"command": ["seek", delta, "relative"]}).to_string();
+                            let _ = services::ipc::try_send_via_active_monitor(&payload);
+                        }
+                        MprisCommand::SetPosition(pos) => {
+                            let payload = serde_json::json!({"command": ["seek", pos, "absolute"]}).to_string();
+                            let _ = services::ipc::try_send_via_active_monitor(&payload);
+                        }
+                        MprisCommand::SetVolume(vol) => {
+                            let pct = (vol * 100.0).clamp(0.0, 150.0);
+                            let payload = serde_json::json!({"command": ["set_property", "volume", pct]}).to_string();
+                            let _ = services::ipc::try_send_via_active_monitor(&payload);
+                        }
+                        MprisCommand::Next => {
+                            let _ = tx.send(AppMessage::NextEpisodeRequested).await;
+                        }
+                        MprisCommand::Previous => {
+                            if state.live_playback.last_time_pos > 5.0 {
+                                let _ = services::ipc::try_send_via_active_monitor(
+                                    r#"{"command":["seek",0,"absolute"]}"#,
+                                );
+                            } else if let Some(ref anime) = state.selected_anime.clone() {
+                                let cur_ep = state.selected_episode.unwrap_or(1);
+                                if cur_ep > 1 {
+                                    let prev_ep = cur_ep - 1;
+                                    state.selected_episode = Some(prev_ep);
+                                    launch_remote_stream_switch(
+                                        &mut state,
+                                        &pool,
+                                        &cfg,
+                                        &tx,
+                                        prev_ep,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                    let _ = anime;
+                                }
+                            }
+                        }
+                    }
+                }
+                AppMessage::PlayerQualitySelected(target_h) => {
+                    if let Some(anime_id) = state.live_playback.anime_id {
+                        let ep = state.live_playback.episode;
+                        let is_dub = state.live_playback.is_dub;
+                        let resolved = state
+                            .stream_ladder_cache
+                            .get(&(anime_id, ep, is_dub))
+                            .cloned()
+                            .and_then(|ladder| {
+                                ladder
+                                    .video_variants
+                                    .iter()
+                                    .find(|v| v.height == target_h)
+                                    .or_else(|| {
+                                        ladder
+                                            .video_variants
+                                            .iter()
+                                            .min_by_key(|v| v.height.abs_diff(target_h))
+                                    })
+                                    .cloned()
+                                    .map(|variant| (variant, ladder))
+                            })
+                            .or_else(|| {
+                                // Fallback to active provider / playback_qualities when provider exposed discrete URLs
+                                let prov_qs = state
+                                    .playback_providers
+                                    .get(state.playback_provider_cursor)
+                                    .map(|p| p.qualities.as_slice())
+                                    .filter(|qs| !qs.is_empty())
+                                    .unwrap_or(state.playback_qualities.as_slice());
+                                let best_q = prov_qs
+                                    .iter()
+                                    .filter_map(|q| {
+                                        let h = api::subtitles::parse_height_from_label(&q.label)?;
+                                        (!q.url.is_empty()).then_some((h, q))
+                                    })
+                                    .min_by_key(|(h, _)| h.abs_diff(target_h))?;
+                                let (h, q) = best_q;
+                                let variant = api::subtitles::ResolvedVideoVariant {
+                                    label: q.label.clone(),
+                                    url: q.url.clone(),
+                                    height: h,
+                                    fps_x10: 240,
+                                    tbr_kbps: api::subtitles::estimate_tbr_kbps_for_height(h),
+                                    vcodec: None,
+                                    audio_group: None,
+                                };
+                                let ladder = api::subtitles::ResolvedStreamLadder {
+                                    anime_id,
+                                    episode: ep,
+                                    is_dub,
+                                    master_url: state.pending_master_url.clone(),
+                                    resolved_at_unix: unix_now(),
+                                    video_variants: vec![variant.clone()],
+                                    audio_variants: Vec::new(),
+                                };
+                                Some((variant, ladder))
+                            });
+                        if let Some((variant, ladder)) = resolved {
+                            let chosen_h = variant.height;
+                            execute_abr_hot_switch(&mut state, variant, &ladder, "Quality");
+                            push_mpv_quality_state(&state, anime_id, ep, is_dub, Some(chosen_h));
+                            state.show_toast(
+                                format!("◈ Switched live stream to {}p", chosen_h),
+                                unix_now(),
+                            );
+                        }
+                    }
+                }
+                AppMessage::PlayerUpscaleSelected(mode) => {
+                    apply_live_upscaling_mode(&mut state, &mut cfg, mode);
+                }
                 AppMessage::StreamSwitchReady {
                     switch_gen,
                     anime_id,
@@ -1373,6 +1614,16 @@ async fn main() -> anyhow::Result<()> {
                         audio_urls: chosen_audio_urls,
                         has_demuxed_audio: chosen_has_demuxed,
                         embedded_sub: chosen_embedded,
+                        gpu_backend: cfg.gpu_backend,
+                        wayland_compat_tier: state.wayland_compat_tier,
+                        suppress_external_mpv_scripts: cfg.mpris_enabled
+                            && api::player::detect_external_mpv_mpris(),
+                        proxy_url: None,
+                        available_qualities: state
+                            .stream_ladder_cache
+                            .get(&(anime_id, episode, is_dub))
+                            .map(|l| l.video_variants.iter().map(|v| v.height).collect())
+                            .unwrap_or_default(),
                     };
                     wrap_opts_with_hls_proxy_if_needed(&mut state, &cfg, &mut opts, needs_hls_proxy).await;
                     start_playback(&mut state, opts, title, episode, &tx, &pool, &cfg).await;
@@ -1437,6 +1688,10 @@ async fn main() -> anyhow::Result<()> {
                     state.active_sub_path = None;
                     state.active_ref_sync_source = None;
                     state.live_playback.clear();
+                    state.mpris_paused = false;
+                    if let Some(ref mpris) = state.mpris {
+                        mpris.update(services::mpris::MprisSnapshot::default());
+                    }
                     state.invalidate_detail_image_protocols();
                     services::ipc::set_playback_paused_for_cache(false);
                     services::ipc::set_active_ipc_sender(None);
@@ -1457,6 +1712,74 @@ async fn main() -> anyhow::Result<()> {
                     });
                     #[cfg(unix)]
                     let _ = std::fs::remove_file("/tmp/solus-mpv.sock");
+
+                    // Self-healing 3-tier Hyprland/Wayland color-surface & GPU context fallback
+                    let combined_logs = state.playback_logs.join("\n");
+                    let elapsed_ms = elapsed_secs.saturating_mul(1000);
+                    services::diagnostics::record_playback_exit(
+                        gen,
+                        if exited_ok { Some(0) } else { Some(1) },
+                        elapsed_ms,
+                        &combined_logs,
+                    );
+                    let is_wayland_crash = services::platform::is_wayland_session()
+                        && !user_quit
+                        && !natural_eof
+                        && services::platform::is_wayland_color_surface_crash_with_elapsed(
+                            &combined_logs,
+                            Some(elapsed_ms),
+                        );
+
+                    if is_wayland_crash {
+                        if let Some(next_tier) = state
+                            .wayland_compat_tier
+                            .next_fallback_for(cfg.gpu_backend)
+                        {
+                            services::diagnostics::record_playback_fallback(&format!(
+                                "{} -> {}",
+                                state.wayland_compat_tier.label(),
+                                next_tier.label()
+                            ));
+                            services::diagnostics::log_warn(
+                                "WAYLAND",
+                                &format!(
+                                    "Wayland surface crash detected; escalating tier to {}",
+                                    next_tier.label()
+                                ),
+                            );
+                            state.wayland_compat_tier = next_tier;
+                            if let Some(mut retry_opts) = state.last_play_options.clone() {
+                                retry_opts.wayland_compat_tier = next_tier;
+                                retry_opts.gpu_backend = cfg.gpu_backend;
+                                state.playback_logs.clear();
+                                let msg = match next_tier {
+                                    services::platform::WaylandCompatTier::SafeColorSurface => {
+                                        "◈ Wayland surface crash detected — retrying in Safe Color Surface mode..."
+                                    }
+                                    services::platform::WaylandCompatTier::OpenGlFallback => {
+                                        "◈ Wayland Vulkan surface failed — retrying with OpenGL backend..."
+                                    }
+                                    services::platform::WaylandCompatTier::Standard => {
+                                        "◈ Retrying playback..."
+                                    }
+                                };
+                                state.show_toast(msg, unix_now());
+                                let retry_title = retry_opts.title.clone();
+                                let retry_ep = retry_opts.episode;
+                                start_playback(
+                                    &mut state,
+                                    retry_opts,
+                                    retry_title,
+                                    retry_ep,
+                                    &tx,
+                                    &pool,
+                                    &cfg,
+                                )
+                                .await;
+                                continue;
+                            }
+                        }
+                    }
 
                     // Self-healing GPU fallback if `mpv` failed to initialize its GPU/VO context (e.g. missing Vulkan ICD on Linux)
                     if !exited_ok
@@ -2623,16 +2946,17 @@ async fn main() -> anyhow::Result<()> {
                     state.is_checking_update = false;
                     if let Some(info) = update_opt {
                         let new_ver = info.latest_version.clone();
-                        let is_brew = info.is_homebrew;
-                        if is_brew {
+                        if info.is_externally_managed() {
+                            let hint = info
+                                .external_upgrade_hint()
+                                .unwrap_or_else(|| "Update via your package manager".to_string());
                             state.available_update = Some(info);
-                            state.show_toast(format!("❖ Solus {} available: brew upgrade solus", new_ver), unix_now());
+                            state.show_toast(format!("❖ Solus {} available ({hint})", new_ver), unix_now());
                         } else if cfg.update.auto_install && !was_checking {
                             state.is_updating = true;
                             state.available_update = Some(info);
                             state.show_toast(format!("❖ Updating Solus to {} in background...", new_ver), unix_now());
                         } else if state.screen != Screen::Playback {
-                            // Automatically open the update modal popup so user doesn't miss it!
                             state.open_update_modal(info);
                         } else {
                             state.available_update = Some(info);
@@ -2669,15 +2993,30 @@ async fn main() -> anyhow::Result<()> {
                         })
                         .unwrap_or_else(services::updater::default_current_release_notes);
                     state.available_update = None;
-                    state.update_modal_phase = Some(state::UpdateModalPhase::RestartRequired {
-                        new_version: version.clone(),
-                        simple_notes,
-                    });
-                    if state.screen != Screen::UpdateModal && state.screen != Screen::Playback {
-                        state.overlay_base = state.current_base_screen();
-                        state.screen = Screen::UpdateModal;
+                    if cfg.update.auto_install
+                        && !services::updater::detect_install_channel().is_externally_managed()
+                    {
+                        if state.is_safe_for_auto_relaunch() {
+                            state.should_relaunch = true;
+                            state.should_quit = true;
+                        } else {
+                            state.pending_idle_relaunch = true;
+                            state.show_toast(
+                                format!("󰄬 Solus {} ready — will relaunch automatically once idle.", version),
+                                unix_now(),
+                            );
+                        }
+                    } else {
+                        state.update_modal_phase = Some(state::UpdateModalPhase::RestartRequired {
+                            new_version: version.clone(),
+                            simple_notes,
+                        });
+                        if state.screen != Screen::UpdateModal && state.screen != Screen::Playback {
+                            state.overlay_base = state.current_base_screen();
+                            state.screen = Screen::UpdateModal;
+                        }
+                        state.show_toast(format!("󰄬 Solus updated to {}! Press Enter to relaunch now.", version), unix_now());
                     }
-                    state.show_toast(format!("󰄬 Solus updated to {}! Press Enter to relaunch now.", version), unix_now());
                 }
                 AppMessage::UpdateFailed(err) => {
                     state.is_updating = false;
@@ -2890,6 +3229,12 @@ async fn main() -> anyhow::Result<()> {
                     state
                         .stream_ladder_cache
                         .insert((anime_id, episode, is_dub), ladder);
+                    if state.live_playback.anime_id == Some(anime_id)
+                        && state.live_playback.episode == episode
+                        && state.live_playback.is_dub == is_dub
+                    {
+                        push_mpv_quality_state(&state, anime_id, episode, is_dub, None);
+                    }
                 }
                 AppMessage::AbrRefreshReady {
                     anime_id,
@@ -2902,6 +3247,12 @@ async fn main() -> anyhow::Result<()> {
                         state
                             .stream_ladder_cache
                             .insert((anime_id, episode, is_dub), ladder);
+                        if state.live_playback.anime_id == Some(anime_id)
+                            && state.live_playback.episode == episode
+                            && state.live_playback.is_dub == is_dub
+                        {
+                            push_mpv_quality_state(&state, anime_id, episode, is_dub, None);
+                        }
                     }
                     if state.live_playback.paused_for_cache
                         && state.live_playback.anime_id == Some(anime_id)
@@ -3074,6 +3425,10 @@ async fn main() -> anyhow::Result<()> {
                     Screen::QueueModal => {
                         render_base_screen(frame, &mut state, &home_data, &base_screen);
                         ui::queue::render_overlay(frame, &mut state);
+                    }
+                    Screen::ProxyModal => {
+                        render_base_screen(frame, &mut state, &home_data, &base_screen);
+                        ui::proxy::render(frame, &mut state, &cfg);
                     }
                 }
                 if state.terminal_video.active {
@@ -3300,6 +3655,23 @@ async fn main() -> anyhow::Result<()> {
                         }
                         continue;
                     }
+                    if state.screen == Screen::ProxyModal {
+                        let pasted = text.trim().replace(['\r', '\n'], "");
+                        if !pasted.is_empty() {
+                            if state.proxy_modal.editing {
+                                state.proxy_modal.edit_buf.push_str(&pasted);
+                            } else if let Err(e) = cfg.proxy.apply_raw_url(&pasted) {
+                                state.show_toast(format!("Invalid proxy URL: {e}"), unix_now());
+                            } else {
+                                cfg.proxy.enabled = true;
+                                let _ = cfg.save();
+                                sync_runtime_proxy_state(&mut state, &cfg).await;
+                                state.show_toast("◈ Proxy URL pasted & enabled", unix_now());
+                            }
+                            needs_redraw = true;
+                        }
+                        continue;
+                    }
                     if state.screen == Screen::QueueModal && state.playlist_transfer_mode.is_some() {
                         let pasted = text
                             .trim()
@@ -3322,6 +3694,12 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => {}
             }
+        }
+
+        if state.pending_idle_relaunch && state.is_safe_for_auto_relaunch() {
+            state.pending_idle_relaunch = false;
+            state.should_relaunch = true;
+            state.should_quit = true;
         }
 
         if state.should_quit || SIGNAL_EXIT_REQUESTED.load(Ordering::Relaxed) {
@@ -3350,6 +3728,11 @@ async fn main() -> anyhow::Result<()> {
         DisableBracketedPaste,
     )?;
     terminal.show_cursor()?;
+
+    // Cleanly unregister Linux MPRIS D-Bus name before exiting
+    if let Some(mpris) = state.mpris.take() {
+        mpris.shutdown().await;
+    }
 
     if state.should_relaunch {
         let exe_opt = launch_exe_path.or_else(|| std::env::current_exe().ok()).map(|p| {
@@ -3655,6 +4038,10 @@ async fn handle_key(
                 state.skip_preload();
                 refresh_home_cover(state, home_data, pool, tx);
             }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                state.skip_preload();
+                state.open_settings();
+            }
             KeyCode::Char('q') => {
                 state.open_exit_confirm();
             }
@@ -3685,6 +4072,511 @@ async fn handle_key(
         Screen::Calendar => handle_calendar(key, state, home_data, pool, cfg, tx).await,
         Screen::ProfileModal => handle_profile_modal(key, state, home_data, pool, cfg, tx).await,
         Screen::QueueModal => handle_queue_modal(key, state, pool, cfg, tx).await,
+        Screen::ProxyModal => handle_proxy_modal(key, state, cfg, tx).await,
+    }
+}
+
+fn collect_available_qualities(
+    state: &AppState,
+    anime_id: i64,
+    episode: u32,
+    is_dub: bool,
+) -> Vec<u32> {
+    let mut qs: Vec<u32> = Vec::new();
+    if let Some(ladder) = state.stream_ladder_cache.get(&(anime_id, episode, is_dub)) {
+        for v in &ladder.video_variants {
+            if (240..=2160).contains(&v.height) && !qs.contains(&v.height) {
+                qs.push(v.height);
+            }
+        }
+    }
+    if let Some(prov) = state.playback_providers.get(state.playback_provider_cursor) {
+        for q in &prov.qualities {
+            if let Some(h) = api::subtitles::parse_height_from_label(&q.label) {
+                if (240..=2160).contains(&h) && !qs.contains(&h) {
+                    qs.push(h);
+                }
+            }
+        }
+    }
+    for q in &state.playback_qualities {
+        if let Some(h) = api::subtitles::parse_height_from_label(&q.label) {
+            if (240..=2160).contains(&h) && !qs.contains(&h) {
+                qs.push(h);
+            }
+        }
+    }
+    qs.sort_unstable_by(|a, b| b.cmp(a));
+    qs.dedup();
+    qs
+}
+
+fn push_mpv_quality_state(
+    state: &AppState,
+    anime_id: i64,
+    episode: u32,
+    is_dub: bool,
+    chosen_h: Option<u32>,
+) {
+    let qs = collect_available_qualities(state, anime_id, episode, is_dub);
+    if qs.is_empty() {
+        return;
+    }
+    let cur_h = chosen_h
+        .filter(|&h| h > 0)
+        .or_else(|| (state.live_playback.current_height > 0).then_some(state.live_playback.current_height))
+        .unwrap_or(qs[0]);
+    let joined = qs
+        .iter()
+        .map(|h| h.to_string())
+        .collect::<Vec<_>>()
+        .join("|");
+    let sync_cmd = serde_json::json!({
+        "command": ["script-message", "solus-quality-state", cur_h.to_string(), joined]
+    })
+    .to_string();
+    let _ = services::ipc::try_send_via_active_monitor(&sync_cmd);
+}
+
+fn apply_live_upscaling_mode(
+    state: &mut AppState,
+    cfg: &mut config::Config,
+    mode: config::Anime4KMode,
+) {
+    cfg.anime4k_mode = mode;
+    state.anime4k_mode = mode;
+    let _ = cfg.save();
+
+    let season_year = state.selected_anime.as_ref().and_then(|a| a.season_year);
+    let era = services::shaders::AnimeEra::from_year(season_year);
+    let caps = services::platform::detect_player_capabilities();
+    let shader_files = services::shaders::build_shader_files_with_caps(
+        mode,
+        cfg.performance_mode,
+        season_year,
+        caps,
+    );
+    let mode_key = match mode {
+        config::Anime4KMode::Off => "off",
+        config::Anime4KMode::Balanced => "balanced",
+        config::Anime4KMode::Ultra => "ultra",
+    };
+
+    if let Some(sock) = services::ipc::get_active_socket_path() {
+        let perf = cfg.performance_mode;
+        let has_shader_opts = caps.has_shader_opts;
+        let osd = if mode == config::Anime4KMode::Off {
+            "◈ Upscaling: Off (Native)".to_string()
+        } else {
+            format!("◈ Upscaling: {} ({})", mode.as_str(), era.short_badge())
+        };
+        let mode_key_s = mode_key.to_string();
+        tokio::spawn(async move {
+            let _ = services::remote::send_mpv_command(&sock, &["change-list", "glsl-shaders", "clr", ""]).await;
+            for f in &shader_files {
+                let _ = services::remote::send_mpv_command(&sock, &["change-list", "glsl-shaders", "append", f]).await;
+            }
+            let cscale = if !shader_files.is_empty() && perf != config::PerformanceMode::Eco {
+                "bilinear"
+            } else {
+                "ewa_lanczos"
+            };
+            let _ = services::remote::send_mpv_command(&sock, &["set_property", "cscale", cscale]).await;
+            if !shader_files.is_empty() && has_shader_opts {
+                let (shadow, deblock, detail, cas, grain) = match (perf, mode) {
+                    (config::PerformanceMode::Eco, _) => ("0.025", "0.18", "0.06", "0.18", "0.004"),
+                    (config::PerformanceMode::Reference4K, _) | (_, config::Anime4KMode::Ultra) => {
+                        ("0.045", "0.32", "0.14", "0.32", "0.008")
+                    }
+                    _ => ("0.035", "0.30", "0.10", "0.26", "0.006"),
+                };
+                let val = format!(
+                    "shadow_lift={shadow},deblock_amt={deblock},detail_lift={detail},cas_amt={cas},grain_amt={grain}"
+                );
+                let _ = services::remote::send_mpv_command(&sock, &["set_property", "glsl-shader-opts", &val]).await;
+            }
+            let _ = services::remote::send_mpv_command(&sock, &["script-message", "solus-upscale-state", &mode_key_s]).await;
+            let _ = services::remote::send_mpv_command(&sock, &["show-text", &osd, "2200"]).await;
+        });
+    }
+
+    let r_state = state.remote_state.clone();
+    let a4k_lbl = mode.as_str().to_string();
+    tokio::spawn(async move {
+        {
+            let mut st = r_state.write().await;
+            st.anime4k = a4k_lbl;
+        }
+        services::remote::broadcast_state(&r_state).await;
+    });
+
+    state.show_toast(format!("❖ Upscaling (Anime4K): {}", mode.as_str()), unix_now());
+}
+
+fn push_mpris_snapshot(state: &AppState) {
+    let Some(ref mpris) = state.mpris else {
+        return;
+    };
+    let Some(ref now_playing) = state.now_playing else {
+        mpris.update(services::mpris::MprisSnapshot::default());
+        return;
+    };
+    let anime = state.selected_anime.as_ref();
+    let aid = state
+        .live_playback
+        .anime_id
+        .or_else(|| anime.map(|a| a.id))
+        .unwrap_or(0);
+    let ep = state
+        .selected_episode
+        .unwrap_or(state.live_playback.episode.max(1));
+    let total_eps = anime.and_then(|a| a.episodes).unwrap_or(0) as u32;
+    let can_go_next = total_eps == 0 || ep < total_eps;
+    let can_go_previous = ep > 1;
+    let artist = anime
+        .map(|a| a.display_title().to_string())
+        .unwrap_or_else(|| "Solus Anime".to_string());
+    let album = anime.and_then(|a| match (a.season.as_deref(), a.season_year) {
+        (Some(s), Some(y)) => Some(format!("{s} {y}")),
+        (None, Some(y)) => Some(format!("{y}")),
+        _ => Some("Solus Anime".to_string()),
+    });
+    let art_url = anime.and_then(|a| a.cover_url.clone());
+
+    let meta = services::mpris::MprisMetadata {
+        track_id: format!("{aid}_ep{ep}"),
+        title: now_playing.clone(),
+        artist,
+        album,
+        art_url,
+        duration_secs: state.live_playback.last_duration,
+        can_go_next,
+        can_go_previous,
+    };
+    let status = if state.mpris_paused {
+        services::mpris::MprisPlaybackStatus::Paused
+    } else {
+        services::mpris::MprisPlaybackStatus::Playing
+    };
+    mpris.update(services::mpris::MprisSnapshot {
+        status,
+        metadata: Some(meta),
+        position_secs: state.live_playback.last_time_pos,
+        volume: state.mpris_volume,
+        rate: 1.0,
+    });
+}
+
+fn update_proxy_top_bar_badge(state: &mut AppState, cfg: &config::Config) {
+    if !cfg.proxy.enabled {
+        state.proxy_active_badge = None;
+        return;
+    }
+    let proto = cfg.proxy.protocol_badge();
+    state.proxy_active_badge = Some(match &state.proxy_modal.health {
+        state::ProxyHealthStatus::Connected { latency_ms, .. } => {
+            format!("⇄ {proto} · {latency_ms}ms")
+        }
+        state::ProxyHealthStatus::Error(_) => format!("⇄ {proto} · ERR"),
+        state::ProxyHealthStatus::Idle => format!("⇄ {proto}"),
+    });
+}
+
+async fn sync_runtime_proxy_state(state: &mut AppState, cfg: &config::Config) {
+    services::proxy::set_active_runtime_proxies(&cfg.proxy);
+    update_proxy_top_bar_badge(state, cfg);
+
+    let need_socks_bridge = cfg.proxy.enabled
+        && cfg.proxy.scope.includes_mpv()
+        && cfg
+            .proxy
+            .parsed_mpv()
+            .is_some_and(|p| p.protocol.is_socks5());
+
+    if !need_socks_bridge {
+        state.socks_bridge = None;
+        state.proxy_modal.bridge_addr = None;
+        return;
+    }
+
+    let Some(upstream) = cfg.proxy.parsed_mpv() else {
+        state.socks_bridge = None;
+        state.proxy_modal.bridge_addr = None;
+        return;
+    };
+    let timeout = Duration::from_millis(cfg.proxy.connect_timeout_ms.clamp(2000, 15_000));
+    let up_uri = upstream.to_uri(true);
+    if let Some(ref existing) = state.socks_bridge {
+        if existing.matches(&up_uri, cfg.proxy.bridge_port, timeout) {
+            state.proxy_modal.bridge_addr = Some(existing.local_addr().to_string());
+            return;
+        }
+    }
+
+    state.socks_bridge = None;
+    state.proxy_modal.bridge_addr = None;
+    match services::proxy::SocksToHttpBridge::start(upstream, cfg.proxy.bridge_port, timeout).await
+    {
+        Ok(bridge) => {
+            state.proxy_modal.bridge_addr = Some(bridge.local_addr().to_string());
+            state.socks_bridge = Some(bridge);
+        }
+        Err(e) => {
+            services::diagnostics::log_warn("PROXY", &format!("SOCKS bridge failed: {e}"));
+        }
+    }
+}
+
+fn trigger_proxy_auto_detect(
+    state: &mut AppState,
+    cfg: &config::Config,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    if state.proxy_modal.is_detecting {
+        return;
+    }
+    state.proxy_modal.is_detecting = true;
+    let remote_dns = cfg.proxy.remote_dns;
+    let tx2 = tx.clone();
+    tokio::spawn(async move {
+        let found = services::proxy::auto_detect_best_proxy(remote_dns).await;
+        let _ = tx2.send(AppMessage::ProxyDetectDone(found)).await;
+    });
+}
+
+fn trigger_proxy_test(
+    state: &mut AppState,
+    cfg: &config::Config,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    if state.proxy_modal.is_testing {
+        return;
+    }
+    state.proxy_modal.is_testing = true;
+    let pcfg = cfg.proxy.clone();
+    let tx2 = tx.clone();
+    tokio::spawn(async move {
+        let res = services::proxy::test_proxy_connection(&pcfg).await;
+        let _ = tx2.send(AppMessage::ProxyTestDone(res)).await;
+    });
+}
+
+async fn handle_proxy_modal(
+    key: event::KeyEvent,
+    state: &mut AppState,
+    cfg: &mut config::Config,
+    tx: &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    if state.proxy_modal.editing {
+        match key.code {
+            KeyCode::Esc => {
+                state.proxy_modal.editing = false;
+                state.proxy_modal.edit_buf.clear();
+            }
+            KeyCode::Backspace => {
+                state.proxy_modal.edit_buf.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.proxy_modal.edit_buf.clear();
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                state.proxy_modal.edit_buf.push(c);
+            }
+            KeyCode::Enter => {
+                let val = state.proxy_modal.edit_buf.trim().to_string();
+                state.proxy_modal.editing = false;
+                state.proxy_modal.edit_buf.clear();
+                let mut err: Option<String> = None;
+                match state.proxy_modal.tab {
+                    state::ProxyModalTab::Quick => {
+                        if state.proxy_modal.quick_cursor == 2 {
+                            if let Err(e) = cfg.proxy.apply_raw_url(&val) {
+                                err = Some(e);
+                            }
+                        }
+                    }
+                    state::ProxyModalTab::Manual => match state.proxy_modal.manual_cursor {
+                        2 => {
+                            let proto = cfg.proxy.protocol();
+                            let port = cfg.proxy.port();
+                            if !val.is_empty() {
+                                cfg.proxy.set_structured(proto, &val, port);
+                            }
+                        }
+                        3 => match val.parse::<u16>() {
+                            Ok(p) if p > 0 => {
+                                let proto = cfg.proxy.protocol();
+                                let host = cfg.proxy.host();
+                                cfg.proxy.set_structured(proto, &host, p);
+                            }
+                            _ => err = Some("Port must be 1..65535".to_string()),
+                        },
+                        4 => cfg.proxy.username = val,
+                        5 => cfg.proxy.password = val,
+                        7 => {
+                            if val.is_empty() {
+                                cfg.proxy.mpv_url.clear();
+                            } else if let Err(e) = config::parse_proxy_url(&val, cfg.proxy.remote_dns) {
+                                err = Some(e);
+                            } else {
+                                cfg.proxy.mpv_url = val;
+                            }
+                        }
+                        9 => cfg.proxy.no_proxy = val,
+                        _ => {}
+                    },
+                }
+                if let Some(e) = err {
+                    state.show_toast(format!("Invalid proxy setting: {e}"), unix_now());
+                } else {
+                    let _ = cfg.save();
+                    state.proxy_modal.health = state::ProxyHealthStatus::Idle;
+                    sync_runtime_proxy_state(state, cfg).await;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            state.go_back();
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            state.proxy_modal.tab = match state.proxy_modal.tab {
+                state::ProxyModalTab::Quick => state::ProxyModalTab::Manual,
+                state::ProxyModalTab::Manual => state::ProxyModalTab::Quick,
+            };
+        }
+        KeyCode::Char('a') => trigger_proxy_auto_detect(state, cfg, tx),
+        KeyCode::Char('t') => trigger_proxy_test(state, cfg, tx),
+        KeyCode::Char('p') => {
+            let idx = state.proxy_modal.preset_idx % config::PROXY_PRESETS.len();
+            let preset = config::PROXY_PRESETS[idx];
+            state.proxy_modal.preset_idx = (idx + 1) % config::PROXY_PRESETS.len();
+            let _ = cfg.proxy.apply_raw_url(preset.url);
+            cfg.proxy.enabled = true;
+            let _ = cfg.save();
+            state.proxy_modal.health = state::ProxyHealthStatus::Idle;
+            sync_runtime_proxy_state(state, cfg).await;
+            state.show_toast(
+                format!("◈ Preset applied: {} ({})", preset.name, preset.url),
+                unix_now(),
+            );
+        }
+        KeyCode::Char('r') if state.proxy_modal.tab == state::ProxyModalTab::Manual => {
+            cfg.proxy = config::ProxyConfig::default();
+            let _ = cfg.save();
+            state.proxy_modal.health = state::ProxyHealthStatus::Idle;
+            sync_runtime_proxy_state(state, cfg).await;
+            state.show_toast("Proxy settings reset to Direct", unix_now());
+        }
+        KeyCode::Up | KeyCode::Char('k') => match state.proxy_modal.tab {
+            state::ProxyModalTab::Quick => {
+                state.proxy_modal.quick_cursor = state.proxy_modal.quick_cursor.saturating_sub(1);
+            }
+            state::ProxyModalTab::Manual => {
+                state.proxy_modal.manual_cursor = state.proxy_modal.manual_cursor.saturating_sub(1);
+            }
+        },
+        KeyCode::Down | KeyCode::Char('j') => match state.proxy_modal.tab {
+            state::ProxyModalTab::Quick => {
+                state.proxy_modal.quick_cursor = (state.proxy_modal.quick_cursor + 1).min(3);
+            }
+            state::ProxyModalTab::Manual => {
+                state.proxy_modal.manual_cursor = (state.proxy_modal.manual_cursor + 1).min(10);
+            }
+        },
+        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
+            let allow_text_edit = matches!(key.code, KeyCode::Enter);
+            match state.proxy_modal.tab {
+                state::ProxyModalTab::Quick => match state.proxy_modal.quick_cursor {
+                    0 => {
+                        cfg.proxy.enabled = !cfg.proxy.enabled;
+                        let _ = cfg.save();
+                        sync_runtime_proxy_state(state, cfg).await;
+                    }
+                    1 => {
+                        cfg.proxy.scope = cfg.proxy.scope.next();
+                        let _ = cfg.save();
+                        sync_runtime_proxy_state(state, cfg).await;
+                    }
+                    2 if allow_text_edit => {
+                        state.proxy_modal.editing = true;
+                        state.proxy_modal.edit_buf = cfg.proxy.redacted_display_url();
+                    }
+                    3 => {
+                        cfg.proxy.remote_dns = !cfg.proxy.remote_dns;
+                        if let Some(p) = cfg.proxy.parsed_primary() {
+                            cfg.proxy.set_structured(p.protocol, &p.host, p.port);
+                        }
+                        let _ = cfg.save();
+                        sync_runtime_proxy_state(state, cfg).await;
+                    }
+                    _ => {}
+                },
+                state::ProxyModalTab::Manual => match state.proxy_modal.manual_cursor {
+                    0 => {
+                        cfg.proxy.enabled = !cfg.proxy.enabled;
+                        let _ = cfg.save();
+                        sync_runtime_proxy_state(state, cfg).await;
+                    }
+                    1 => {
+                        let next_proto = cfg.proxy.protocol().next();
+                        let host = cfg.proxy.host();
+                        let port = cfg.proxy.port();
+                        cfg.proxy.set_structured(next_proto, &host, port);
+                        let _ = cfg.save();
+                        sync_runtime_proxy_state(state, cfg).await;
+                    }
+                    2 if allow_text_edit => {
+                        state.proxy_modal.editing = true;
+                        state.proxy_modal.edit_buf = cfg.proxy.host();
+                    }
+                    3 if allow_text_edit => {
+                        state.proxy_modal.editing = true;
+                        state.proxy_modal.edit_buf = cfg.proxy.port().to_string();
+                    }
+                    4 if allow_text_edit => {
+                        state.proxy_modal.editing = true;
+                        state.proxy_modal.edit_buf = cfg.proxy.username.clone();
+                    }
+                    5 if allow_text_edit => {
+                        state.proxy_modal.editing = true;
+                        state.proxy_modal.edit_buf.clear();
+                    }
+                    6 => {
+                        cfg.proxy.scope = cfg.proxy.scope.next();
+                        let _ = cfg.save();
+                        sync_runtime_proxy_state(state, cfg).await;
+                    }
+                    7 if allow_text_edit => {
+                        state.proxy_modal.editing = true;
+                        state.proxy_modal.edit_buf = cfg.proxy.mpv_url.clone();
+                    }
+                    8 => {
+                        cfg.proxy.ytdlp_route = cfg.proxy.ytdlp_route.next();
+                        let _ = cfg.save();
+                        sync_runtime_proxy_state(state, cfg).await;
+                    }
+                    9 if allow_text_edit => {
+                        state.proxy_modal.editing = true;
+                        state.proxy_modal.edit_buf = cfg.proxy.no_proxy.clone();
+                    }
+                    10 => {
+                        cfg.proxy.follow_system_env = !cfg.proxy.follow_system_env;
+                        let _ = cfg.save();
+                        sync_runtime_proxy_state(state, cfg).await;
+                    }
+                    _ => {}
+                },
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3767,6 +4659,10 @@ async fn handle_update_modal(
             state.update_modal_scroll = state.update_modal_scroll.saturating_add(2);
             return;
         }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            state.open_settings();
+            return;
+        }
         KeyCode::Up | KeyCode::Char('k') => {
             state.update_modal_scroll = state.update_modal_scroll.saturating_sub(2);
             return;
@@ -3791,7 +4687,7 @@ async fn handle_update_modal(
         state::UpdateModalPhase::Available { info } => {
             match key.code {
                 KeyCode::Enter | KeyCode::Char('u') | KeyCode::Char('U') | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    if !info.is_homebrew && !state.is_updating {
+                    if !info.is_externally_managed() && !state.is_updating && !services::updater::is_update_in_progress() {
                         state.is_updating = true;
                         services::updater::record_pending_post_update_welcome(info);
                         state.update_modal_phase = Some(state::UpdateModalPhase::Downloading {
@@ -3799,15 +4695,21 @@ async fn handle_update_modal(
                             progress_pct: 0.0,
                             speed: "Connecting...".to_string(),
                         });
-                        let client = reqwest::Client::new();
+                        let client = services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+                            .build()
+                            .unwrap_or_else(|_| reqwest::Client::new());
                         let dl_url = info.download_url.clone();
                         let target_ver = info.latest_version.clone();
+                        let asset_name = info.asset_name.clone();
+                        let sums_url = info.sha256sums_url.clone();
                         let tx_dl = tx.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = services::updater::download_and_install_update(
+                            if let Err(e) = services::updater::download_and_install_update_verified(
                                 &client,
                                 &dl_url,
                                 &target_ver,
+                                &asset_name,
+                                sums_url.as_deref(),
                                 tx_dl.clone(),
                             )
                             .await
@@ -3818,18 +4720,24 @@ async fn handle_update_modal(
                     }
                 }
                 KeyCode::Char('b') | KeyCode::Char('B') => {
-                    if !info.is_homebrew && !state.is_updating {
+                    if !info.is_externally_managed() && !state.is_updating && !services::updater::is_update_in_progress() {
                         state.is_updating = true;
                         services::updater::record_pending_post_update_welcome(info);
-                        let client = reqwest::Client::new();
+                        let client = services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+                            .build()
+                            .unwrap_or_else(|_| reqwest::Client::new());
                         let dl_url = info.download_url.clone();
                         let target_ver = info.latest_version.clone();
+                        let asset_name = info.asset_name.clone();
+                        let sums_url = info.sha256sums_url.clone();
                         let tx_dl = tx.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = services::updater::download_and_install_update(
+                            if let Err(e) = services::updater::download_and_install_update_verified(
                                 &client,
                                 &dl_url,
                                 &target_ver,
+                                &asset_name,
+                                sums_url.as_deref(),
                                 tx_dl.clone(),
                             )
                             .await
@@ -4704,7 +5612,18 @@ async fn handle_mouse(
                     true
                 }
                 Screen::Help => {
-                    state.help_scroll = state.help_scroll.saturating_add(2);
+                    state.help_scroll = state.help_scroll.saturating_add(2).min(state.help_max_scroll);
+                    true
+                }
+                Screen::ProxyModal if !state.proxy_modal.editing => {
+                    match state.proxy_modal.tab {
+                        state::ProxyModalTab::Quick => {
+                            state.proxy_modal.quick_cursor = (state.proxy_modal.quick_cursor + 1).min(3);
+                        }
+                        state::ProxyModalTab::Manual => {
+                            state.proxy_modal.manual_cursor = (state.proxy_modal.manual_cursor + 1).min(10);
+                        }
+                    }
                     true
                 }
                 Screen::UpdateModal => {
@@ -4796,6 +5715,17 @@ async fn handle_mouse(
                     state.help_scroll = state.help_scroll.saturating_sub(2);
                     true
                 }
+                Screen::ProxyModal if !state.proxy_modal.editing => {
+                    match state.proxy_modal.tab {
+                        state::ProxyModalTab::Quick => {
+                            state.proxy_modal.quick_cursor = state.proxy_modal.quick_cursor.saturating_sub(1);
+                        }
+                        state::ProxyModalTab::Manual => {
+                            state.proxy_modal.manual_cursor = state.proxy_modal.manual_cursor.saturating_sub(1);
+                        }
+                    }
+                    true
+                }
                 Screen::UpdateModal => {
                     state.update_modal_scroll = state.update_modal_scroll.saturating_sub(2);
                     true
@@ -4832,6 +5762,9 @@ async fn handle_mouse(
                                 }
                                 state::HomeTopHit::Settings => {
                                     state.open_settings();
+                                }
+                                state::HomeTopHit::Proxy => {
+                                    state.open_proxy_modal();
                                 }
                                 state::HomeTopHit::Notes => {
                                     state.open_post_update_welcome(
@@ -5145,6 +6078,9 @@ async fn handle_mouse(
                                     open_detail_from_anime(state, rel, pool, tx).await;
                                 }
                             }
+                            state::DetailHit::SettingsBtn => {
+                                state.open_settings();
+                            }
                             state::DetailHit::NotesBtn => {
                                 state.open_post_update_welcome(
                                     services::updater::current_display_version_label(),
@@ -5451,6 +6387,16 @@ async fn handle_mouse(
                         execute_help_hit(hit, state, home_data, pool, cfg, tx).await;
                         return true;
                     }
+                    let modal_rect = state::modal_rect_for(
+                        term_area,
+                        &Screen::Help,
+                        state.modal_proportion,
+                        state.is_sprout_mode(),
+                    );
+                    if !modal_rect.contains(pos) {
+                        state.go_back();
+                        return true;
+                    }
                     false
                 }
                 Screen::UpdateModal => {
@@ -5514,6 +6460,53 @@ async fn handle_mouse(
                         return true;
                     }
                     false
+                }
+                Screen::ProxyModal => {
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    let rect = ui::proxy::modal_rect(term_area);
+                    if !rect.contains(pos) {
+                        state.proxy_modal.editing = false;
+                        state.go_back();
+                        return true;
+                    }
+                    if let Some((_, hit)) = state
+                        .proxy_modal
+                        .hitboxes
+                        .iter()
+                        .find(|(r, _)| r.contains(pos))
+                        .cloned()
+                    {
+                        match hit {
+                            state::ProxyHit::Tab(t) => {
+                                state.proxy_modal.editing = false;
+                                state.proxy_modal.tab = t;
+                            }
+                            state::ProxyHit::AutoDetect => {
+                                trigger_proxy_auto_detect(state, cfg, tx);
+                            }
+                            state::ProxyHit::QuickRow(idx) => {
+                                state.proxy_modal.quick_cursor = idx;
+                                handle_proxy_modal(
+                                    event::KeyEvent::from(KeyCode::Enter),
+                                    state,
+                                    cfg,
+                                    tx,
+                                )
+                                .await;
+                            }
+                            state::ProxyHit::ManualRow(idx) => {
+                                state.proxy_modal.manual_cursor = idx;
+                                handle_proxy_modal(
+                                    event::KeyEvent::from(KeyCode::Enter),
+                                    state,
+                                    cfg,
+                                    tx,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    return true;
                 }
                 Screen::CastModal
                 | Screen::RemoteModal
@@ -5733,7 +6726,7 @@ async fn handle_home(
             open_and_fetch_calendar(state, pool, tx).await;
         }
         KeyCode::Char('?') => state.open_help(),
-        KeyCode::Char('s') => state.open_settings(),
+        KeyCode::Char('s') | KeyCode::Char('S') => state.open_settings(),
         KeyCode::Char('a') | KeyCode::Char('A') => {
             trigger_analytics_fetch(state, pool.clone(), tx.clone());
         }
@@ -5756,7 +6749,9 @@ async fn handle_home(
                 state.show_toast("Checking GitHub for updates...", unix_now());
                 let tx_check = tx.clone();
                 tokio::spawn(async move {
-                    let client = reqwest::Client::new();
+                    let client = services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
                     let current_ver = env!("CARGO_PKG_VERSION");
                     let res = services::updater::check_for_updates(&client, current_ver).await.unwrap_or(None);
                     let _ = tx_check.send(AppMessage::UpdateCheckResult(res)).await;
@@ -6012,7 +7007,10 @@ fn trigger_mal_id_fetch(
     tx: tokio::sync::mpsc::Sender<AppMessage>,
 ) {
     tokio::spawn(async move {
-        let client = reqwest::Client::new();
+        let client = services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         if let Some(mal_id) = api::anilist::resolve_mal_id(&client, anime_id).await {
             let _ = tx.send(AppMessage::AnimeMalIdReady(anime_id, mal_id)).await;
         }
@@ -6226,17 +7224,31 @@ fn trigger_stream_detection(
 }
 
 /// Ensure the Home banner cover follows the currently highlighted anime.
-/// Shared HTTP/2 connection-pooled client for concurrent cover downloads.
-fn cover_http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+/// Shared HTTP/2 connection-pooled client for concurrent cover downloads,
+/// automatically rebuilt whenever the active runtime proxy generation changes.
+fn cover_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<std::sync::RwLock<(u64, reqwest::Client)>> =
+        std::sync::OnceLock::new();
+    let build = || {
+        services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
             .pool_max_idle_per_host(12)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    };
+    let gen = services::proxy::proxy_generation();
+    let lock = CLIENT.get_or_init(|| std::sync::RwLock::new((gen, build())));
+    if let Ok(guard) = lock.read() {
+        if guard.0 == gen {
+            return guard.1.clone();
+        }
+    }
+    let fresh = build();
+    if let Ok(mut guard) = lock.write() {
+        *guard = (gen, fresh.clone());
+    }
+    fresh
 }
 
 static ACTIVE_NETWORK_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -6839,21 +7851,30 @@ fn spawn_update_check(
             return;
         }
 
-        let client = reqwest::Client::new();
+        let client = services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let current_ver = env!("CARGO_PKG_VERSION");
         if let Ok(update_opt) = services::updater::check_for_updates(&client, current_ver).await {
             let _ = db::sync::mark_synced(&pool_update, "update_check", now).await;
             if let Some(ref info) = update_opt {
-                if auto_install && !info.is_homebrew {
+                if auto_install
+                    && !info.is_externally_managed()
+                    && !services::updater::is_update_in_progress()
+                {
                     services::updater::record_pending_post_update_welcome(info);
                     let download_url = info.download_url.clone();
                     let target_ver = info.latest_version.clone();
+                    let asset_name = info.asset_name.clone();
+                    let sums_url = info.sha256sums_url.clone();
                     let tx_dl = tx_update.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = services::updater::download_and_install_update(
+                        if let Err(e) = services::updater::download_and_install_update_verified(
                             &client,
                             &download_url,
                             &target_ver,
+                            &asset_name,
+                            sums_url.as_deref(),
                             tx_dl.clone(),
                         )
                         .await
@@ -7017,7 +8038,7 @@ async fn handle_detail(
         }
         KeyCode::Char('/')                => state.open_search(),
         KeyCode::Char('?')               => state.open_help(),
-        KeyCode::Char('s')               => state.open_settings(),
+        KeyCode::Char('s') | KeyCode::Char('S') => state.open_settings(),
         KeyCode::Char('t') | KeyCode::Char('T') => cycle_active_theme(state, pool, cfg),
         KeyCode::Char('m') | KeyCode::Char('M') => {
             state.overlay_base = Screen::Detail;
@@ -7203,7 +8224,9 @@ async fn handle_detail(
                 state.show_toast("Checking GitHub for updates...", unix_now());
                 let tx_check = tx.clone();
                 tokio::spawn(async move {
-                    let client = reqwest::Client::new();
+                    let client = services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
                     let current_ver = env!("CARGO_PKG_VERSION");
                     let res = services::updater::check_for_updates(&client, current_ver).await.unwrap_or(None);
                     let _ = tx_check.send(AppMessage::UpdateCheckResult(res)).await;
@@ -7904,6 +8927,12 @@ async fn play_offline_library_entry(
         audio_urls: Vec::new(),
         has_demuxed_audio: false,
         embedded_sub: api::subtitles::EmbeddedSubtitleKind::default(),
+        gpu_backend: cfg.gpu_backend,
+        wayland_compat_tier: state.wayland_compat_tier,
+        suppress_external_mpv_scripts: cfg.mpris_enabled
+            && api::player::detect_external_mpv_mpris(),
+        proxy_url: None,
+        available_qualities: Vec::new(),
     };
     start_playback(state, opts, title, entry.episode, tx, pool, cfg).await;
 }
@@ -8895,6 +9924,9 @@ async fn handle_playback_options(
         KeyCode::Char('f') | KeyCode::Char('F') => {
             toggle_auto_fullscreen_action(state, cfg);
         }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            state.open_settings();
+        }
         KeyCode::Char('i') => {
             toggle_info_hud_action(state, false);
         }
@@ -9114,6 +10146,16 @@ async fn handle_playback_options(
                             referer: chosen_prov.and_then(|p| p.referer),
                             audio_urls,
                             has_demuxed_audio,
+                            gpu_backend: cfg.gpu_backend,
+                            wayland_compat_tier: state.wayland_compat_tier,
+                            suppress_external_mpv_scripts: cfg.mpris_enabled
+                                && api::player::detect_external_mpv_mpris(),
+                            proxy_url: None,
+                            available_qualities: state
+                                .stream_ladder_cache
+                                .get(&(anime.id, ep, is_dub))
+                                .map(|l| l.video_variants.iter().map(|v| v.height).collect())
+                                .unwrap_or_default(),
                         };
                         wrap_opts_with_hls_proxy_if_needed(state, cfg, &mut opts, needs_proxy).await;
                         start_playback(state, opts, title, ep, tx, pool, cfg).await;
@@ -9513,6 +10555,25 @@ async fn apply_settings_dropdown_choice(
             let _ = cfg.save();
             state.show_toast(format!("◈ Cover & Thumbnail Style: {}", next.label()), unix_now());
         }
+        TerminalGraphics => {
+            let next = config::TerminalGraphicsMode::from_idx(opt_idx);
+            cfg.terminal_graphics = next;
+            let _ = cfg.save();
+            if let Some(ref mut picker) = state.picker {
+                ui::components::cover::apply_terminal_graphics_mode(picker, next);
+            }
+            state.cover_cache.clear();
+            state.invalidate_detail_image_protocols();
+            state.needs_terminal_clear = true;
+            state.show_toast(format!("◈ Terminal Graphics: {}", next.label()), unix_now());
+        }
+        GpuBackend => {
+            let next = config::GpuBackendPreference::from_idx(opt_idx);
+            cfg.gpu_backend = next;
+            state.wayland_compat_tier = services::platform::WaylandCompatTier::Standard;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Video Backend (GPU API): {}", next.label()), unix_now());
+        }
         DownloadFragments => {
             let frags = match opt_idx {
                 0 => 4,
@@ -9677,10 +10738,7 @@ async fn apply_settings_dropdown_choice(
                 1 => config::Anime4KMode::Balanced,
                 _ => config::Anime4KMode::Ultra,
             };
-            cfg.anime4k_mode = next;
-            state.anime4k_mode = next;
-            let _ = cfg.save();
-            state.show_toast(format!("◈ Anime4K: {}", next.as_str()), unix_now());
+            apply_live_upscaling_mode(state, cfg, next);
         }
         RemoteTheme => {
             if let Some(theme_meta) = services::remote::REMOTE_THEMES.get(opt_idx) {
@@ -10100,10 +11158,7 @@ async fn execute_hub_action(
             ];
             let cur = modes.iter().position(|m| m == &cfg.anime4k_mode).unwrap_or(0) as i32;
             let next = (cur + delta).rem_euclid(modes.len() as i32) as usize;
-            cfg.anime4k_mode = modes[next];
-            state.anime4k_mode = modes[next];
-            let _ = cfg.save();
-            state.show_toast(format!("❖ Anime4K: {}", modes[next].as_str()), unix_now());
+            apply_live_upscaling_mode(state, cfg, modes[next]);
         }
         AutoFullscreen => {
             toggle_auto_fullscreen_action(state, cfg);
@@ -10150,7 +11205,9 @@ async fn execute_hub_action(
                 state.show_toast("Checking GitHub for updates...", unix_now());
                 let tx_check = tx.clone();
                 tokio::spawn(async move {
-                    let client = reqwest::Client::new();
+                    let client = services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
                     let current_ver = env!("CARGO_PKG_VERSION");
                     let res = services::updater::check_for_updates(&client, current_ver).await.unwrap_or(None);
                     let _ = tx_check.send(AppMessage::UpdateCheckResult(res)).await;
@@ -10203,6 +11260,72 @@ async fn execute_hub_action(
         HealthDoctor => {
             refresh_dependency_status(state);
             state.open_setup();
+        }
+        TerminalGraphics => {
+            cfg.terminal_graphics = cfg.terminal_graphics.cycle(delta >= 0);
+            let _ = cfg.save();
+            if let Some(ref mut picker) = state.picker {
+                ui::components::cover::apply_terminal_graphics_mode(picker, cfg.terminal_graphics);
+            }
+            state.cover_cache.clear();
+            state.invalidate_detail_image_protocols();
+            state.needs_terminal_clear = true;
+            state.show_toast(
+                format!("◈ Terminal Graphics: {}", cfg.terminal_graphics.label()),
+                unix_now(),
+            );
+        }
+        ProxyTunnel => {
+            state.open_proxy_modal();
+        }
+        GpuBackend => {
+            cfg.gpu_backend = cfg.gpu_backend.cycle(delta >= 0);
+            state.wayland_compat_tier = services::platform::WaylandCompatTier::Standard;
+            let _ = cfg.save();
+            state.show_toast(
+                format!("◈ Video Backend (GPU API): {}", cfg.gpu_backend.label()),
+                unix_now(),
+            );
+        }
+        MprisControls => {
+            cfg.mpris_enabled = !cfg.mpris_enabled;
+            let _ = cfg.save();
+            if cfg.mpris_enabled {
+                if state.mpris.is_none() {
+                    state.mpris = services::mpris::MprisHandle::start(tx.clone()).await;
+                }
+                push_mpris_snapshot(state);
+                state.show_toast("◈ OS Media Controls (Linux MPRIS): ON", unix_now());
+            } else {
+                if let Some(handle) = state.mpris.take() {
+                    handle.shutdown().await;
+                }
+                state.show_toast("◈ OS Media Controls (Linux MPRIS): OFF", unix_now());
+            }
+        }
+        ReportBug => {
+            match services::diagnostics::export_bug_report(cfg, true) {
+                Ok(exp) => {
+                    let clip_note = if exp.copied_to_clipboard {
+                        " · copied summary"
+                    } else {
+                        ""
+                    };
+                    state.show_toast(
+                        format!(
+                            "◈ Bug report saved to ~/Solus/Bug Reports/{}{clip_note}",
+                            exp.report_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("report.md")
+                        ),
+                        unix_now(),
+                    );
+                }
+                Err(e) => {
+                    state.show_toast(format!("Failed to export bug report: {e}"), unix_now());
+                }
+            }
         }
         OpenCalendar => {
             open_and_fetch_calendar(state, pool, tx).await;
@@ -10274,6 +11397,10 @@ async fn execute_help_hit(
             state.go_back();
             state.open_settings();
         }
+        OpenProxy => {
+            state.go_back();
+            state.open_proxy_modal();
+        }
         OpenUpdates => {
             state.go_back();
             let ver_label = services::updater::current_display_version_label();
@@ -10300,6 +11427,13 @@ async fn handle_help(
 ) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter => state.go_back(),
+        KeyCode::Char(c @ '1'..='6') => {
+            let idx = (c as usize) - ('1' as usize);
+            if let Some(&cat) = state::HelpCategory::ALL.get(idx) {
+                state.help_category = cat;
+                state.help_scroll = 0;
+            }
+        }
         KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
             let cats = state::HelpCategory::ALL;
             let cur = cats.iter().position(|&c| c == state.help_category).unwrap_or(0);
@@ -10313,10 +11447,22 @@ async fn handle_help(
             state.help_scroll = 0;
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            state.help_scroll = state.help_scroll.saturating_add(2);
+            state.help_scroll = state.help_scroll.saturating_add(2).min(state.help_max_scroll);
         }
         KeyCode::Up | KeyCode::Char('k') => {
             state.help_scroll = state.help_scroll.saturating_sub(2);
+        }
+        KeyCode::PageDown | KeyCode::Char(' ') => {
+            state.help_scroll = state.help_scroll.saturating_add(8).min(state.help_max_scroll);
+        }
+        KeyCode::PageUp => {
+            state.help_scroll = state.help_scroll.saturating_sub(8);
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            state.help_scroll = 0;
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            state.help_scroll = state.help_max_scroll;
         }
         // Quick-Launch keys directly from inside Help!
         KeyCode::Char('/') => execute_help_hit(state::HelpHit::OpenSearch, state, home_data, pool, cfg, tx).await,
@@ -10327,7 +11473,8 @@ async fn handle_help(
         KeyCode::Char('L') => execute_help_hit(state::HelpHit::OpenLogin, state, home_data, pool, cfg, tx).await,
         KeyCode::Char('m') => execute_help_hit(state::HelpHit::OpenRemote, state, home_data, pool, cfg, tx).await,
         KeyCode::Char('P') => execute_help_hit(state::HelpHit::OpenProfile, state, home_data, pool, cfg, tx).await,
-        KeyCode::Char('s') => execute_help_hit(state::HelpHit::OpenSettings, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('s') | KeyCode::Char('S') => execute_help_hit(state::HelpHit::OpenSettings, state, home_data, pool, cfg, tx).await,
+        KeyCode::Char('p') => execute_help_hit(state::HelpHit::OpenProxy, state, home_data, pool, cfg, tx).await,
         KeyCode::Char('u') | KeyCode::Char('U') => execute_help_hit(state::HelpHit::OpenUpdates, state, home_data, pool, cfg, tx).await,
         KeyCode::Char('t') | KeyCode::Char('T') => execute_help_hit(state::HelpHit::CycleTheme, state, home_data, pool, cfg, tx).await,
         KeyCode::Char('M') => execute_help_hit(state::HelpHit::ToggleUiMode, state, home_data, pool, cfg, tx).await,
@@ -10380,7 +11527,7 @@ fn handle_setup(
             let _ = cfg.save();
             state.show_toast(format!("Anime4K: {}", state.anime4k_mode.as_str()), unix_now());
         }
-        KeyCode::Char('s') => state.open_settings(),
+        KeyCode::Char('s') | KeyCode::Char('S') => state.open_settings(),
         _ => {}
     }
 }
@@ -12496,9 +13643,19 @@ async fn play_queue_item(
             audio_urls: Vec::new(),
             has_demuxed_audio: false,
             embedded_sub: Default::default(),
+            gpu_backend: cfg.gpu_backend,
+            wayland_compat_tier: state.wayland_compat_tier,
+            suppress_external_mpv_scripts: cfg.mpris_enabled
+                && api::player::detect_external_mpv_mpris(),
+            proxy_url: None,
+            available_qualities: Vec::new(),
         });
 
     opts.ipc_socket = None;
+    opts.gpu_backend = cfg.gpu_backend;
+    opts.wayland_compat_tier = state.wayland_compat_tier;
+    opts.suppress_external_mpv_scripts =
+        cfg.mpris_enabled && api::player::detect_external_mpv_mpris();
     opts.loading_image = None;
     opts.loading_art_dir = None;
     opts.loading_variant_idx = 0;
@@ -13412,6 +14569,9 @@ async fn handle_remote_modal(
             let _ = std::process::Command::new("cmd").args(["/C", "start", &url]).spawn();
             state.show_toast(format!("Opened {}", url), unix_now());
         }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            state.open_settings();
+        }
         KeyCode::Char(' ') => {
             #[cfg(unix)]
             services::remote::send_mpv_command("/tmp/solus-mpv.sock", &["cycle", "pause"]).await;
@@ -13844,6 +15004,9 @@ async fn handle_calendar(
                 }
             }
         }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            state.open_settings();
+        }
         KeyCode::Char('+') => {
             if let Some(entry) = focused_calendar_entry(state) {
                 let anime = entry.anime().clone();
@@ -13896,6 +15059,9 @@ async fn handle_playback(
         }
         KeyCode::Char('P') => {
             cycle_pip_corner_action(state, cfg, tx);
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            state.open_settings();
         }
         KeyCode::Char('i') => {
             toggle_info_hud_action(state, false);
@@ -14645,6 +15811,13 @@ async fn wrap_opts_with_hls_proxy_if_needed(
         config::NetworkMode::CongestedWifi => 4,
         config::NetworkMode::UltraSaver => 2,
     };
+    if state
+        .hls_proxy
+        .as_ref()
+        .is_some_and(|srv| srv.proxy_gen != services::proxy::proxy_generation())
+    {
+        state.hls_proxy = None;
+    }
     if state.hls_proxy.is_none() {
         if let Ok(srv) =
             services::hls_proxy::HlsProxyServer::start_with_lookahead(cfg.force_ipv4, lookahead)
@@ -14901,13 +16074,27 @@ fn resolve_clean_ref_sync_source(
 
 async fn start_playback(
     state:   &mut AppState,
-    opts:    api::player::PlayOptions,
+    mut opts: api::player::PlayOptions,
     title:   String,
     episode: u32,
     tx:      &tokio::sync::mpsc::Sender<AppMessage>,
     pool:    &sqlx::SqlitePool,
     cfg:     &config::Config,
 ) {
+    // Wire active SOCKS5 bridge / HTTP proxy for direct non-loopback streams
+    opts.gpu_backend = cfg.gpu_backend;
+    opts.wayland_compat_tier = state.wayland_compat_tier;
+    opts.suppress_external_mpv_scripts =
+        cfg.mpris_enabled && api::player::detect_external_mpv_mpris();
+    if opts.proxy_url.is_none() && cfg.proxy.enabled && cfg.proxy.scope.includes_mpv() {
+        if let Some(ref bridge) = state.socks_bridge {
+            opts.proxy_url = Some(bridge.mpv_http_proxy_url());
+        } else if let Some(http_proxy) = services::proxy::resolve_mpv_proxy_with_env(&cfg.proxy) {
+            if http_proxy.starts_with("http://") || http_proxy.starts_with("https://") {
+                opts.proxy_url = Some(http_proxy);
+            }
+        }
+    }
     // Instantly shut down any previous player (incl. detached IINA) and drop its stale IPC stream
     services::remote::quit_active_player().await;
     state.stop_player();
@@ -14918,7 +16105,14 @@ async fn start_playback(
     state.now_playing = Some(format!("{} — Episode {}", title, episode));
     state.last_played = state.now_playing.clone();
     state.last_played_anime_id = state.selected_anime.as_ref().map(|anime| anime.id);
-    state.screen      = Screen::Detail;
+    state.mpris_paused = false;
+    push_mpris_snapshot(state);
+    if matches!(
+        state.screen,
+        Screen::PlaybackQuery | Screen::PlaybackOptions | Screen::Playback
+    ) {
+        state.screen = Screen::Detail;
+    }
     state.pending_playback_query = None;
     state.invalidate_detail_image_protocols();
 
@@ -14943,8 +16137,20 @@ async fn start_playback(
     opts.hwdec_mode = cfg.hwdec_mode;
     opts.is_sprout = state.is_sprout_mode();
     opts.video_display_mode = cfg.video_display_mode;
-    state.last_play_options = Some(opts.clone());
     let anime_id = state.selected_anime.as_ref().map(|a| a.id).unwrap_or(0);
+    let merged_qualities = collect_available_qualities(state, anime_id, episode, opts.dub);
+    if !merged_qualities.is_empty() {
+        let mut qs = opts.available_qualities.clone();
+        for h in merged_qualities {
+            if !qs.contains(&h) {
+                qs.push(h);
+            }
+        }
+        qs.sort_unstable_by(|a, b| b.cmp(a));
+        qs.dedup();
+        opts.available_qualities = qs;
+    }
+    state.last_play_options = Some(opts.clone());
     let season_year = state.selected_anime.as_ref().and_then(|a| a.season_year);
     let mal_for_queue = state
         .anime_mal_ids
@@ -15574,6 +16780,7 @@ async fn start_playback(
     let launch_started = tokio::time::Instant::now();
 
     if let Some(out) = stdout {
+        services::diagnostics::reset_mpv_session_log();
         let tx2 = tx.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(out).lines();
@@ -15964,7 +17171,10 @@ fn trigger_episode_metadata_fetch(
     tx: tokio::sync::mpsc::Sender<AppMessage>,
 ) {
     tokio::spawn(async move {
-        let client = reqwest::Client::new();
+        let client = services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let mut map: std::collections::HashMap<u32, state::EpisodeMediaMetadata> =
             std::collections::HashMap::new();
 

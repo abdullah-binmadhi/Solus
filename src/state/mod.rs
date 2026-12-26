@@ -51,6 +51,50 @@ pub enum Screen {
     ProfileModal,
     /// Watch Session Queue & Profile-Scoped Saved Playlists Hub (`[Q]` / `[Ctrl+Q]`)
     QueueModal,
+    /// Built-in SOCKS5 / HTTP Proxy & Tunnel configuration modal
+    ProxyModal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyModalTab {
+    #[default]
+    Quick,
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProxyHealthStatus {
+    #[default]
+    Idle,
+    Connected {
+        latency_ms: u64,
+        detail: String,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyHit {
+    Tab(ProxyModalTab),
+    AutoDetect,
+    QuickRow(usize),
+    ManualRow(usize),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProxyModalState {
+    pub tab: ProxyModalTab,
+    pub quick_cursor: usize,
+    pub manual_cursor: usize,
+    pub editing: bool,
+    pub edit_buf: String,
+    pub is_detecting: bool,
+    pub is_testing: bool,
+    pub health: ProxyHealthStatus,
+    pub last_detected_source: Option<String>,
+    pub bridge_addr: Option<String>,
+    pub preset_idx: usize,
+    pub hitboxes: Vec<(Rect, ProxyHit)>,
 }
 
 /// Active inline text input mode inside the Profile Switcher modal (`[P]`).
@@ -368,6 +412,7 @@ pub enum DetailHit {
     ToggleEpisodeView,
     Episode(u32),
     Related(usize),
+    SettingsBtn,
     NotesBtn,
     HelpBtn,
     Back,
@@ -412,11 +457,11 @@ impl HelpCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Browsing => "Browsing",
-            Self::Detail => "Detail & Eps",
-            Self::Playback => "Playback",
-            Self::QueueDownloads => "Queue & DL",
-            Self::TrackersTools => "Trackers & Tools",
+            Self::Browsing => "Home",
+            Self::Detail => "Episodes",
+            Self::Playback => "Player",
+            Self::QueueDownloads => "Queue",
+            Self::TrackersTools => "Tools",
         }
     }
 }
@@ -448,6 +493,7 @@ pub enum HomeTopHit {
     Login,
     Theme,
     ToggleMode,
+    Proxy,
 }
 
 /// Clickable action pills inside the Savage Command Deck spotlight bar.
@@ -473,6 +519,7 @@ pub enum HelpHit {
     OpenRemote,
     OpenProfile,
     OpenSettings,
+    OpenProxy,
     OpenUpdates,
     CycleTheme,
     ToggleUiMode,
@@ -1605,6 +1652,21 @@ pub struct AppState {
     pub playback_gen: u64,
 
     pub last_play_options: Option<crate::api::player::PlayOptions>,
+    /// Session-scoped Wayland/Hyprland graduated recovery tier
+    pub wayland_compat_tier: crate::services::platform::WaylandCompatTier,
+    /// Built-in Proxy & Tunnel modal UI state
+    pub proxy_modal: ProxyModalState,
+    /// Active in-process HTTP CONNECT -> SOCKS5 local bridge for direct mpv playback
+    pub socks_bridge: Option<crate::services::proxy::SocksToHttpBridge>,
+    /// Live top-bar badge label when Proxy & Tunnel is enabled (e.g. "⇄ SOCKS5 · 48ms")
+    pub proxy_active_badge: Option<String>,
+    /// Native Linux MPRIS2 D-Bus media player handle
+    pub mpris: Option<crate::services::mpris::MprisHandle>,
+    /// Last known playback pause & volume state for MPRIS synchronization
+    pub mpris_paused: bool,
+    pub mpris_volume: f64,
+    /// Set when a silent auto-update finished while watching/downloading; triggers relaunch once idle
+    pub pending_idle_relaunch: bool,
 
     /// Release Calendar (`[c]`) state
     pub calendar_week_offset: i32,
@@ -2069,6 +2131,14 @@ impl AppState {
             update_modal_phase: None,
             playback_gen: 0,
             last_play_options: None,
+            wayland_compat_tier: crate::services::platform::WaylandCompatTier::Standard,
+            proxy_modal: ProxyModalState::default(),
+            socks_bridge: None,
+            proxy_active_badge: None,
+            mpris: None,
+            mpris_paused: false,
+            mpris_volume: 1.0,
+            pending_idle_relaunch: false,
             calendar_week_offset: 0,
             calendar_day_idx: 0,
             calendar_cursor: 0,
@@ -2676,9 +2746,12 @@ impl AppState {
                     Screen::Home
                 }
             }
-            Screen::Search | Screen::Help | Screen::Settings | Screen::Setup | Screen::AniListLogin | Screen::TailoredWizard | Screen::TasteAnalytics | Screen::RemoteModal | Screen::CastModal | Screen::UpdateModal | Screen::Calendar | Screen::ProfileModal | Screen::QueueModal => {
+            Screen::Search | Screen::Help | Screen::Settings | Screen::Setup | Screen::AniListLogin | Screen::TailoredWizard | Screen::TasteAnalytics | Screen::RemoteModal | Screen::CastModal | Screen::UpdateModal | Screen::Calendar | Screen::ProfileModal | Screen::QueueModal | Screen::ProxyModal => {
                 if self.screen == Screen::QueueModal {
                     self.queue_save_mode = false;
+                }
+                if self.screen == Screen::ProxyModal {
+                    self.proxy_modal.editing = false;
                 }
                 if self.overlay_base == self.screen {
                     Screen::Home
@@ -2809,9 +2882,29 @@ impl AppState {
         self.screen         = Screen::Search;
     }
 
+    /// Returns true only when no playback, download, text entry, or interactive modal would be
+    /// interrupted by an automatic background update relaunch.
+    pub fn is_safe_for_auto_relaunch(&self) -> bool {
+        self.now_playing.is_none()
+            && self.active_download.is_none()
+            && !self.is_download_modal_open
+            && !self.mode_picker_open
+            && !self.exit_confirm_open
+            && !self.proxy_modal.editing
+            && !self.custom_sub_import.open
+            && self.sub_api_key_modal.is_none()
+            && self.settings_dropdown.is_none()
+            && self.context_menu.is_none()
+            && self.settings_query.is_empty()
+            && matches!(self.screen, Screen::Home | Screen::Detail)
+    }
+
     /// Open the help overlay.
     pub fn open_help(&mut self) {
         self.overlay_base = self.current_base_screen();
+        self.help_scroll = 0;
+        self.context_menu = None;
+        self.needs_terminal_clear = true;
         self.screen = Screen::Help;
     }
 
@@ -2822,6 +2915,10 @@ impl AppState {
         self.settings_scroll_offset = 0;
         self.settings_category = 0;
         self.settings_query.clear();
+        self.settings_dropdown = None;
+        self.sub_api_key_modal = None;
+        self.context_menu = None;
+        self.needs_terminal_clear = true;
         self.screen = Screen::Settings;
     }
 
@@ -3342,13 +3439,22 @@ impl AppState {
         self.is_loading = false;
     }
 
+    /// Open the built-in Proxy & Tunnel modal on top of the current base screen.
+    pub fn open_proxy_modal(&mut self) {
+        self.overlay_base = self.current_base_screen();
+        self.proxy_modal.editing = false;
+        self.context_menu = None;
+        self.needs_terminal_clear = true;
+        self.screen = Screen::ProxyModal;
+    }
+
     /// Return the base screen that should remain visible under overlays.
     pub fn current_base_screen(&self) -> Screen {
         match self.screen {
             Screen::Detail | Screen::Playback | Screen::PlaybackQuery | Screen::PlaybackOptions => {
                 Screen::Detail
             }
-            Screen::Search | Screen::Help | Screen::Settings | Screen::Setup | Screen::AniListLogin | Screen::TailoredWizard | Screen::TailoredSummary | Screen::TailoredResults | Screen::TasteAnalytics | Screen::RemoteModal | Screen::CastModal | Screen::UpdateModal | Screen::Calendar | Screen::ProfileModal | Screen::QueueModal => self.overlay_base.clone(),
+            Screen::Search | Screen::Help | Screen::Settings | Screen::Setup | Screen::AniListLogin | Screen::TailoredWizard | Screen::TailoredSummary | Screen::TailoredResults | Screen::TasteAnalytics | Screen::RemoteModal | Screen::CastModal | Screen::UpdateModal | Screen::Calendar | Screen::ProfileModal | Screen::QueueModal | Screen::ProxyModal => self.overlay_base.clone(),
             Screen::CastDeck => Screen::Detail,
             Screen::Home => Screen::Home,
         }
@@ -3689,9 +3795,11 @@ mod tests {
             latest_version: "1.0.7".to_string(),
             download_url: "https://github.com/example/solus".to_string(),
             asset_name: "solus-windows-x86_64.exe".to_string(),
+            sha256sums_url: None,
             release_notes: Some("Big launch speed upgrade".to_string()),
             simple_notes: vec!["[IMPROVED] Faster startup.".to_string()],
             is_homebrew: false,
+            install_channel: crate::services::updater::InstallChannel::Standalone,
         };
 
         state.open_update_modal(info.clone());
@@ -4002,6 +4110,15 @@ pub fn modal_rect_for(
             ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 82, 132, 22, 36),
             ModalProportion::Classic => centered_rect(84, 80, frame_area),
         },
+        Screen::Help => {
+            let (px, py) = crate::ui::help::modal_pct(frame_area);
+            let w = (frame_area.width * px / 100).max(44.min(frame_area.width));
+            let h = (frame_area.height * py / 100).max(16.min(frame_area.height));
+            let x = frame_area.x + frame_area.width.saturating_sub(w) / 2;
+            let y = frame_area.y + frame_area.height.saturating_sub(h) / 2;
+            Rect::new(x, y, w, h)
+        }
+        Screen::ProxyModal => crate::ui::proxy::modal_rect(frame_area),
         _ => centered_rect(84, 80, frame_area),
     }
 }

@@ -10,6 +10,113 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
+/// Graduated auto-recovery tiers for Wayland surface / color-management disconnects
+/// (e.g., Hyprland + `mpv 0.42` + Vulkan `VK_ERROR_SURFACE_LOST_KHR` / duplicate CM surface).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum WaylandCompatTier {
+    #[default]
+    Standard,
+    /// Switches to `--force-window=yes` + `--target-colorspace-hint=no` while keeping Vulkan + `gpu-next`.
+    SafeColorSurface,
+    /// Switches to `--force-window=yes` + `--target-colorspace-hint=no` + `--gpu-api=opengl`.
+    OpenGlFallback,
+}
+
+impl WaylandCompatTier {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::SafeColorSurface => "SafeColorSurface",
+            Self::OpenGlFallback => "OpenGlFallback",
+        }
+    }
+
+    pub const fn next_fallback(self) -> Option<Self> {
+        match self {
+            Self::Standard => Some(Self::SafeColorSurface),
+            Self::SafeColorSurface => Some(Self::OpenGlFallback),
+            Self::OpenGlFallback => None,
+        }
+    }
+
+    /// Compute the next automatic Wayland recovery tier respecting the user's explicit GPU backend.
+    pub const fn next_fallback_for(self, pref: crate::config::GpuBackendPreference) -> Option<Self> {
+        use crate::config::GpuBackendPreference;
+        match pref {
+            GpuBackendPreference::SafeWayland => None,
+            GpuBackendPreference::OpenGl | GpuBackendPreference::Vulkan => match self {
+                Self::Standard => Some(Self::SafeColorSurface),
+                Self::SafeColorSurface | Self::OpenGlFallback => None,
+            },
+            GpuBackendPreference::Auto => self.next_fallback(),
+        }
+    }
+}
+
+/// Detect whether the current Linux session is running under Hyprland.
+pub fn is_hyprland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            return true;
+        }
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .is_some_and(|d| d.to_ascii_lowercase().contains("hyprland"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Detect whether the current session is running under Wayland.
+pub fn is_wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var("XDG_SESSION_TYPE")
+                .ok()
+                .is_some_and(|v| v.eq_ignore_ascii_case("wayland"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Returns true when `stderr_text` contains an unmistakable Wayland protocol disconnect error.
+pub fn is_hard_wayland_protocol_error(stderr_text: &str) -> bool {
+    stderr_text.contains("CM Surface already exists")
+        || (stderr_text.contains("wp_color_management_surface")
+            && stderr_text.contains("already exists"))
+        || (stderr_text.contains("wl_display") && stderr_text.contains("protocol error"))
+}
+
+/// Detect Wayland `wp_color_management_v1` duplicate-surface disconnects and early Vulkan
+/// swapchain surface loss (`mpv 0.42` + Vulkan on Hyprland/Wayland compositors).
+pub fn is_wayland_color_surface_crash_with_elapsed(
+    stderr_text: &str,
+    elapsed_ms: Option<u64>,
+) -> bool {
+    if is_hard_wayland_protocol_error(stderr_text) {
+        return true;
+    }
+    if !stderr_text.contains("VK_ERROR_SURFACE_LOST_KHR") {
+        return false;
+    }
+    if elapsed_ms.is_some_and(|ms| ms < 12_000) {
+        return true;
+    }
+    !(stderr_text.contains("Exiting... (Quit)")
+        || stderr_text.contains("Exiting... (End of file)"))
+}
+
+/// Convenience wrapper when process lifetime is unavailable.
+pub fn is_wayland_color_surface_crash(stderr_text: &str) -> bool {
+    is_wayland_color_surface_crash_with_elapsed(stderr_text, None)
+}
+
 /// Session-wide runtime GPU fallback stage if `mpv` fails to initialize its GPU context:
 /// - `0`: Normal probed defaults (`vo=gpu-next`, `gpu-api=auto/vulkan/...`)
 /// - `1`: Force `gpu-api=opengl`
@@ -243,6 +350,28 @@ impl PlayerCapabilities {
     pub fn effective_gpu_api(&self, dev: &DeviceProfile) -> &'static str {
         if gpu_fallback_stage() >= 1 {
             return if self.has_opengl { "opengl" } else { "auto" };
+        }
+        self.resolve_gpu_api_for_os(dev, cfg!(target_os = "linux"))
+    }
+
+    pub fn effective_gpu_api_with_pref(
+        &self,
+        dev: &DeviceProfile,
+        pref: crate::config::GpuBackendPreference,
+        wayland_tier: WaylandCompatTier,
+    ) -> &'static str {
+        use crate::config::GpuBackendPreference;
+        if wayland_tier == WaylandCompatTier::OpenGlFallback
+            || matches!(
+                pref,
+                GpuBackendPreference::OpenGl | GpuBackendPreference::SafeWayland
+            )
+            || gpu_fallback_stage() >= 1
+        {
+            return if self.has_opengl { "opengl" } else { "auto" };
+        }
+        if pref == GpuBackendPreference::Vulkan && self.has_vulkan {
+            return "vulkan";
         }
         self.resolve_gpu_api_for_os(dev, cfg!(target_os = "linux"))
     }

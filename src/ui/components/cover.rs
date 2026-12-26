@@ -115,6 +115,176 @@ pub fn scale_to_frame_contain(
 }
 
 static ACTIVE_THUMBNAIL_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ACTIVE_KONSOLE_CELL_ITERM2: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_active_konsole_cell_iterm2(enabled: bool) {
+    ACTIVE_KONSOLE_CELL_ITERM2.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn active_konsole_cell_iterm2() -> bool {
+    ACTIVE_KONSOLE_CELL_ITERM2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Detect KDE Konsole / Yakuake from standard environment variables.
+pub fn is_konsole_terminal() -> bool {
+    std::env::var_os("KONSOLE_VERSION").is_some()
+        || std::env::var_os("KONSOLE_DBUS_WINDOW").is_some()
+        || std::env::var_os("KONSOLE_DBUS_SESSION").is_some()
+        || std::env::var("TERM_PROGRAM")
+            .ok()
+            .is_some_and(|p| p.eq_ignore_ascii_case("konsole"))
+}
+
+/// Configure `picker.protocol_type` and Konsole cell-locked OSC 1337 mode according to
+/// `TerminalGraphicsMode` and detected host terminal capabilities.
+pub fn apply_terminal_graphics_mode(
+    picker: &mut Picker,
+    mode: crate::config::TerminalGraphicsMode,
+) {
+    use crate::config::TerminalGraphicsMode;
+    use ratatui_image::picker::ProtocolType;
+
+    let in_zellij = std::env::var_os("ZELLIJ").is_some()
+        || std::env::var_os("ZELLIJ_SESSION_NAME").is_some();
+    let in_tmux = std::env::var_os("TMUX").is_some();
+    let in_screen = std::env::var_os("STY").is_some();
+    let in_multiplexer = in_zellij || in_tmux || in_screen;
+
+    match mode {
+        TerminalGraphicsMode::Kitty => {
+            picker.protocol_type = ProtocolType::Kitty;
+            set_active_konsole_cell_iterm2(false);
+        }
+        TerminalGraphicsMode::KonsoleIterm2 => {
+            picker.protocol_type = ProtocolType::Iterm2;
+            set_active_konsole_cell_iterm2(true);
+        }
+        TerminalGraphicsMode::Sixel => {
+            picker.protocol_type = ProtocolType::Sixel;
+            set_active_konsole_cell_iterm2(false);
+        }
+        TerminalGraphicsMode::HalfBlock => {
+            picker.protocol_type = ProtocolType::Halfblocks;
+            set_active_konsole_cell_iterm2(false);
+        }
+        TerminalGraphicsMode::Auto => {
+            set_active_konsole_cell_iterm2(false);
+            if in_multiplexer {
+                picker.protocol_type = ProtocolType::Halfblocks;
+                return;
+            }
+            let term_prog = std::env::var("TERM_PROGRAM").ok();
+            let term_env = std::env::var("TERM").ok();
+            if std::env::var_os("KITTY_WINDOW_ID").is_some()
+                || term_env.as_deref().is_some_and(|t| t.contains("kitty"))
+                || crate::should_force_ghostty_kitty(
+                    term_prog.as_deref(),
+                    term_env.as_deref(),
+                    in_tmux,
+                    in_screen,
+                    in_zellij,
+                )
+            {
+                picker.protocol_type = ProtocolType::Kitty;
+            } else if is_konsole_terminal() {
+                picker.protocol_type = ProtocolType::Iterm2;
+                set_active_konsole_cell_iterm2(true);
+            } else if std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+                || term_prog
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("wezterm"))
+            {
+                picker.protocol_type = ProtocolType::Iterm2;
+            }
+        }
+    }
+}
+
+/// Cell-locked OSC 1337 inline image protocol tailored for KDE Konsole / Yakuake
+/// (eliminates HiDPI scaling drift, garbled placeholder cells, and scroll ghost images).
+#[derive(Clone)]
+pub struct StatefulKonsoleIterm2 {
+    image: image::DynamicImage,
+    encoded: String,
+    encoded_size: (u16, u16),
+}
+
+impl StatefulKonsoleIterm2 {
+    pub fn new(image: image::DynamicImage) -> Self {
+        Self {
+            image,
+            encoded: String::new(),
+            encoded_size: (0, 0),
+        }
+    }
+
+    pub fn encode_osc1337_jpeg(img: &image::DynamicImage, cols: u16, rows: u16) -> Option<String> {
+        use base64::Engine;
+        let mut jpg = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut jpg);
+        img.to_rgb8()
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .ok()?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        Some(format!(
+            "\x1b]1337;File=inline=1;size={};width={cols};height={rows};preserveAspectRatio=0;doNotMoveCursor=1:{b64}\x07",
+            jpg.len()
+        ))
+    }
+}
+
+impl StatefulProtocol for StatefulKonsoleIterm2 {
+    fn needs_resize(&mut self, _resize: &ratatui_image::Resize, area: Rect) -> Option<Rect> {
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        if self.encoded.is_empty() || self.encoded_size != (area.width, area.height) {
+            Some(area)
+        } else {
+            None
+        }
+    }
+
+    fn resize_encode(
+        &mut self,
+        _resize: &ratatui_image::Resize,
+        _background_color: Option<image::Rgb<u8>>,
+        area: Rect,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let target_w = (area.width as u32 * 10).clamp(64, 640);
+        let target_h = (area.height as u32 * 20).clamp(64, 960);
+        let scaled = self
+            .image
+            .resize(target_w, target_h, image::imageops::FilterType::Lanczos3);
+        if let Some(seq) = Self::encode_osc1337_jpeg(&scaled, area.width, area.height) {
+            self.encoded = seq;
+            self.encoded_size = (area.width, area.height);
+        }
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 || self.encoded.is_empty() {
+            return;
+        }
+        if let Some(top_left) = buf.cell_mut((area.x, area.y)) {
+            top_left.set_symbol(&self.encoded);
+        }
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if x == area.x && y == area.y {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_skip(true);
+                }
+            }
+        }
+    }
+}
 
 pub fn set_active_thumbnail_style(style: crate::config::ThumbnailStyle) {
     ACTIVE_THUMBNAIL_STYLE.store(style.index() as u8, std::sync::atomic::Ordering::Relaxed);
@@ -426,6 +596,10 @@ pub fn build_stateful_protocol(
     let img = apply_thumbnail_style(img, style);
     if style == crate::config::ThumbnailStyle::ClassicHalfblock {
         picker.protocol_type = ratatui_image::picker::ProtocolType::Halfblocks;
+    } else if active_konsole_cell_iterm2()
+        && picker.protocol_type == ratatui_image::picker::ProtocolType::Iterm2
+    {
+        return Box::new(StatefulKonsoleIterm2::new(img));
     }
     static NEXT_KITTY_IMAGE_ID: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(100_000);

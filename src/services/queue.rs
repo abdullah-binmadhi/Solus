@@ -786,7 +786,7 @@ async fn verify_stream_url_alive(url: &str, force_ipv4: bool) -> bool {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return true;
     }
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::services::proxy::apply_runtime_stream_proxy(reqwest::Client::builder())
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3));
     if force_ipv4 {
@@ -979,7 +979,7 @@ pub async fn resolve_item_prefetch(
     if needs_subsync {
         if let Some(ref raw_sub_url) = sub_url {
             let code = sub_lang.as_deref().unwrap_or("sub");
-            let client = reqwest::Client::builder()
+            let client = crate::services::proxy::apply_runtime_app_proxy(reqwest::Client::builder())
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -1051,6 +1051,27 @@ pub async fn resolve_item_prefetch(
         audio_urls: chosen_audio_urls,
         has_demuxed_audio: chosen_demuxed,
         embedded_sub: first_embedded,
+        gpu_backend: Default::default(),
+        wayland_compat_tier: Default::default(),
+        suppress_external_mpv_scripts: false,
+        proxy_url: None,
+        available_qualities: {
+            let mut qs: Vec<u32> = stream_info
+                .ladder
+                .as_ref()
+                .map(|l| l.video_variants.iter().map(|v| v.height).collect())
+                .unwrap_or_default();
+            for q in &stream_info.qualities {
+                if let Some(h) = crate::api::subtitles::parse_height_from_label(&q.label) {
+                    if (240..=2160).contains(&h) && !qs.contains(&h) {
+                        qs.push(h);
+                    }
+                }
+            }
+            qs.sort_unstable_by(|a, b| b.cmp(a));
+            qs.dedup();
+            qs
+        },
     };
 
     Some(ResolvedPrefetch {
@@ -1123,6 +1144,11 @@ mod tests {
                 audio_urls: Vec::new(),
                 has_demuxed_audio: false,
                 embedded_sub: Default::default(),
+                gpu_backend: Default::default(),
+                wayland_compat_tier: Default::default(),
+                suppress_external_mpv_scripts: false,
+                proxy_url: None,
+                available_qualities: Vec::new(),
             },
             resolved_at,
             sub_synced: false,

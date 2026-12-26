@@ -73,9 +73,11 @@ pub async fn fetch_filler_episodes(title: &str) -> HashMap<u32, String> {
     }
 
     let url = format!("https://www.animefillerlist.com/shows/{}", slug);
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(5))
+    let client = crate::services::proxy::apply_runtime_app_proxy(
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .timeout(Duration::from_secs(5)),
+    )
         .build()
         .unwrap_or_default();
 

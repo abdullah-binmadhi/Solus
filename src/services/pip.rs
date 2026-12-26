@@ -663,12 +663,39 @@ async fn hyprctl_json<T: for<'de> Deserialize<'de>>(subcmd: &str) -> Result<T, S
 }
 
 #[cfg(target_os = "linux")]
+fn is_proc_stat_alive(stat: &str) -> bool {
+    // Format: `<pid> (<comm>) <state> ...` where `<comm>` may contain spaces or `)`.
+    let Some(rparen) = stat.rfind(')') else {
+        return false;
+    };
+    let state = stat[rparen + 1..].trim_start().chars().next();
+    !matches!(state, None | Some('Z' | 'X' | 'x'))
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_pid_alive(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => is_proc_stat_alive(&stat),
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn find_mapped_hypr_client(
     player_pid: Option<u32>,
     wait_for_map: bool,
 ) -> Option<HyprClient> {
-    let max_attempts = if wait_for_map { 28 } else { 3 };
+    // Fast 90ms polling for the first ~2.5s (`--force-window=immediate`), then 200ms polling
+    // up to ~12s when `--force-window=yes` waits on HLS / stream connect.
+    let max_attempts = if wait_for_map { 76 } else { 3 };
     for attempt in 0..max_attempts {
+        if wait_for_map {
+            if let Some(pid) = player_pid {
+                if !is_linux_pid_alive(pid) {
+                    return None;
+                }
+            }
+        }
         let pids = player_pid
             .map(collect_pid_and_descendants)
             .unwrap_or_default();
@@ -678,7 +705,8 @@ async fn find_mapped_hypr_client(
             }
         }
         if attempt + 1 < max_attempts {
-            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+            let delay_ms = if attempt < 28 { 90 } else { 200 };
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
     }
     None

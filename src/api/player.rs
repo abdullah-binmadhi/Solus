@@ -5,10 +5,14 @@
 //! hardware debanding, 24p cadence smoothing, subtitle styling, and JSON IPC telemetry behave
 //! identically across macOS, Windows, and Linux.
 
-use crate::config::{Anime4KMode, DebandMode, MotionMode, NetworkMode, PerformanceMode, Player};
+use crate::config::{
+    Anime4KMode, DebandMode, GpuBackendPreference, MotionMode, NetworkMode, PerformanceMode, Player,
+};
 use crate::error::{AppError, Result};
-use crate::services::platform::{detect_device_profile, detect_player_capabilities};
-use crate::services::shaders::mpv_mastering_kv_flags_with_hwdec;
+use crate::services::platform::{
+    detect_device_profile, detect_player_capabilities, WaylandCompatTier,
+};
+use crate::services::shaders::mpv_mastering_kv_flags_with_backend;
 use std::{
     env,
     io::Write,
@@ -220,6 +224,22 @@ pub struct PlayOptions {
     /// Embedded/hardcoded subtitle status reported by the selected provider
     #[serde(default)]
     pub embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind,
+    /// Persistent GPU / Wayland backend preference (`Auto`, `Vulkan`, `OpenGL`, `Safe Wayland`)
+    #[serde(default)]
+    pub gpu_backend: GpuBackendPreference,
+    /// Session-scoped graduated Wayland compatibility fallback tier
+    #[serde(skip)]
+    pub wayland_compat_tier: WaylandCompatTier,
+    /// When true, passes `--load-scripts=no` to `mpv` so external user scripts (e.g. `mpv-mpris`)
+    /// do not register a duplicate media widget alongside Solus's native MPRIS server.
+    #[serde(default)]
+    pub suppress_external_mpv_scripts: bool,
+    /// Optional HTTP proxy URL (`http://127.0.0.1:<bridge>` or HTTP proxy) for direct remote URLs
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Available episode heights sorted descending (e.g. `[1080, 720, 480, 360]`) for in-player Quality menu
+    #[serde(default)]
+    pub available_qualities: Vec<u32>,
 }
 
 /// Build the `ani-cli` command arguments for legacy fallback scraping.
@@ -276,23 +296,24 @@ fn executable_exists(path: &Path) -> bool {
     }
 }
 
-/// Cross-platform executable discovery (`PATH` + standard Homebrew / App bundle / WinGet / Scoop paths).
-pub fn find_binary(name: &str) -> Option<PathBuf> {
+/// Collect all candidate executable paths for `name` across `PATH` and standard install locations.
+pub fn find_binary_candidates(name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut push_unique = |cand: PathBuf| {
+        if executable_exists(&cand) && !found.iter().any(|p| p == &cand) {
+            found.push(cand);
+        }
+    };
+
     if let Some(path) = env::var_os("PATH") {
         for dir in env::split_paths(&path) {
             #[cfg(windows)]
             for ext in ["exe", "cmd", "bat"] {
-                let cand = dir.join(format!("{name}.{ext}"));
-                if executable_exists(&cand) {
-                    return Some(cand);
-                }
+                push_unique(dir.join(format!("{name}.{ext}")));
             }
             #[cfg(not(windows))]
             {
-                let cand = dir.join(name);
-                if executable_exists(&cand) {
-                    return Some(cand);
-                }
+                push_unique(dir.join(name));
             }
         }
     }
@@ -334,7 +355,79 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
         }
     }
 
-    extras.into_iter().find(|p| executable_exists(p))
+    for extra in extras {
+        push_unique(extra);
+    }
+    found
+}
+
+/// Cross-platform executable discovery (`PATH` + standard Homebrew / App bundle / WinGet / Scoop paths).
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    find_binary_candidates(name).into_iter().next()
+}
+
+static MPV_BIN_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Resolve the preferred healthy `mpv` executable (cached process-wide).
+/// When multiple `mpv` binaries exist in `PATH` or standard locations, probes them with `--version`
+/// and picks the first runnable one; if all fail, falls back to the first candidate so the real
+/// shared-library/runtime error still surfaces clearly.
+pub fn find_mpv_binary() -> Option<PathBuf> {
+    MPV_BIN_CACHE
+        .get_or_init(|| {
+            let candidates = find_binary_candidates("mpv");
+            if candidates.len() <= 1 {
+                return candidates.into_iter().next();
+            }
+            for cand in &candidates {
+                let ok = std::process::Command::new(cand)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    return Some(cand.clone());
+                }
+            }
+            candidates.into_iter().next()
+        })
+        .clone()
+}
+
+/// Detect whether an external `mpv-mpris` script/plugin is installed in standard Linux `mpv`
+/// script directories so Solus can pass `--load-scripts=no` when native MPRIS is active.
+pub fn detect_external_mpv_mpris() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/etc/mpv/scripts"),
+            PathBuf::from("/usr/share/mpv/scripts"),
+            PathBuf::from("/usr/local/share/mpv/scripts"),
+        ];
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                dirs.push(PathBuf::from(xdg).join("mpv/scripts"));
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            if !home.trim().is_empty() {
+                dirs.push(PathBuf::from(home).join(".config/mpv/scripts"));
+            }
+        }
+        for dir in dirs {
+            if dir.join("mpris.so").exists() || dir.join("mpris.lua").exists() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -389,7 +482,7 @@ pub fn detect_dependencies() -> DependencyStatus {
     };
     DependencyStatus {
         has_ani_cli,
-        has_mpv: find_binary("mpv").is_some(),
+        has_mpv: find_mpv_binary().is_some(),
         has_mpvnet: find_binary("mpvnet").is_some() || find_binary("mpv.net").is_some(),
         has_celluloid: find_binary("celluloid").is_some(),
         has_ffmpeg: find_binary("ffmpeg").is_some(),
@@ -431,7 +524,7 @@ pub fn resolve_engine_executable(preferred: &str) -> (Player, String) {
     let deps = detect_dependencies();
     let effective = resolve_auto_player_with_deps(parsed, &deps);
     let bin = match effective {
-        Player::Mpv | Player::AutoBest => find_binary("mpv")
+        Player::Mpv | Player::AutoBest => find_mpv_binary()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "mpv".to_string()),
         Player::MpvNet => find_binary("mpvnet")
@@ -1032,19 +1125,21 @@ mp.add_forced_key_binding("P", "solus-cycle-pip-corner", cycle_pip_corner)
 -- =============================================================================
 -- 3. Live Video Mastering Hotkeys ([a] Shaders / [d] Deband / [m] Motion / [g] Perf)
 -- =============================================================================
-local saved_shaders = mp.get_property("glsl-shaders", "")
+local active_upscale_mode = string.lower(mp.get_opt("solus_upscale") or "off")
+if active_upscale_mode ~= "balanced" and active_upscale_mode ~= "ultra" then
+    active_upscale_mode = "off"
+end
+
 local function toggle_shaders()
-    local cur = mp.get_property("glsl-shaders", "")
-    if cur ~= nil and cur ~= "" then
-        saved_shaders = cur
-        mp.set_property("glsl-shaders", "")
-        mp.osd_message("◈ GLSL Shaders: OFF (Native Reference)", 2.0)
-    elseif saved_shaders ~= nil and saved_shaders ~= "" then
-        mp.set_property("glsl-shaders", saved_shaders)
-        mp.osd_message("◈ GLSL Shaders: RESTORED (Fused Mastering + 4:4:4)", 2.0)
-    else
-        mp.osd_message("◈ No GLSL shaders queued for this stream", 1.8)
+    local next_mode = "balanced"
+    if active_upscale_mode == "balanced" then
+        next_mode = "ultra"
+    elseif active_upscale_mode == "ultra" then
+        next_mode = "off"
     end
+    active_upscale_mode = next_mode
+    mp.commandv("script-message", "solus-ipc-set-upscale", next_mode)
+    if render_player_buttons then pcall(render_player_buttons) end
 end
 
 local function toggle_deband()
@@ -1392,6 +1487,55 @@ local sync_in_progress = false
 local sync_status_msg = "Press [y] or click AUTO-SYNC VOICE for automated Speech-VAD alignment"
 local sync_status_col = "&HC8B8A4&"
 
+-- In-Player Anime Quality Drop-Up Menu state (parsed from script-opts or live solus-quality-state)
+local quality_menu_open = false
+local quality_list = {}
+local active_quality_height = 0
+
+local function parse_quality_csv(csv)
+    local out = {}
+    local seen = {}
+    if not csv or csv == "" then return out end
+    for tok in string.gmatch(csv, "%d+") do
+        local h = tonumber(tok)
+        if h and h >= 240 and h <= 2160 and not seen[h] then
+            seen[h] = true
+            table.insert(out, h)
+        end
+    end
+    table.sort(out, function(a, b) return a > b end)
+    return out
+end
+
+quality_list = parse_quality_csv(mp.get_opt("solus_qualities") or "")
+active_quality_height = tonumber(mp.get_opt("solus_cur_height") or "0") or 0
+
+local function quality_tier_tag(h)
+    if h >= 2160 then return "4K"
+    elseif h >= 1440 then return "QHD"
+    elseif h >= 1080 then return "Full HD"
+    elseif h >= 720 then return "HD"
+    elseif h >= 480 then return "SD"
+    else return "Saver" end
+end
+
+mp.register_script_message("solus-quality-state", function(cur_h_str, csv)
+    local h = tonumber(cur_h_str or "0")
+    if h and h > 0 then active_quality_height = h end
+    if csv and csv ~= "" then
+        quality_list = parse_quality_csv(csv)
+    end
+    if render_player_buttons then pcall(render_player_buttons) end
+end)
+
+mp.register_script_message("solus-upscale-state", function(mode_str)
+    local m = string.lower(tostring(mode_str or "off"))
+    if m == "balanced" or m == "ultra" or m == "off" then
+        active_upscale_mode = m
+    end
+    if render_player_buttons then pcall(render_player_buttons) end
+end)
+
 local function active_sub_file_path()
     if player_ctx.sub_path and player_ctx.sub_path ~= "" then
         return player_ctx.sub_path
@@ -1597,6 +1741,100 @@ render_player_buttons = function()
         end
     end
 
+    -- Bottom-right In-Player Video (Quality + Upscaling) Pill & Drop-Up Menu
+    local is_buffering = mp.get_property_bool("paused-for-cache", false)
+    local now_t = mp.get_time()
+    local show_q_pill = quality_menu_open or is_buffering or now_t < hover_active_until
+    if show_q_pill then
+        local cur_h = active_quality_height
+        if cur_h <= 0 then
+            cur_h = math.floor(mp.get_property_number("video-params/h", 0) or 0)
+        end
+        if cur_h <= 0 and #quality_list >= 1 then cur_h = quality_list[1] end
+        local arrow = quality_menu_open and "▾" or "▴"
+        local up_tag = ""
+        if active_upscale_mode == "ultra" then
+            up_tag = " · 4K+"
+        elseif active_upscale_mode == "balanced" then
+            up_tag = " · 4K"
+        end
+        local base_lbl = (cur_h > 0) and string.format("%dp", cur_h) or "Video"
+        local pill_lbl = string.format("%s%s  %s", base_lbl, up_tag, arrow)
+        local pill_acc = quality_menu_open and "&H99D334&" or (active_upscale_mode ~= "off" and "&H24BFFB&" or "&HFA8BA7&")
+        local pill_x1 = (up_tag ~= "") and 1068 or 1110
+        draw_pill("qual_toggle", pill_x1, 638, 1238, 672, pill_lbl, pill_acc)
+
+        if quality_menu_open then
+            local row_h = 32
+            local hdr_h = 26
+            local q_rows = (#quality_list >= 1) and #quality_list or 1
+            local upscale_items = {
+                { key = "off",      label = "Off",      tag = "Native" },
+                { key = "balanced", label = "Balanced", tag = "Sharp 4:4:4" },
+                { key = "ultra",    label = "Ultra",    tag = "Max 4K" },
+            }
+            local menu_h = hdr_h + (q_rows * row_h) + 8 + hdr_h + (#upscale_items * row_h) + 10
+            local mx1, mx2 = 1018, 1238
+            local my2 = 632
+            local my1 = math.max(24, my2 - menu_h)
+            table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H10&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", mx1, my1, mx2, my1, mx2, my2, mx1, my2))
+            table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&H99D334&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", mx1, my1, mx2, my1, mx2, my2, mx1, my2))
+            table.insert(lines, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs13\\b1\\1c&H99D334&}QUALITY  (Ep %d)", mx1 + 14, my1 + 7, player_ctx.ep or 1))
+
+            local cur_y = my1 + hdr_h
+            if #quality_list >= 1 then
+                for _, h in ipairs(quality_list) do
+                    local ry1 = cur_y + 2
+                    local ry2 = ry1 + row_h - 4
+                    local qid = "qual_pick_" .. tostring(h)
+                    local is_cur = (h == cur_h)
+                    local is_hov = (hovered_btn_id == qid)
+                    local row_bg = is_hov and "&H99D334&" or (is_cur and "&H24201C&" or "&H14100D&")
+                    local row_fg = is_hov and "&H08080A&" or (is_cur and "&H99D334&" or "&HFAF4F0&")
+                    local tag_fg = is_hov and "&H08080A&" or "&HC8B8A4&"
+                    local dot = is_cur and "● " or "  "
+                    table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H20&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", row_bg, mx1 + 8, ry1, mx2 - 8, ry1, mx2 - 8, ry2, mx1 + 8, ry2))
+                    table.insert(lines, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs15\\b1\\1c%s}%s%dp", mx1 + 16, ry1 + 5, row_fg, dot, h))
+                    table.insert(lines, string.format("{\\an9\\pos(%d,%d)\\bord0\\shad0\\fs13\\1c%s}%s", mx2 - 16, ry1 + 7, tag_fg, quality_tier_tag(h)))
+                    table.insert(active_hitboxes, { id = qid, x1 = mx1 + 8, y1 = ry1, x2 = mx2 - 8, y2 = ry2 })
+                    cur_y = cur_y + row_h
+                end
+            else
+                local ry1 = cur_y + 2
+                local ry2 = ry1 + row_h - 4
+                local single_lbl = (cur_h > 0) and string.format("● %dp", cur_h) or "● Auto"
+                table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H24201C&\\1a&H20&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", mx1 + 8, ry1, mx2 - 8, ry1, mx2 - 8, ry2, mx1 + 8, ry2))
+                table.insert(lines, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs15\\b1\\1c&H99D334&}%s", mx1 + 16, ry1 + 5, single_lbl))
+                table.insert(lines, string.format("{\\an9\\pos(%d,%d)\\bord0\\shad0\\fs13\\1c&HC8B8A4&}Source", mx2 - 16, ry1 + 7))
+                cur_y = cur_y + row_h
+            end
+
+            -- Divider + Upscaling (Anime4K) section
+            local div_y = cur_y + 4
+            table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H403830&\\1a&H20&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", mx1 + 10, div_y, mx2 - 10, div_y, mx2 - 10, div_y + 1, mx1 + 10, div_y + 1))
+            cur_y = cur_y + 8
+            table.insert(lines, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs13\\b1\\1c&H24BFFB&}UPSCALING (Anime4K)", mx1 + 14, cur_y + 5))
+            cur_y = cur_y + hdr_h
+
+            for _, u in ipairs(upscale_items) do
+                local ry1 = cur_y + 2
+                local ry2 = ry1 + row_h - 4
+                local uid = "upscale_pick_" .. u.key
+                local is_cur = (active_upscale_mode == u.key)
+                local is_hov = (hovered_btn_id == uid)
+                local row_bg = is_hov and "&H24BFFB&" or (is_cur and "&H24201C&" or "&H14100D&")
+                local row_fg = is_hov and "&H08080A&" or (is_cur and "&H24BFFB&" or "&HFAF4F0&")
+                local tag_fg = is_hov and "&H08080A&" or "&HC8B8A4&"
+                local dot = is_cur and "● " or "  "
+                table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H20&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", row_bg, mx1 + 8, ry1, mx2 - 8, ry1, mx2 - 8, ry2, mx1 + 8, ry2))
+                table.insert(lines, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs15\\b1\\1c%s}%s%s", mx1 + 16, ry1 + 5, row_fg, dot, u.label))
+                table.insert(lines, string.format("{\\an9\\pos(%d,%d)\\bord0\\shad0\\fs13\\1c%s}%s", mx2 - 16, ry1 + 7, tag_fg, u.tag))
+                table.insert(active_hitboxes, { id = uid, x1 = mx1 + 8, y1 = ry1, x2 = mx2 - 8, y2 = ry2 })
+                cur_y = cur_y + row_h
+            end
+        end
+    end
+
     if #lines == 0 then
         btn_ov:remove()
     else
@@ -1651,15 +1889,51 @@ local function handle_btn_click()
     elseif id == "sub_cls" then
         sub_bar_open = false
         if hud_visible then hide_info_hud() end
+        hovered_btn_id = nil
+        if not quality_menu_open then
+            mp.remove_key_binding("solus-btn-click")
+        end
+    elseif id == "qual_toggle" then
+        quality_menu_open = not quality_menu_open
+        hover_active_until = mp.get_time() + 6.0
+        if not quality_menu_open then
+            -- Keep click bound only while hovering the pill itself
+            hovered_btn_id = "qual_toggle"
+        end
+    elseif id and string.sub(id, 1, 10) == "qual_pick_" then
+        local target_h = tonumber(string.sub(id, 11))
+        quality_menu_open = false
+        hovered_btn_id = nil
+        mp.remove_key_binding("solus-btn-click")
+        if target_h and target_h > 0 then
+            active_quality_height = target_h
+            mp.osd_message(string.format("◈ Switching quality to %dp...", target_h), 2.2)
+            mp.commandv("script-message", "solus-ipc-set-quality", tostring(target_h))
+        end
+    elseif id and string.sub(id, 1, 13) == "upscale_pick_" then
+        local target_mode = string.sub(id, 14)
+        quality_menu_open = false
+        hovered_btn_id = nil
+        mp.remove_key_binding("solus-btn-click")
+        if target_mode == "off" or target_mode == "balanced" or target_mode == "ultra" then
+            active_upscale_mode = target_mode
+            mp.commandv("script-message", "solus-ipc-set-upscale", target_mode)
+        end
+    elseif quality_menu_open then
+        quality_menu_open = false
+        hovered_btn_id = nil
+        mp.remove_key_binding("solus-btn-click")
     end
     render_player_buttons()
 end
 
 mp.observe_property("mouse-pos", "native", function(_, mpos)
     if not mpos or not mpos.hover then
-        if hovered_btn_id ~= nil then
+        if hovered_btn_id ~= nil or not quality_menu_open then
             hovered_btn_id = nil
-            mp.remove_key_binding("solus-btn-click")
+            if not quality_menu_open then
+                mp.remove_key_binding("solus-btn-click")
+            end
             render_player_buttons()
         end
         return
@@ -1676,9 +1950,9 @@ mp.observe_property("mouse-pos", "native", function(_, mpos)
             break
         end
     end
-    if new_hov ~= hovered_btn_id then
+    if new_hov ~= hovered_btn_id or quality_menu_open then
         hovered_btn_id = new_hov
-        if hovered_btn_id ~= nil then
+        if hovered_btn_id ~= nil or quality_menu_open then
             mp.add_forced_key_binding("MBTN_LEFT", "solus-btn-click", handle_btn_click)
         else
             mp.remove_key_binding("solus-btn-click")
@@ -1861,14 +2135,35 @@ pub fn shared_mpv_kv_flags(
         .filter(|r| !r.trim().is_empty())
         .unwrap_or("https://zokoanime.video/");
 
+    let defer_window_map = matches!(
+        opts.wayland_compat_tier,
+        WaylandCompatTier::SafeColorSurface | WaylandCompatTier::OpenGlFallback
+    ) || opts.gpu_backend == GpuBackendPreference::SafeWayland;
+
     let mut global_kv = vec![
         "ytdl=no".to_string(),
-        "force-window=immediate".to_string(),
+        if defer_window_map {
+            "force-window=yes".to_string()
+        } else {
+            "force-window=immediate".to_string()
+        },
         "keep-open=no".to_string(),
         format!("referrer={ref_url}"),
         "input-terminal=no".to_string(),
         "audio-stream-silence=yes".to_string(),
+        "audio-client-name=Solus".to_string(),
     ];
+    if opts.suppress_external_mpv_scripts {
+        global_kv.push("load-scripts=no".to_string());
+    }
+    // Pass --http-proxy only for direct remote streams (never double-proxy local hls_proxy loopback URLs)
+    if let Some(ref p_url) = opts.proxy_url {
+        let is_loopback = direct_url.starts_with("http://127.0.0.1:")
+            || direct_url.starts_with("http://localhost:");
+        if !p_url.trim().is_empty() && !is_local_file && !is_loopback {
+            global_kv.push(format!("http-proxy={}", p_url.trim()));
+        }
+    }
     if opts.performance_mode != PerformanceMode::Eco {
         global_kv.push("hr-seek=yes".to_string());
     }
@@ -1911,6 +2206,31 @@ pub fn shared_mpv_kv_flags(
             ));
         }
     }
+    if !opts.available_qualities.is_empty() {
+        let mut qs = opts.available_qualities.clone();
+        qs.sort_unstable_by(|a, b| b.cmp(a));
+        qs.dedup();
+        // IMPORTANT: Use `|` (not `,`) inside `--script-opts` because mpv splits script-opts on commas!
+        let joined = qs
+            .iter()
+            .map(|h| h.to_string())
+            .collect::<Vec<_>>()
+            .join("|");
+        script_opt_parts.push(format!("solus_qualities={joined}"));
+        if let Some(cur_h) = crate::api::subtitles::parse_height_from_label(&opts.quality) {
+            script_opt_parts.push(format!("solus_cur_height={cur_h}"));
+        } else if let Some(&first_h) = qs.first() {
+            script_opt_parts.push(format!("solus_cur_height={first_h}"));
+        }
+    } else if let Some(cur_h) = crate::api::subtitles::parse_height_from_label(&opts.quality) {
+        script_opt_parts.push(format!("solus_cur_height={cur_h}"));
+    }
+    let upscale_opt = match opts.shader_mode {
+        crate::config::Anime4KMode::Off => "off",
+        crate::config::Anime4KMode::Balanced => "balanced",
+        crate::config::Anime4KMode::Ultra => "ultra",
+    };
+    script_opt_parts.push(format!("solus_upscale={upscale_opt}"));
     global_kv.push(format!("script-opts={}", script_opt_parts.join(",")));
 
     global_kv.extend(mpv_network_kv_args_for_perf(
@@ -1922,12 +2242,14 @@ pub fn shared_mpv_kv_flags(
     global_kv.extend(mpv_direct_mp4_resilience_kv_args(direct_url));
 
     let has_shaders = opts.glsl_shaders.as_deref().is_some_and(|s| !s.is_empty());
-    global_kv.extend(mpv_mastering_kv_flags_with_hwdec(
+    global_kv.extend(mpv_mastering_kv_flags_with_backend(
         opts.shader_mode,
         opts.performance_mode,
         opts.deband_mode,
         opts.motion_mode,
         opts.hwdec_mode,
+        opts.gpu_backend,
+        opts.wayland_compat_tier,
         has_shaders,
         dev,
         caps,
@@ -2177,6 +2499,28 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
                     format!("--wayland-app-id={}", crate::services::pip::SOLUS_WAYLAND_APP_ID),
                 );
             }
+            let dev = detect_device_profile();
+            let caps = detect_player_capabilities();
+            let src_kind = if direct_url.starts_with("http://127.0.0.1:")
+                || direct_url.starts_with("http://localhost:")
+            {
+                "hls_proxy"
+            } else if direct_url.starts_with("http://") || direct_url.starts_with("https://") {
+                "remote_stream"
+            } else {
+                "offline_file"
+            };
+            crate::services::diagnostics::record_playback_launch(
+                0,
+                src_kind,
+                effective_player.label(),
+                caps.effective_vo(),
+                caps.effective_gpu_api_with_pref(dev, opts.gpu_backend, opts.wayland_compat_tier),
+                opts.hwdec_mode.resolve_mpv_hwdec(dev, caps),
+                opts.wayland_compat_tier.label(),
+                opts.gpu_backend.label(),
+                &args,
+            );
             cmd.args(args);
 
             #[allow(unused_mut)]
@@ -2494,6 +2838,11 @@ mod tests {
             audio_urls: Vec::new(),
             has_demuxed_audio: false,
             embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::None,
+            gpu_backend: GpuBackendPreference::Auto,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            suppress_external_mpv_scripts: false,
+            proxy_url: None,
+            available_qualities: Vec::new(),
         }
     }
 
@@ -2630,5 +2979,24 @@ mod tests {
         assert!(fwd_pos < pip_pos && fwd_pos < thermal_pos);
         assert!(lua_text.contains(r#"mp.add_forced_key_binding("i", "solus-toggle-hud", toggle_info_hud)"#));
         assert!(lua_text.contains("overlay-add") && lua_text.contains("solus_card_dir"));
+        assert!(lua_text.contains("solus-ipc-set-upscale") && lua_text.contains("solus-upscale-state"));
+    }
+
+    #[test]
+    fn test_script_opts_uses_pipe_delimiter_for_qualities_and_includes_upscale() {
+        let mut o = opts("Frieren", 12, "1080p", false);
+        o.available_qualities = vec![360, 1080, 720, 480, 720];
+        o.shader_mode = crate::config::Anime4KMode::Ultra;
+        let args = build_mpv_direct_args(&o, "https://cdn.example.com/1080.m3u8", None);
+        let script_opts = args
+            .iter()
+            .find(|a| a.starts_with("--script-opts="))
+            .expect("missing --script-opts");
+        assert!(
+            script_opts.contains("solus_qualities=1080|720|480|360"),
+            "qualities must use pipe separator so mpv does not split on comma: {script_opts}"
+        );
+        assert!(script_opts.contains("solus_cur_height=1080"));
+        assert!(script_opts.contains("solus_upscale=ultra"));
     }
 }

@@ -688,6 +688,14 @@ struct ConfigFile {
     pub subdl_api_key: Option<String>,
     #[serde(default)]
     pub jimaku_api_key: Option<String>,
+    #[serde(default)]
+    pub gpu_backend: GpuBackendPreference,
+    #[serde(default)]
+    pub terminal_graphics: TerminalGraphicsMode,
+    #[serde(default = "default_true")]
+    pub mpris_enabled: bool,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 impl From<Config> for ConfigFile {
@@ -732,6 +740,10 @@ impl From<Config> for ConfigFile {
             wyzie_api_key: c.wyzie_api_key,
             subdl_api_key: c.subdl_api_key,
             jimaku_api_key: c.jimaku_api_key,
+            gpu_backend: c.gpu_backend,
+            terminal_graphics: c.terminal_graphics,
+            mpris_enabled: c.mpris_enabled,
+            proxy: c.proxy,
         }
     }
 }
@@ -778,6 +790,10 @@ impl From<ConfigFile> for Config {
             wyzie_api_key: f.wyzie_api_key,
             subdl_api_key: f.subdl_api_key,
             jimaku_api_key: f.jimaku_api_key,
+            gpu_backend: f.gpu_backend,
+            terminal_graphics: f.terminal_graphics,
+            mpris_enabled: f.mpris_enabled,
+            proxy: f.proxy,
         }
     }
 }
@@ -1298,6 +1314,18 @@ pub struct Config {
     /// Optional free API key for Jimaku.cc anime subtitle DB (`SOLUS_JIMAKU_KEY` overrides)
     #[serde(default)]
     pub jimaku_api_key: Option<String>,
+    /// Persistent GPU / Wayland backend preference (`Auto`, `Vulkan`, `OpenGL`, `Safe Wayland`)
+    #[serde(default)]
+    pub gpu_backend: GpuBackendPreference,
+    /// Preferred terminal inline graphics protocol (`Auto`, `Kitty`, `Konsole/iTerm2`, `Sixel`, `Half-Block`)
+    #[serde(default)]
+    pub terminal_graphics: TerminalGraphicsMode,
+    /// Enable native Linux MPRIS2 D-Bus media player controls & desktop metadata
+    #[serde(default = "default_true")]
+    pub mpris_enabled: bool,
+    /// Built-in SOCKS5 / HTTP proxy & local mpv tunnel settings
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 fn default_download_fragments() -> u8 {
@@ -1343,7 +1371,693 @@ impl Default for Config {
             wyzie_api_key: None,
             subdl_api_key: None,
             jimaku_api_key: None,
+            gpu_backend: GpuBackendPreference::default(),
+            terminal_graphics: TerminalGraphicsMode::default(),
+            mpris_enabled: true,
+            proxy: ProxyConfig::default(),
         }
+    }
+}
+
+/// Persistent GPU / Wayland backend preference for `mpv` playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuBackendPreference {
+    /// Auto-select best GPU API for this host (Vulkan/D3D11/Metal) with automatic Wayland surface recovery.
+    #[default]
+    Auto,
+    /// Explicitly request Vulkan (`--gpu-api=vulkan`).
+    Vulkan,
+    /// Explicitly request OpenGL (`--gpu-api=opengl`).
+    OpenGl,
+    /// Wayland-safe profile (`--force-window=yes`, `--target-colorspace-hint=no`, `--gpu-api=opengl`).
+    SafeWayland,
+}
+
+impl GpuBackendPreference {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Vulkan, Self::OpenGl, Self::SafeWayland];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Auto => 0,
+            Self::Vulkan => 1,
+            Self::OpenGl => 2,
+            Self::SafeWayland => 3,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 4 {
+            0 => Self::Auto,
+            1 => Self::Vulkan,
+            2 => Self::OpenGl,
+            _ => Self::SafeWayland,
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 4)
+        } else {
+            Self::from_idx((i + 3) % 4)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Vulkan => "Vulkan",
+            Self::OpenGl => "OpenGL",
+            Self::SafeWayland => "Safe Wayland",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Vulkan => "Vulkan",
+            Self::OpenGl => "OpenGL",
+            Self::SafeWayland => "Safe WL",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "Recommended · Picks best GPU backend automatically with Wayland crash recovery",
+            Self::Vulkan => "Force Vulkan (--gpu-api=vulkan) for modern GPU pipelines",
+            Self::OpenGl => "Force OpenGL (--gpu-api=opengl) if Vulkan has driver or swapchain issues",
+            Self::SafeWayland => "Hyprland/Wayland safe mode (--force-window=yes, no colorspace hint, OpenGL)",
+        }
+    }
+}
+
+/// Terminal inline image graphics protocol override (`Settings -> Terminal Graphics`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalGraphicsMode {
+    #[default]
+    Auto,
+    Kitty,
+    KonsoleIterm2,
+    Sixel,
+    HalfBlock,
+}
+
+impl TerminalGraphicsMode {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Kitty,
+        Self::KonsoleIterm2,
+        Self::Sixel,
+        Self::HalfBlock,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Auto => 0,
+            Self::Kitty => 1,
+            Self::KonsoleIterm2 => 2,
+            Self::Sixel => 3,
+            Self::HalfBlock => 4,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 5 {
+            0 => Self::Auto,
+            1 => Self::Kitty,
+            2 => Self::KonsoleIterm2,
+            3 => Self::Sixel,
+            _ => Self::HalfBlock,
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 5)
+        } else {
+            Self::from_idx((i + 4) % 5)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Kitty => "Kitty",
+            Self::KonsoleIterm2 => "Konsole / iTerm2",
+            Self::Sixel => "Sixel",
+            Self::HalfBlock => "Half-Block",
+        }
+    }
+}
+
+/// Routing scope for the built-in proxy configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyScope {
+    #[default]
+    Both,
+    AppOnly,
+    MpvOnly,
+}
+
+impl ProxyScope {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Both => Self::AppOnly,
+            Self::AppOnly => Self::MpvOnly,
+            Self::MpvOnly => Self::Both,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Both => "App + Streams",
+            Self::AppOnly => "App Only",
+            Self::MpvOnly => "Streams Only",
+        }
+    }
+
+    pub const fn recommended_label(self) -> &'static str {
+        match self {
+            Self::Both => "App + Streams (Recommended)",
+            Self::AppOnly => "App Only",
+            Self::MpvOnly => "Streams Only",
+        }
+    }
+
+    pub const fn includes_app(self) -> bool {
+        matches!(self, Self::Both | Self::AppOnly)
+    }
+
+    pub const fn includes_mpv(self) -> bool {
+        matches!(self, Self::Both | Self::MpvOnly)
+    }
+}
+
+/// How `yt-dlp` extraction & offline download subprocesses should route traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum YtdlpProxyRoute {
+    #[default]
+    FollowApp,
+    FollowMpv,
+    Direct,
+}
+
+impl YtdlpProxyRoute {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::FollowApp => Self::FollowMpv,
+            Self::FollowMpv => Self::Direct,
+            Self::Direct => Self::FollowApp,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FollowApp => "Follow App",
+            Self::FollowMpv => "Follow Streams",
+            Self::Direct => "Direct (Bypass)",
+        }
+    }
+}
+
+/// Supported proxy URL schemes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyProtocol {
+    Socks5h,
+    Socks5,
+    Http,
+    Https,
+}
+
+impl ProxyProtocol {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Socks5h => Self::Socks5,
+            Self::Socks5 => Self::Http,
+            Self::Http => Self::Https,
+            Self::Https => Self::Socks5h,
+        }
+    }
+
+    pub const fn scheme(self) -> &'static str {
+        match self {
+            Self::Socks5h => "socks5h",
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Socks5h => "SOCKS5h (Remote DNS)",
+            Self::Socks5 => "SOCKS5 (Local DNS)",
+            Self::Http => "HTTP",
+            Self::Https => "HTTPS",
+        }
+    }
+
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::Socks5h | Self::Socks5 => "SOCKS5",
+            Self::Http => "HTTP",
+            Self::Https => "HTTPS",
+        }
+    }
+
+    pub const fn is_socks5(self) -> bool {
+        matches!(self, Self::Socks5h | Self::Socks5)
+    }
+
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Socks5h | Self::Socks5 => 1080,
+            Self::Http => 8080,
+            Self::Https => 8443,
+        }
+    }
+
+    pub fn from_scheme(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "socks5h" | "socks5-hostname" => Some(Self::Socks5h),
+            "socks5" | "socks" => Some(Self::Socks5),
+            "http" => Some(Self::Http),
+            "https" => Some(Self::Https),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed representation of a proxy URL for structured editing and safe redaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProxyUrl {
+    pub protocol: ProxyProtocol,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+fn percent_encode_userinfo(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_userinfo(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl ParsedProxyUrl {
+    pub fn to_uri(&self, include_auth: bool) -> String {
+        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if include_auth {
+            if let Some(ref user) = self.username {
+                if !user.is_empty() {
+                    let enc_user = percent_encode_userinfo(user);
+                    let enc_pass = percent_encode_userinfo(self.password.as_deref().unwrap_or(""));
+                    return format!(
+                        "{}://{}:{}@{}:{}",
+                        self.protocol.scheme(),
+                        enc_user,
+                        enc_pass,
+                        host_fmt,
+                        self.port
+                    );
+                }
+            }
+        }
+        format!("{}://{}:{}", self.protocol.scheme(), host_fmt, self.port)
+    }
+}
+
+pub fn default_no_proxy() -> String {
+    "localhost,127.0.0.1,::1,*.local".to_string()
+}
+
+pub const fn default_proxy_timeout_ms() -> u64 {
+    6000
+}
+
+/// Persistent proxy & tunnel settings (`[proxy]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub scope: ProxyScope,
+    #[serde(default = "default_true")]
+    pub remote_dns: bool,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub mpv_url: String,
+    #[serde(default)]
+    pub ytdlp_route: YtdlpProxyRoute,
+    #[serde(default = "default_no_proxy")]
+    pub no_proxy: String,
+    #[serde(default)]
+    pub bridge_port: u16,
+    #[serde(default = "default_proxy_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default)]
+    pub follow_system_env: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            scope: ProxyScope::Both,
+            remote_dns: true,
+            username: String::new(),
+            password: String::new(),
+            mpv_url: String::new(),
+            ytdlp_route: YtdlpProxyRoute::FollowApp,
+            no_proxy: default_no_proxy(),
+            bridge_port: 0,
+            connect_timeout_ms: default_proxy_timeout_ms(),
+            follow_system_env: false,
+        }
+    }
+}
+
+/// Popular local proxy client presets for one-key selection.
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyPreset {
+    pub name: &'static str,
+    pub short_label: &'static str,
+    pub url: &'static str,
+}
+
+pub const PROXY_PRESETS: &[ProxyPreset] = &[
+    ProxyPreset {
+        name: "V2Ray / Xray / v2rayN",
+        short_label: "V2Ray :10808",
+        url: "socks5h://127.0.0.1:10808",
+    },
+    ProxyPreset {
+        name: "Clash / Mihomo / Clash Verge",
+        short_label: "Clash :7890",
+        url: "socks5h://127.0.0.1:7890",
+    },
+    ProxyPreset {
+        name: "Sing-box / Nekoray / Nekobox",
+        short_label: "Sing-box :2080",
+        url: "socks5h://127.0.0.1:2080",
+    },
+    ProxyPreset {
+        name: "Hiddify",
+        short_label: "Hiddify :12334",
+        url: "socks5h://127.0.0.1:12334",
+    },
+    ProxyPreset {
+        name: "Tor Daemon",
+        short_label: "Tor :9050",
+        url: "socks5h://127.0.0.1:9050",
+    },
+    ProxyPreset {
+        name: "SSH Tunnel / Shadowsocks",
+        short_label: "SSH/SOCKS :1080",
+        url: "socks5h://127.0.0.1:1080",
+    },
+    ProxyPreset {
+        name: "Local HTTP Proxy",
+        short_label: "HTTP :8080",
+        url: "http://127.0.0.1:8080",
+    },
+];
+
+/// Parse and normalize a proxy string (`socks5://...`, `socks5h://...`, `http://...`, `https://...`, or bare `host:port`).
+pub fn parse_proxy_url(raw: &str, remote_dns: bool) -> std::result::Result<ParsedProxyUrl, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Proxy address is empty".to_string());
+    }
+    let (mut protocol, rest) = if let Some((scheme, after)) = trimmed.split_once("://") {
+        let proto = ProxyProtocol::from_scheme(scheme).ok_or_else(|| {
+            format!("Unsupported proxy scheme '{scheme}' (use socks5h, socks5, http, or https)")
+        })?;
+        (proto, after)
+    } else {
+        let default_proto = if remote_dns {
+            ProxyProtocol::Socks5h
+        } else {
+            ProxyProtocol::Socks5
+        };
+        (default_proto, trimmed)
+    };
+
+    if protocol == ProxyProtocol::Socks5 && remote_dns {
+        protocol = ProxyProtocol::Socks5h;
+    } else if protocol == ProxyProtocol::Socks5h && !remote_dns {
+        protocol = ProxyProtocol::Socks5;
+    }
+
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (auth_part, host_port) = match authority.rsplit_once('@') {
+        Some((auth, hp)) => (Some(auth), hp),
+        None => (None, authority),
+    };
+
+    let (username, password) = if let Some(auth) = auth_part {
+        if let Some((u, p)) = auth.split_once(':') {
+            (
+                Some(percent_decode_userinfo(u)),
+                Some(percent_decode_userinfo(p)),
+            )
+        } else if !auth.is_empty() {
+            (Some(percent_decode_userinfo(auth)), None)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let (host, port_str) = if host_port.starts_with('[') {
+        let end = host_port
+            .find(']')
+            .ok_or_else(|| "Invalid IPv6 host bracket in proxy URL".to_string())?;
+        let h = &host_port[1..end];
+        let after = &host_port[end + 1..];
+        let p = after.strip_prefix(':');
+        (h.to_string(), p)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h.to_string(), Some(p))
+    } else {
+        (host_port.to_string(), None)
+    };
+
+    let host = host.trim().to_string();
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err("Invalid proxy host".to_string());
+    }
+
+    let port = match port_str {
+        Some(ps) => ps
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid proxy port '{ps}'"))?,
+        None => protocol.default_port(),
+    };
+    if port == 0 {
+        return Err("Proxy port must be between 1 and 65535".to_string());
+    }
+
+    Ok(ParsedProxyUrl {
+        protocol,
+        host,
+        port,
+        username,
+        password,
+    })
+}
+
+impl ProxyConfig {
+    pub fn parsed_primary(&self) -> Option<ParsedProxyUrl> {
+        let mut parsed = parse_proxy_url(&self.url, self.remote_dns).ok()?;
+        if parsed.username.is_none() && !self.username.trim().is_empty() {
+            parsed.username = Some(self.username.trim().to_string());
+            if !self.password.is_empty() {
+                parsed.password = Some(self.password.clone());
+            }
+        }
+        Some(parsed)
+    }
+
+    pub fn parsed_mpv(&self) -> Option<ParsedProxyUrl> {
+        if !self.mpv_url.trim().is_empty() {
+            parse_proxy_url(&self.mpv_url, self.remote_dns).ok()
+        } else {
+            self.parsed_primary()
+        }
+    }
+
+    pub fn effective_app_proxy_url(&self) -> Option<String> {
+        if !self.enabled || !self.scope.includes_app() {
+            return None;
+        }
+        self.parsed_primary().map(|p| p.to_uri(true))
+    }
+
+    pub fn effective_mpv_proxy_url(&self) -> Option<String> {
+        if !self.enabled || !self.scope.includes_mpv() {
+            return None;
+        }
+        self.parsed_mpv().map(|p| p.to_uri(true))
+    }
+
+    pub fn effective_ytdlp_proxy_url(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        match self.ytdlp_route {
+            YtdlpProxyRoute::FollowApp => self.effective_app_proxy_url(),
+            YtdlpProxyRoute::FollowMpv => self.effective_mpv_proxy_url(),
+            YtdlpProxyRoute::Direct => None,
+        }
+    }
+
+    pub fn redacted_display_url(&self) -> String {
+        if let Some(p) = self.parsed_primary() {
+            p.to_uri(false)
+        } else if !self.url.trim().is_empty() {
+            self.url.trim().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn redacted_mpv_display_url(&self) -> String {
+        let trimmed = self.mpv_url.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Ok(p) = parse_proxy_url(trimmed, self.remote_dns) {
+            let mut s = p.to_uri(false);
+            if p.username.as_deref().is_some_and(|u| !u.is_empty()) {
+                s.push_str("  [auth]");
+            }
+            s
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn protocol_badge(&self) -> &'static str {
+        self.parsed_primary()
+            .or_else(|| self.parsed_mpv())
+            .map(|p| p.protocol.short_badge())
+            .unwrap_or("PROXY")
+    }
+
+    pub fn protocol(&self) -> ProxyProtocol {
+        self.parsed_primary()
+            .map(|p| p.protocol)
+            .unwrap_or(if self.remote_dns {
+                ProxyProtocol::Socks5h
+            } else {
+                ProxyProtocol::Socks5
+            })
+    }
+
+    pub fn host(&self) -> String {
+        self.parsed_primary()
+            .map(|p| p.host)
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    }
+
+    pub fn port(&self) -> u16 {
+        self.parsed_primary()
+            .map(|p| p.port)
+            .unwrap_or(10808)
+    }
+
+    pub fn set_structured(&mut self, protocol: ProxyProtocol, host: &str, port: u16) {
+        if protocol == ProxyProtocol::Socks5h {
+            self.remote_dns = true;
+        } else if protocol == ProxyProtocol::Socks5 {
+            self.remote_dns = false;
+        }
+        let parsed = ParsedProxyUrl {
+            protocol,
+            host: host.trim().to_string(),
+            port: if port == 0 {
+                protocol.default_port()
+            } else {
+                port
+            },
+            username: None,
+            password: None,
+        };
+        self.url = parsed.to_uri(false);
+    }
+
+    pub fn apply_raw_url(&mut self, raw: &str) -> std::result::Result<(), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.url.clear();
+            self.username.clear();
+            self.password.clear();
+            return Ok(());
+        }
+        let prev_endpoint = self.parsed_primary().map(|p| (p.host, p.port));
+        if trimmed.to_ascii_lowercase().starts_with("socks5h://") {
+            self.remote_dns = true;
+        } else if trimmed.to_ascii_lowercase().starts_with("socks5://") {
+            self.remote_dns = false;
+        }
+        let parsed = parse_proxy_url(trimmed, self.remote_dns)?;
+        if let Some(u) = parsed.username.clone() {
+            self.username = u;
+            self.password = parsed.password.clone().unwrap_or_default();
+        } else if prev_endpoint
+            .as_ref()
+            .is_some_and(|(h, p)| h != &parsed.host || *p != parsed.port)
+        {
+            self.username.clear();
+            self.password.clear();
+        }
+        self.url = parsed.to_uri(false);
+        Ok(())
     }
 }
 
@@ -1666,6 +2380,37 @@ impl Config {
             .ok_or_else(|| AppError::Config("Could not determine cache directory".into()))
     }
 
+    /// Directory storing always-on rotating diagnostic logs (`<cache_dir>/logs`).
+    pub fn log_dir() -> Result<PathBuf> {
+        Ok(Self::cache_dir()?.join("logs"))
+    }
+
+    /// Active session log file (`<cache_dir>/logs/solus.log`).
+    pub fn app_log_path() -> Result<PathBuf> {
+        Ok(Self::log_dir()?.join("solus.log"))
+    }
+
+    /// Previous rotated session log file (`<cache_dir>/logs/solus.prev.log`).
+    pub fn prev_app_log_path() -> Result<PathBuf> {
+        Ok(Self::log_dir()?.join("solus.prev.log"))
+    }
+
+    /// Active `mpv` session stderr/stdout log file (`<cache_dir>/logs/mpv.log`).
+    pub fn mpv_log_path() -> Result<PathBuf> {
+        Ok(Self::log_dir()?.join("mpv.log"))
+    }
+
+    /// User-visible export folder for one-click privacy-safe bug reports (`~/Solus/Bug Reports`).
+    pub fn bug_reports_dir() -> PathBuf {
+        directories::UserDirs::new()
+            .map(|u| u.home_dir().join("Solus").join("Bug Reports"))
+            .unwrap_or_else(|| {
+                Self::cache_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir())
+                    .join("Bug Reports")
+            })
+    }
+
     /// Returns the path to config.toml
     pub fn config_path() -> Result<PathBuf> {
         Ok(Self::config_dir()?.join("config.toml"))
@@ -1739,6 +2484,7 @@ impl Config {
             if self.wyzie_api_key.is_some()
                 || self.subdl_api_key.is_some()
                 || self.jimaku_api_key.is_some()
+                || !self.proxy.password.is_empty()
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
@@ -2295,6 +3041,10 @@ mod tests {
             wyzie_api_key: Some("wyz_secret_1234".to_string()),
             subdl_api_key: Some("sdl_key_5678".to_string()),
             jimaku_api_key: Some("jmk_token_9012".to_string()),
+            gpu_backend: GpuBackendPreference::SafeWayland,
+            terminal_graphics: TerminalGraphicsMode::KonsoleIterm2,
+            mpris_enabled: true,
+            proxy: ProxyConfig::default(),
         };
         let serialized   = toml::to_string_pretty(&original).unwrap();
         let deserialized: Config = toml::from_str(&serialized).unwrap();

@@ -29,9 +29,11 @@ struct AniSkipResponse {
 
 /// Fetch intro / outro skip timestamps for a given MAL anime ID and episode number.
 pub async fn fetch_skip_times(mal_id: i64, episode: u32) -> Vec<SkipResult> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .timeout(Duration::from_secs(4))
+    let client = crate::services::proxy::apply_runtime_app_proxy(
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .timeout(Duration::from_secs(4)),
+    )
         .build()
         .unwrap_or_default();
 

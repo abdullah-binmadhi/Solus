@@ -241,47 +241,57 @@ fn active_modal_rect(frame_area: Rect, state: &AppState) -> Option<Rect> {
     if state.mode_picker_open {
         return Some(crate::ui::help::mode_picker_rect(frame_area));
     }
-    let (pct_x, pct_y) = if state.watchlist_target_prompt.is_some() {
-        watchlist_modal_pct(frame_area)
-    } else {
-        match state.screen {
-            Screen::UpdateModal => (64, 45),
-            Screen::RemoteModal => (72, 86),
-            Screen::CastModal => (68, 55),
-            Screen::ProfileModal => crate::ui::profile::modal_pct(frame_area),
-            Screen::QueueModal => crate::ui::queue::modal_pct(frame_area),
-            Screen::Help => crate::ui::help::modal_pct(frame_area),
-            Screen::Settings => crate::ui::settings::modal_pct(frame_area),
-            Screen::Setup => crate::ui::setup::modal_pct(frame_area),
-            Screen::AniListLogin => crate::ui::login::modal_pct(frame_area),
-            Screen::Calendar => {
-                if frame_area.width >= 115 && frame_area.height >= 34 {
-                    (94, 90)
-                } else {
-                    (98, 94)
-                }
-            }
-            _ => return None,
-        }
-    };
-    let vert = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - pct_y) / 2),
-            Constraint::Percentage(pct_y),
-            Constraint::Percentage((100 - pct_y) / 2),
-        ])
-        .split(frame_area);
-    Some(
-        Layout::default()
-            .direction(Direction::Horizontal)
+    if state.is_download_modal_open {
+        return Some(crate::state::download_modal_rect_for(
+            frame_area,
+            state.modal_proportion,
+        ));
+    }
+    if state.screen == Screen::ProxyModal {
+        return Some(crate::ui::proxy::modal_rect(frame_area));
+    }
+    if state.watchlist_target_prompt.is_some() {
+        let (pct_x, pct_y) = watchlist_modal_pct(frame_area);
+        let vert = Layout::default()
+            .direction(Direction::Vertical)
             .constraints([
-                Constraint::Percentage((100 - pct_x) / 2),
-                Constraint::Percentage(pct_x),
-                Constraint::Percentage((100 - pct_x) / 2),
+                Constraint::Percentage((100 - pct_y) / 2),
+                Constraint::Percentage(pct_y),
+                Constraint::Percentage((100 - pct_y) / 2),
             ])
-            .split(vert[1])[1],
-    )
+            .split(frame_area);
+        return Some(
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage((100 - pct_x) / 2),
+                    Constraint::Percentage(pct_x),
+                    Constraint::Percentage((100 - pct_x) / 2),
+                ])
+                .split(vert[1])[1],
+        );
+    }
+    match state.screen {
+        Screen::UpdateModal
+        | Screen::RemoteModal
+        | Screen::CastModal
+        | Screen::ProfileModal
+        | Screen::QueueModal
+        | Screen::Help
+        | Screen::Settings
+        | Screen::ProxyModal
+        | Screen::Setup
+        | Screen::AniListLogin
+        | Screen::Calendar
+        | Screen::Search
+        | Screen::TailoredWizard => Some(crate::state::modal_rect_for(
+            frame_area,
+            &state.screen,
+            state.modal_proportion,
+            state.is_sprout_mode(),
+        )),
+        _ => None,
+    }
 }
 
 /// Build the ordered list of visible vertical tiers for the current terminal width.
@@ -530,7 +540,7 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &Ho
         "  SOLUS "
     };
     let brand_fg = if is_sprout { emerald } else { theme.primary };
-    let brand_w = brand_label.chars().count() as u16;
+    let brand_w = crate::ui::bidi::display_width(brand_label) as u16;
     state.home_top_hitboxes.push((
         Rect::new(area.x, area.y, brand_w, 1),
         crate::state::HomeTopHit::ToggleMode,
@@ -549,6 +559,15 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &Ho
 
     // Build right-side clickable pills (always ending with a crisp, unmistakable `Help [?]`)
     let mut right_pills: Vec<(String, Style, crate::state::HomeTopHit)> = Vec::new();
+    if let Some(ref badge) = state.proxy_active_badge {
+        right_pills.push((
+            format!(" [{badge}] "),
+            Style::default()
+                .fg(Color::Rgb(52, 211, 153))
+                .add_modifier(Modifier::BOLD),
+            crate::state::HomeTopHit::Proxy,
+        ));
+    }
     if is_sprout {
         if !state.queue.is_empty() {
             right_pills.push((
@@ -585,7 +604,7 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &Ho
         } else {
             theme.text_dim
         };
-        if area.width >= 110 {
+        if area.width >= 124 {
             right_pills.push((
                 format!(" {} {} ", state.active_profile_icon, state.active_profile_name),
                 Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
@@ -601,6 +620,11 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &Ho
             " [/] Search ".to_string(),
             Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
             crate::state::HomeTopHit::Search,
+        ));
+        right_pills.push((
+            " [s] Settings ".to_string(),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            crate::state::HomeTopHit::Settings,
         ));
     }
 
@@ -622,9 +646,8 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &Ho
 
     let right_width: u16 = right_pills
         .iter()
-        .map(|(lbl, _, _)| lbl.chars().count() as u16 + 1)
-        .sum::<u16>()
-        .saturating_add(1);
+        .map(|(lbl, _, _)| crate::ui::bidi::display_width(lbl) as u16 + 1)
+        .sum::<u16>();
 
     for (num, row, label) in top_bar_shelves(data) {
         let is_active = state.active_row == row;
@@ -633,8 +656,8 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &Ho
         } else {
             format!(" {}:{} ", num, label)
         };
-        let pill_w = pill_text.chars().count() as u16;
-        if used_width + pill_w + right_width >= area.width {
+        let pill_w = crate::ui::bidi::display_width(&pill_text) as u16;
+        if used_width + pill_w + 1 + right_width > area.width {
             break;
         }
         state.home_top_hitboxes.push((
@@ -653,15 +676,15 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &Ho
         used_width += pill_w + 1;
     }
 
-    let remaining = area.width.saturating_sub(used_width + right_width) as usize;
+    let remaining = area.width.saturating_sub(used_width.saturating_add(right_width)) as usize;
     if remaining > 0 {
         spans.push(Span::raw(" ".repeat(remaining)));
     }
 
-    let mut rx = area.x + area.width.saturating_sub(right_width);
+    let mut rx = area.x.saturating_add(used_width).saturating_add(remaining as u16);
     for (lbl, style, hit) in right_pills {
-        let w = lbl.chars().count() as u16;
-        if rx + w <= area.x + area.width {
+        let w = crate::ui::bidi::display_width(&lbl) as u16;
+        if rx.saturating_add(w) <= area.x.saturating_add(area.width) {
             state
                 .home_top_hitboxes
                 .push((Rect::new(rx, area.y, w, 1), hit));
@@ -2795,6 +2818,23 @@ mod tests {
                         .any(|(_, h)| *h == crate::state::HomeTopHit::Notes),
                     "missing clickable Notes hitbox at w={width}"
                 );
+                if let Some((s_rect, _)) = state
+                    .home_top_hitboxes
+                    .iter()
+                    .find(|(_, h)| *h == crate::state::HomeTopHit::Settings)
+                {
+                    let mut pill_slice = String::new();
+                    for x in s_rect.x..s_rect.right().min(width) {
+                        pill_slice.push_str(buf[(x, s_rect.y)].symbol());
+                    }
+                    assert!(
+                        pill_slice.contains("Settings"),
+                        "Settings hitbox misaligned at w={width} ({:?}): got `{pill_slice}`",
+                        mode
+                    );
+                } else {
+                    panic!("missing clickable Settings hitbox at w={width} ({:?})", mode);
+                }
                 if mode.is_lite() {
                     assert!(
                         !rendered.contains("SAVAGE DECK"),

@@ -338,7 +338,7 @@ install_linux_terminal_pkg() {
       fi
       ;;
     pacman)
-      if ! ${sudo_cmd} pacman -Sy --needed --noconfirm "${term}"; then
+      if ! ${sudo_cmd} pacman -Syu --needed --noconfirm "${term}"; then
         warn "Could not install ${term} via pacman (Solus will still run in your current terminal)."
       fi
       ;;
@@ -432,7 +432,19 @@ install_linux_deps() {
             ;;
           pacman)
             info "Installing playback dependencies via pacman (${missing_core[*]})..."
-            ${sudo_cmd} pacman -Sy --needed --noconfirm "${missing_core[@]}" || warn "Some pacman packages could not be installed."
+            # Avoid partial upgrades on Arch (prevents broken mpv shared library mismatches like libx265)
+            # and respect AUR mpv variants (e.g. mpv-git) if already installed and working.
+            local pacman_pkgs=()
+            for p in "${missing_core[@]}"; do
+              if [[ "${p}" == "mpv" ]] && pacman -Q mpv-git >/dev/null 2>&1; then
+                info "Detected AUR mpv-git — keeping existing mpv package."
+                continue
+              fi
+              pacman_pkgs+=("${p}")
+            done
+            if [[ "${#pacman_pkgs[@]}" -gt 0 ]]; then
+              ${sudo_cmd} pacman -Syu --needed --noconfirm "${pacman_pkgs[@]}" || warn "Some pacman packages could not be installed."
+            fi
             ;;
           dnf)
             info "Installing playback dependencies via dnf (${missing_core[*]})..."
