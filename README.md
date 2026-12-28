@@ -1,14 +1,6 @@
-```text
-              .     *     .
-          \     \   |   /     /         ███████╗ ██████╗ ██╗     ██╗   ██╗███████╗
-        .   \  .-'‾‾‾‾‾'-.  /   .       ██╔════╝██╔═══██╗██║     ██║   ██║██╔════╝
-     ───────  /   ╭───╮   \  ───────    ███████╗██║   ██║██║     ██║   ██║███████╗
-              │   │ ✦ │   │             ╚════██║██║   ██║██║     ██║   ██║╚════██║
-     ───────  \   ╰───╯   /  ───────    ███████║╚██████╔╝███████╗╚██████╔╝███████║
-        '   /  '-._____.-'  \   '       ╚══════╝ ╚═════╝ ╚══════╝ ╚═════╝ ╚══════╝
-          /     /   |   \     \         ───────────────────────────────────────────
-              '     *     '             Fast, Ad-Free Terminal Anime Theatre · v3.0
-```
+<p align="center">
+  <img src="assets/social-preview.png" alt="Solus — Fast, Ad-Free Terminal Anime Theatre" width="100%" />
+</p>
 
 **Solus** is a fast, lightweight anime theatre and AniList / MyAnimeList companion that runs right inside your terminal—with crisp cover art, sharper Anime4K video quality, verified always-in-sync subtitles, automatic intro & outro skipping, Sprout & Savage modes, and a fraction of the memory a web browser uses.
 
