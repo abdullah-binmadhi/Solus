@@ -1338,6 +1338,33 @@ pub struct AppState {
     /// Playback options: true while at least one provider is ready and slower mirrors / sub checks continue
     pub is_probing_more_sources: bool,
 
+    /// Real-time Provider discovery completion (`0..=100`)
+    pub provider_load_pct: u8,
+
+    /// Number of provider probe tasks completed in the active pass
+    pub provider_load_done: u8,
+
+    /// Total provider probe tasks in the active pass (default 6)
+    pub provider_load_total: u8,
+
+    /// Real-time Subtitle discovery & 3-gate verification completion (`0..=100`)
+    pub sub_load_pct: u8,
+
+    /// Number of subtitle tracks verified so far in the active pass
+    pub sub_load_done: u16,
+
+    /// Total candidate subtitle tracks being verified in the active pass
+    pub sub_load_total: u16,
+
+    /// Active subtitle loading phase (`Scanning` -> `Verifying` -> `Ready`)
+    pub sub_load_stage: crate::api::subtitles::SubLoadStage,
+
+    /// True when automatic dual-stack retry is running after an IPv4-only empty pass
+    pub provider_retrying_dual_stack: bool,
+
+    /// Timestamp when the active stream discovery pass began
+    pub stream_load_started_at: Option<std::time::Instant>,
+
     /// Playback options: direct master m3u8 URL if resolved
     pub pending_master_url: Option<String>,
 
@@ -1792,7 +1819,7 @@ pub struct AppState {
     pub update_modal_slide:          usize,
     pub update_modal_scroll:         u16,
     pub update_modal_tab_hitboxes:   [Option<Rect>; 2],
-    pub update_modal_preview_hitboxes: [Option<Rect>; 5],
+    pub update_modal_preview_hitboxes: [Option<Rect>; crate::ui::update_modal::UPDATE_MODAL_PAGER_SLOTS],
     pub update_modal_action_hitbox:  Option<Rect>,
     pub update_preview_raw:          HashMap<String, image::DynamicImage>,
     pub update_preview_protos:       HashMap<(String, u16, u16), Box<dyn StatefulProtocol>>,
@@ -2010,6 +2037,15 @@ impl AppState {
             playback_sub_focused: false,
             is_loading_subs: false,
             is_probing_more_sources: false,
+            provider_load_pct: 100,
+            provider_load_done: crate::api::subtitles::PROVIDER_PROBE_TOTAL,
+            provider_load_total: crate::api::subtitles::PROVIDER_PROBE_TOTAL,
+            sub_load_pct: 100,
+            sub_load_done: 0,
+            sub_load_total: 0,
+            sub_load_stage: crate::api::subtitles::SubLoadStage::Ready,
+            provider_retrying_dual_stack: false,
+            stream_load_started_at: None,
             pending_master_url: None,
             pending_playback_query: None,
             pending_dub: false,
@@ -2245,7 +2281,7 @@ impl AppState {
             update_modal_slide: 0,
             update_modal_scroll: 0,
             update_modal_tab_hitboxes: [None, None],
-            update_modal_preview_hitboxes: [None; 5],
+            update_modal_preview_hitboxes: [None; crate::ui::update_modal::UPDATE_MODAL_PAGER_SLOTS],
             update_modal_action_hitbox: None,
             update_preview_raw: HashMap::new(),
             update_preview_protos: HashMap::new(),
@@ -3243,6 +3279,7 @@ impl AppState {
         self.playback_sub_focused = false;
         self.is_loading_subs = true;
         self.is_probing_more_sources = false;
+        self.begin_stream_loading();
         self.pending_master_url = None;
         self.playback_audio_tracks.clear();
         self.playback_sub_languages = vec![
@@ -3257,6 +3294,68 @@ impl AppState {
             1
         };
         self.screen = Screen::PlaybackOptions;
+    }
+
+    /// Reset real-time Provider & Subtitle progress indicators for a fresh discovery pass.
+    pub fn begin_stream_loading(&mut self) {
+        self.provider_load_pct = 0;
+        self.provider_load_done = 0;
+        self.provider_load_total = crate::api::subtitles::PROVIDER_PROBE_TOTAL;
+        self.sub_load_pct = 0;
+        self.sub_load_done = 0;
+        self.sub_load_total = 0;
+        self.sub_load_stage = crate::api::subtitles::SubLoadStage::Scanning;
+        self.provider_retrying_dual_stack = false;
+        self.stream_load_started_at = Some(std::time::Instant::now());
+    }
+
+    /// Apply a real-time progress snapshot monotonically (resetting only when dual-stack retry starts).
+    pub fn apply_stream_load_progress(&mut self, p: crate::api::subtitles::StreamLoadProgress) {
+        if p.retrying_dual_stack && !self.provider_retrying_dual_stack {
+            self.provider_retrying_dual_stack = true;
+            self.provider_load_pct = p.provider_pct.min(100);
+            self.provider_load_done = p.provider_done;
+            self.provider_load_total = p.provider_total.max(1);
+            self.sub_load_pct = p.sub_pct.min(100);
+            self.sub_load_done = p.sub_done;
+            self.sub_load_total = p.sub_total;
+            self.sub_load_stage = p.sub_stage;
+            return;
+        }
+        self.provider_load_total = p.provider_total.max(1);
+        self.provider_load_done = self.provider_load_done.max(p.provider_done).min(self.provider_load_total);
+        self.provider_load_pct = self.provider_load_pct.max(p.provider_pct).min(100);
+        if p.sub_total > 0 {
+            if self.sub_load_total == p.sub_total {
+                self.sub_load_done = self.sub_load_done.max(p.sub_done).min(p.sub_total);
+            } else {
+                self.sub_load_total = p.sub_total;
+                self.sub_load_done = p.sub_done.min(p.sub_total);
+            }
+        }
+        self.sub_load_pct = self.sub_load_pct.max(p.sub_pct).min(100);
+        if p.sub_stage == crate::api::subtitles::SubLoadStage::Ready
+            || (p.sub_stage == crate::api::subtitles::SubLoadStage::Verifying
+                && self.sub_load_stage == crate::api::subtitles::SubLoadStage::Scanning)
+        {
+            self.sub_load_stage = p.sub_stage;
+        }
+        if self.provider_load_pct >= 100 {
+            self.is_probing_more_sources = false;
+        }
+    }
+
+    /// Lock both Provider and Subtitle indicators to `100%` (e.g. on completion or prefetch cache hit).
+    pub fn finish_stream_loading(&mut self) {
+        self.provider_load_total = self.provider_load_total.max(crate::api::subtitles::PROVIDER_PROBE_TOTAL);
+        self.provider_load_done = self.provider_load_total;
+        self.provider_load_pct = 100;
+        if self.sub_load_total > 0 {
+            self.sub_load_done = self.sub_load_total;
+        }
+        self.sub_load_pct = 100;
+        self.sub_load_stage = crate::api::subtitles::SubLoadStage::Ready;
+        self.provider_retrying_dual_stack = false;
     }
 
     /// Return the currently selected media player.

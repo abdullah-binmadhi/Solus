@@ -3129,8 +3129,37 @@ pub async fn verify_and_prebake_subtitles(
     episode: u32,
     candidates: Vec<crate::api::subtitles::SubtitleOption>,
 ) -> Vec<crate::api::subtitles::SubtitleOption> {
+    verify_and_prebake_subtitles_with_progress(client, anime_id, episode, candidates, |_, _, _| {})
+        .await
+}
+
+/// Live 3-Gate Verified Subtitle Truth Detector with per-track progress reporting.
+/// Calls `on_progress(done, total, anchor_ready)` when the 0ms anchor finishes and after
+/// every candidate track completes verification (pass or drop), always ending at `(total, total, true)`.
+pub async fn verify_and_prebake_subtitles_with_progress<F>(
+    client: &reqwest::Client,
+    anime_id: i64,
+    episode: u32,
+    candidates: Vec<crate::api::subtitles::SubtitleOption>,
+    on_progress: F,
+) -> Vec<crate::api::subtitles::SubtitleOption>
+where
+    F: Fn(usize, usize, bool) + Send + Sync,
+{
     use crate::api::subtitles::{iso639_2_for_lang, SubtitleOption, SubtitleSource};
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let total_candidates = candidates
+        .iter()
+        .filter(|opt| !opt.is_none() && !opt.url.is_empty())
+        .count();
+    if total_candidates == 0 {
+        on_progress(0, 0, true);
+        return Vec::new();
+    }
 
     let cache_dir = cache_dir_subs().ok();
 
@@ -3151,101 +3180,114 @@ pub async fn verify_and_prebake_subtitles(
         }
     }
 
+    on_progress(0, total_candidates, true);
+
     let anchor_arc = Arc::new(anchor_url_and_text);
     let sem = Arc::new(tokio::sync::Semaphore::new(10));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let progress_cb = Arc::new(on_progress);
 
     let futs = candidates.into_iter().map(|mut opt| {
         let client = client.clone();
         let anchor_arc = Arc::clone(&anchor_arc);
         let sem = Arc::clone(&sem);
         let cache_dir = cache_dir.clone();
+        let completed = Arc::clone(&completed);
+        let progress_cb = Arc::clone(&progress_cb);
 
         async move {
             if opt.is_none() || opt.url.is_empty() {
                 return None;
             }
-            let _permit = sem.acquire_owned().await.ok()?;
-            let iso = iso639_2_for_lang(&opt.code);
+            let result = async {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let iso = iso639_2_for_lang(&opt.code);
 
-            // Build ordered URL list: primary + up to 1 fallback mirror (keeps worst-case <= 4s per track)
-            let mut urls: Vec<String> = vec![opt.url.clone()];
-            for m in &opt.mirror_urls {
-                if !m.is_empty() && !urls.contains(m) && urls.len() < 2 {
-                    urls.push(m.clone());
+                // Build ordered URL list: primary + up to 1 fallback mirror (keeps worst-case <= 4s per track)
+                let mut urls: Vec<String> = vec![opt.url.clone()];
+                for m in &opt.mirror_urls {
+                    if !m.is_empty() && !urls.contains(m) && urls.len() < 2 {
+                        urls.push(m.clone());
+                    }
                 }
-            }
 
-            if opt.source == SubtitleSource::StreamNative {
-                // Native stream track: already 0ms frame-accurate to the exact video!
-                // Verify reachability + script authenticity (reusing downloaded anchor text if identical).
-                for url in &urls {
-                    let text_opt = if let Some((ref a_url, ref a_txt, _)) = *anchor_arc {
-                        if a_url == url {
-                            Some(a_txt.clone())
+                if opt.source == SubtitleSource::StreamNative {
+                    // Native stream track: already 0ms frame-accurate to the exact video!
+                    // Verify reachability + script authenticity (reusing downloaded anchor text if identical).
+                    for url in &urls {
+                        let text_opt = if let Some((ref a_url, ref a_txt, _)) = *anchor_arc {
+                            if a_url == url {
+                                Some(a_txt.clone())
+                            } else {
+                                download_subtitle_text_smart_for_lang_and_ep(&client, url, 4, Some(iso), Some(episode)).await.ok()
+                            }
                         } else {
                             download_subtitle_text_smart_for_lang_and_ep(&client, url, 4, Some(iso), Some(episode)).await.ok()
-                        }
-                    } else {
-                        download_subtitle_text_smart_for_lang_and_ep(&client, url, 4, Some(iso), Some(episode)).await.ok()
-                    };
+                        };
 
-                    if let Some(raw_text) = text_opt {
-                        let cues = parse_subtitle_intervals(&raw_text);
-                        if cues.len() >= 6 && verify_language_script(&raw_text, iso) {
-                            if let Some(ref dir) = cache_dir {
-                                let ext = subtitle_ext_for_content(&raw_text);
-                                let hash = url_fnv1a_hash8(url);
-                                let path = dir.join(format!("{anime_id}_{episode}_{iso}_nat_{hash}_v8.{ext}"));
-                                let styled = crate::services::substyler::apply_signage_collision_avoidance(&raw_text);
-                                if is_valid_subtitle_content(&styled) && std::fs::write(&path, &styled).is_ok() {
-                                    let _ = std::fs::write(format!("{}.raw", path.display()), &raw_text);
-                                    let _ = std::fs::write(sub_v6_marker_path(&path.to_string_lossy()), "offset=0.000\nnative=1\n");
-                                    opt.url = path.to_string_lossy().into_owned();
+                        if let Some(raw_text) = text_opt {
+                            let cues = parse_subtitle_intervals(&raw_text);
+                            if cues.len() >= 6 && verify_language_script(&raw_text, iso) {
+                                if let Some(ref dir) = cache_dir {
+                                    let ext = subtitle_ext_for_content(&raw_text);
+                                    let hash = url_fnv1a_hash8(url);
+                                    let path = dir.join(format!("{anime_id}_{episode}_{iso}_nat_{hash}_v8.{ext}"));
+                                    let styled = crate::services::substyler::apply_signage_collision_avoidance(&raw_text);
+                                    if is_valid_subtitle_content(&styled) && std::fs::write(&path, &styled).is_ok() {
+                                        let _ = std::fs::write(format!("{}.raw", path.display()), &raw_text);
+                                        let _ = std::fs::write(sub_v6_marker_path(&path.to_string_lossy()), "offset=0.000\nnative=1\n");
+                                        opt.url = path.to_string_lossy().into_owned();
+                                    }
                                 }
+                                opt.stream_label = format!("{} [Native · 0ms]", opt.name);
+                                return Some(opt);
                             }
-                            opt.stream_label = format!("{} [Native · 0ms]", opt.name);
-                            return Some(opt);
                         }
                     }
+                    return None;
                 }
-                return None;
-            }
 
-            // External track (IMDb-Exact): MUST pass ALL 3 gates against the 0ms StreamNative anchor!
-            let Some((_, _, ref anchor_cues)) = *anchor_arc else {
-                // Without a verified 0ms StreamNative anchor we cannot guarantee external sync -> drop!
-                return None;
-            };
-
-            for url in &urls {
-                let Ok(raw_text) = download_subtitle_text_smart_for_lang_and_ep(&client, url, 4, Some(iso), Some(episode)).await else {
-                    continue;
+                // External track (IMDb-Exact): MUST pass ALL 3 gates against the 0ms StreamNative anchor!
+                let Some((_, _, ref anchor_cues)) = *anchor_arc else {
+                    // Without a verified 0ms StreamNative anchor we cannot guarantee external sync -> drop!
+                    return None;
                 };
-                if let Some((baked_text, sync)) = verify_and_align_external_candidate_text(&raw_text, iso, anchor_cues) {
-                    if let Some(ref dir) = cache_dir {
-                        let ext = subtitle_ext_for_content(&baked_text);
-                        let hash = url_fnv1a_hash8(url);
-                        let path = dir.join(format!("{anime_id}_{episode}_{iso}_ver_{hash}_v8.{ext}"));
-                        if std::fs::write(&path, &baked_text).is_ok() {
-                            let _ = std::fs::write(format!("{}.raw", path.display()), &raw_text);
-                            let _ = std::fs::write(
-                                sub_v6_marker_path(&path.to_string_lossy()),
-                                format!("offset={:.3}\nverified=1\n", sync.offset_seconds),
-                            );
-                            opt.url = path.to_string_lossy().into_owned();
-                        }
-                    }
-                    opt.stream_label = format!("{} [Verified · 0ms]", opt.name);
-                    return Some(opt);
-                }
-            }
 
-            // Failed reachability, script authenticity, or sync proof across all mirrors -> DROP!
-            None
+                for url in &urls {
+                    let Ok(raw_text) = download_subtitle_text_smart_for_lang_and_ep(&client, url, 4, Some(iso), Some(episode)).await else {
+                        continue;
+                    };
+                    if let Some((baked_text, sync)) = verify_and_align_external_candidate_text(&raw_text, iso, anchor_cues) {
+                        if let Some(ref dir) = cache_dir {
+                            let ext = subtitle_ext_for_content(&baked_text);
+                            let hash = url_fnv1a_hash8(url);
+                            let path = dir.join(format!("{anime_id}_{episode}_{iso}_ver_{hash}_v8.{ext}"));
+                            if std::fs::write(&path, &baked_text).is_ok() {
+                                let _ = std::fs::write(format!("{}.raw", path.display()), &raw_text);
+                                let _ = std::fs::write(
+                                    sub_v6_marker_path(&path.to_string_lossy()),
+                                    format!("offset={:.3}\nverified=1\n", sync.offset_seconds),
+                                );
+                                opt.url = path.to_string_lossy().into_owned();
+                            }
+                        }
+                        opt.stream_label = format!("{} [Verified · 0ms]", opt.name);
+                        return Some(opt);
+                    }
+                }
+
+                // Failed reachability, script authenticity, or sync proof across all mirrors -> DROP!
+                None
+            }
+            .await;
+
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            progress_cb(done.min(total_candidates), total_candidates, true);
+            result
         }
     });
 
-    // Stream results through FuturesUnordered with a strict 6.5s overall deadline so a slow CDN
+    // Stream results through FuturesUnordered with a strict 8s overall deadline so a slow CDN
     // never stalls Playback Options for 30–60s; every track verified before the deadline is kept!
     use futures_util::stream::{FuturesUnordered, StreamExt};
     let mut pool: FuturesUnordered<_> = futs.collect();
@@ -3258,6 +3300,7 @@ pub async fn verify_and_prebake_subtitles(
             Ok(None) | Err(_) => break,
         }
     }
+    progress_cb(total_candidates, total_candidates, true);
     crate::api::subtitles::prioritize_subtitles(&mut verified);
     verified
 }

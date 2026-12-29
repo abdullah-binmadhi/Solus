@@ -69,6 +69,12 @@ impl EpisodePrefetchState {
         self.cache.insert(key, CachedStreamEntry { info, cached_at: now });
     }
 
+    /// Remove any cached entry and cooldown for `key` (used by `[r] Retry`).
+    pub fn invalidate(&mut self, key: PrefetchKey) {
+        self.cache.remove(&key);
+        self.cooldowns.remove(&key);
+    }
+
     /// Mark an in-flight prefetch as finished; applies retry cooldown if `succeeded` is false.
     pub fn finish(&mut self, key: PrefetchKey, succeeded: bool, now: Instant) {
         if self.in_flight == Some(key) {

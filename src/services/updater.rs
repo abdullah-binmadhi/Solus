@@ -221,23 +221,22 @@ pub fn current_release_notes_hash() -> String {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[SECTION] What's New in v3.0.0 — Reliability, Proxy Tunnel, Konsole HD, MPRIS & In-Player Quality",
-    "[NEW] Built-In SOCKS5 / HTTP Proxy & Tunnel (App + Anime Streams): Route AniList, MyAnimeList, streaming providers, subtitles, offline downloads, and video playback through your SOCKS5 or HTTP proxy right inside Solus—while keeping local TV casting and phone remote direct on your home Wi-Fi. How to use: Open Settings [s] -> Proxy & Tunnel, press [a] for One-Click Auto-Setup (detects Clash, V2Ray, Sing-box, Hiddify, Tor, SSH, or OS proxy), press [p] for quick presets, or press [Tab] for full Manual controls. Active proxies show a live [⇄ SOCKS5 · 48ms] badge in the top bar.",
-    "[NEW] In-Player Quality & Upscaling Menu: Switch anime resolution (1080p, 720p, 480p, 360p) and live Anime4K GPU upscaling (Off, Balanced, Ultra) right inside the video player window without returning to the terminal—preserving your exact timestamp and subtitles. How to use: Move your mouse near the bottom-right corner of the player window (or while buffering) and click the [1080p ▴] pill.",
-    "[NEW] Native KDE Konsole HD Graphics & Terminal Graphics Selector: KDE Konsole and Yakuake now render crisp, cell-locked HD anime posters and thumbnails with ghost-free screen clearing and zero HiDPI drift. You can also switch terminal graphics protocols live anytime without restarting. How to use: Works automatically in Konsole, or open Settings [s] -> Terminal Graphics to pick Auto, Kitty, Konsole / iTerm2, Sixel, or Half-Block.",
-    "[NEW] Native Linux OS Media Controls & Clean Audio Mixer Name: Solus now registers natively with your Linux desktop's media system (MPRIS) and labels its audio cleanly as Solus in PipeWire and PulseAudio. See live anime titles, episode numbers, and cover art on your desktop bar and lock screen, and control Play, Pause, Seek, Next Episode, and Previous Episode from media keys, Bluetooth headphones, or playerctl—with automatic duplicate-widget protection. How to use: Works automatically on Linux! Toggle OS Media Controls anytime in Settings [s].",
-    "[NEW] Always-On Debug Logs & One-Click Privacy-Safe Bug Reports: Solus now keeps lightweight rotating session and player logs in the background with zero setup. Export a complete diagnostic report to ~/Solus/Bug Reports/ (keeping the latest 10 automatically), copy a summary to your clipboard, and open a pre-filled GitHub Issue—while automatically scrubbing AniList/MAL tokens, subtitle API keys, proxy passwords, emails, IP addresses, anime titles, and your home folder path. How to use: Open Settings [s] -> Report a Bug / Export Logs, or run solus report / solus logs in your terminal (add --debug for extra detail).",
-    "[SECTION] Playback Stability & Seamless Updates",
-    "[FIXED] 3-Tier Hyprland & Wayland Crash Auto-Recovery + Persistent GPU Backend Selector: Fixed instant window closes on Hyprland and Wayland desktops running newer mpv + Vulkan builds. Solus now proactively guards Wayland color-surface hints, escalates smoothly across Safe Color Surface and OpenGL fallback tiers, checks for dead processes during Hyprland PiP matching, and adds a persistent GPU Backend selector that stays saved across updates. How to use: Automatic by default, or pick Auto, Vulkan, OpenGL, or Safe Wayland anytime in Settings [s] -> Video Backend (GPU API).",
-    "[FIXED] No More Early Intro-Skip Crashes or End-of-Episode Jumps: Auto-Skip Intro/Outro now waits until your stream is completely loaded and seekable before jumping—fixing episodes with an opening right at 0:00—and guards against ending skips that land past the final second.",
-    "[FIXED] Broken System Player Diagnostics & Safer Arch Linux Installs: If your system's mpv player is missing a shared library after a partial system upgrade, Solus automatically falls back to another working mpv if present and reports BROKEN with exact fix advice in solus doctor. The Arch Linux installer now runs a full system upgrade and respects AUR packages like mpv-git.",
-    "[NEW] Verified Hands-Free Updates, Package Manager Detection & CLI Updater: Every in-app update now verifies its SHA256 checksum before installing, automatically detects package-manager installs (Homebrew, Arch AUR, APT, RPM, Windows Scoop, Cargo, Nix) so it never overwrites managed files, and relaunches politely once you finish watching or downloading. How to use: Works automatically by default, or run solus update in your terminal anytime.",
+    "[SECTION] What's New in v3.1.0 — Provider Fix, Live Loading % & 19 Animated Loading Screens",
+    "[FIXED] Missing Providers Bug & Instant Refresh: Fixed an issue where a brief hiccup from a streaming site could make Solus pause it for too long or give up early, leaving episodes showing 'No source for Ep' until several minutes later. Solus now gives every source a fair chance to load, automatically tries a backup connection if needed, skips broken placeholder links, and lets you press [r] anytime to retry providers right away.",
+    "[NEW] Live 0% to 100% Loading Indicators (Quality of Life): Both the Provider and Available Subtitles boxes now show a live loading percentage and slim progress bar while sources and languages are being gathered. You can pick a provider as soon as it pops in, and once each box turns green with ✓ 100%, you know everything has completely finished loading.",
+    "[NEW] 19 Hand-Crafted Animated Loading Screens: Replaced the old loading screen with 19 bespoke animated anime scenes inspired by Phaenna, spanning Tokyo Ghoul, Hunter x Hunter, Blue Lock, Death Note, and Serial Experiments Lain. Each screen features its own custom frame, gentle floating effects, and matching progress bar, cycling through all 19 scenes without repeating back-to-back.",
+    "[SECTION] Featured Loading Screen Previews (Use ← / → to Flip Slides)",
+    "[NEW] Preview 1 · Live Provider & Subtitle Progress: Shows real-time loading percentages on both the Provider and Subtitle lists so you never have to guess whether more sources or languages are still arriving.",
+    "[NEW] Preview 2 · Lain — Connecting to the Wired: Frames Lain inside a curved retro monitor with glowing amber blocks and gentle drifting scanlines. Soft powerlines stretch across the dark backdrop while your episode gets ready to play.",
+    "[NEW] Preview 3 · Misa & Rem — Gothic Cathedral Arch: Sets Misa and Rem inside a pointed stone cathedral window warmed by soft candlelight from below. Delicate ash drifts upward beside a slim golden progress line as your stream loads.",
+    "[NEW] Preview 4 · Chrollo — Gilded Requiem: Displays Chrollo seated on his throne inside an ornate antique gold frame flanked by tall cathedral arches. Warm golden embers rise gently around the stage while your episode loads.",
+    "[IMPROVED] Matching Remote Companion Art: The phone remote and Settings preview now also showcase all 19 new anime art pieces in place of the older cards.",
 ];
 
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str)] = &[
     ("@AleReb", "Huge shoutout for his second contribution to Solus (feat/download-subtitle-language)—bringing multi-language offline subtitle selection that inspired the full subtitle sync engine, detection, and vault overhaul!"),
     ("Yawnos", "Suggested the Batch Queue 'No Subtitles' option, smart DUB subtitle defaults, and bulk Watch Queue subtitle toggle."),
-    ("Solus & Phaenna Community", "Thank you to everyone reporting Hyprland/Wayland crashes, Konsole rendering, Linux media controls, proxy tunneling, and packaging feedback that powered Solus v3.0.0!"),
+    ("Solus & Phaenna Community", "Thank you to everyone who reported missing providers, shared ideas for loading indicators, and inspired the new animated loading screens in Solus v3.1.0!"),
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -1523,20 +1522,23 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
     #[test]
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
-        assert!(notes.len() >= 10, "v3.0.0 release notes should be rich and thorough");
-        assert!(notes.iter().any(|n| n.starts_with("[SECTION]")));
-        assert!(notes.iter().any(|n| n.contains("SOCKS5 / HTTP Proxy")));
-        assert!(notes.iter().any(|n| n.contains("In-Player Quality & Upscaling")));
-        assert!(notes.iter().any(|n| n.contains("KDE Konsole")));
-        assert!(notes.iter().any(|n| n.contains("OS Media Controls")));
-        assert!(notes.iter().any(|n| n.contains("Privacy-Safe Bug Reports")));
-        assert!(notes.iter().any(|n| n.contains("Hyprland & Wayland")));
-        assert!(notes.iter().any(|n| n.contains("SHA256")));
+        assert!(notes.len() >= 9, "v3.1.0 release notes should cover all highlights");
+        assert!(notes.iter().any(|n| n.starts_with("[SECTION]") && n.contains("v3.1.0")));
+        assert!(notes.iter().any(|n| n.contains("Missing Providers Bug")));
+        assert!(notes.iter().any(|n| n.contains("Live 0% to 100% Loading Indicators")));
+        assert!(notes.iter().any(|n| n.contains("19 Hand-Crafted Animated Loading Screens")));
+        assert!(notes.iter().any(|n| n.contains("Lain — Connecting to the Wired")));
+        assert!(notes.iter().any(|n| n.contains("Misa & Rem — Gothic Cathedral Arch")));
+        assert!(notes.iter().any(|n| n.contains("Chrollo — Gilded Requiem")));
         assert!(COMMUNITY_SHOUTOUTS.iter().any(|(name, msg)| *name == "@AleReb" && msg.contains("second contribution")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
             assert!(!lower.contains("plain english"), "should not mention plain english: {n}");
             assert!(!lower.contains("jargon"), "should not mention jargon: {n}");
+            assert!(!lower.contains("bgra"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("ipv4"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("ipv6"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("cooldown"), "should stay free of technical jargon: {n}");
             assert!(!lower.contains("lanczos"), "should stay free of technical jargon: {n}");
             assert!(!lower.contains("semaphore"), "should stay free of technical jargon: {n}");
             assert!(!lower.contains("sighup"), "should stay free of technical jargon: {n}");

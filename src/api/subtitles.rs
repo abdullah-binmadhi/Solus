@@ -344,13 +344,16 @@ impl ResolvedStreamLadder {
 }
 
 pub fn build_http_client(force_ipv4: bool, timeout_secs: u64) -> reqwest::Client {
+    let (active_proxy, _) = crate::services::proxy::active_app_proxy();
     let mut builder = crate::services::proxy::apply_runtime_app_proxy(
         reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(timeout_secs.clamp(3, 6)))
-            .timeout(Duration::from_secs(timeout_secs.max(4))),
+            .connect_timeout(Duration::from_secs(timeout_secs.clamp(4, 6)))
+            .timeout(Duration::from_secs(timeout_secs.clamp(8, 15))),
     );
-    if force_ipv4 {
+    // Only bind local IPv4 when connecting directly; forcing 0.0.0.0 breaks IPv6 local proxies
+    // (e.g. socks5h://[::1]:1080) and is unnecessary when a proxy owns the upstream socket.
+    if force_ipv4 && active_proxy.is_none() {
         builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     }
     builder.build().unwrap_or_default()
@@ -1176,7 +1179,7 @@ async fn probe_hls_segment_health(
     let Ok(resp) = client
         .get(playlist_url)
         .header("Referer", referer)
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
         .send()
         .await
     else {
@@ -1212,7 +1215,7 @@ async fn probe_hls_segment_health(
         let Ok(v_resp) = client
             .get(&target_url)
             .header("Referer", referer)
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(4))
             .send()
             .await
         else {
@@ -1239,33 +1242,97 @@ async fn probe_hls_segment_health(
     probe_segment_zero_bytes(client, &target_url, referer).await
 }
 
+fn is_html_or_text_error_payload(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    // Valid MPEG-TS sync byte (0x47) or disguised image header (PNG/JPEG/GIF/WEBP) is real media.
+    if bytes[0] == 0x47
+        || crate::services::hls_proxy::detect_disguised_image_prefix(bytes).is_some()
+    {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(128)])
+        .trim_start()
+        .to_ascii_lowercase();
+    head.starts_with("<!doctype")
+        || head.starts_with("<html")
+        || head.contains("<html")
+        || head.contains("<!doctype")
+        || head.starts_with("{\"error\"")
+        || head.starts_with("403 forbidden")
+        || head.starts_with("404 not found")
+        || head.starts_with("access denied")
+}
+
+async fn read_up_to_64k(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+    const LIMIT: usize = 65_536;
+    let mut buf = Vec::with_capacity(LIMIT);
+    while buf.len() < LIMIT {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (LIMIT - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                if buf.is_empty() {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    Some(buf)
+}
+
 async fn probe_segment_zero_bytes(
     client: &reqwest::Client,
     seg_url: &str,
     referer: &str,
 ) -> (bool, bool) {
     let t0 = std::time::Instant::now();
-    let Ok(resp) = client
+    let resp = match client
         .get(seg_url)
         .header("Referer", referer)
         .header("Range", "bytes=0-65535")
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(5))
         .send()
         .await
-    else {
+    {
+        Ok(r) => r,
+        Err(_) => return (false, false),
+    };
+
+    // Some HLS edge CDNs reject Range headers (403/405/416) OR ignore Range and stream a full 20MB
+    // segment with 200 OK; always cap reads at 64 KiB so healthy CDNs never time out the probe.
+    let bytes: Vec<u8> = if resp.status().is_success() {
+        let Some(b) = read_up_to_64k(resp).await else {
+            return (false, false);
+        };
+        b
+    } else if matches!(resp.status().as_u16(), 403 | 405 | 416) {
+        let Ok(full_resp) = client
+            .get(seg_url)
+            .header("Referer", referer)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            return (false, false);
+        };
+        if !full_resp.status().is_success() {
+            return (false, false);
+        }
+        let Some(b) = read_up_to_64k(full_resp).await else {
+            return (false, false);
+        };
+        b
+    } else {
         return (false, false);
     };
-    if !resp.status().is_success() {
-        return (false, false);
-    }
-    let Ok(bytes) = resp.bytes().await else {
-        return (false, false);
-    };
-    if bytes.is_empty() {
-        return (false, false);
-    }
-    let head_lower = String::from_utf8_lossy(&bytes[..bytes.len().min(64)]).to_ascii_lowercase();
-    if head_lower.contains("<html") || head_lower.contains("<!doctype") || head_lower.contains("error") {
+
+    if is_html_or_text_error_payload(&bytes) {
         return (false, false);
     }
     // Measure actual video CDN throughput (KiB/s) so throttled CDNs (e.g. 69 KiB/s) are
@@ -1467,8 +1534,11 @@ pub fn record_provider_cdn_speed(family: &str, kbps: u64) {
     }
 }
 
+const PROVIDER_COOLDOWN_THRESHOLD: u8 = 4;
+const PROVIDER_COOLDOWN_WINDOW: Duration = Duration::from_secs(45);
+
 /// Record a provider probe outcome (milliseconds on success, or failure) so Solus avoids stalling
-/// on repeatedly dead mirrors without letting slow-CDN HTML scrapers outrank fast video CDNs.
+/// on repeatedly dead mirrors without creating a self-perpetuating cooldown loop.
 pub fn record_provider_probe_result(family: &str, elapsed_ms: u64, succeeded: bool) {
     if let Ok(mut map) = provider_speed_table().lock() {
         let entry = map.entry(family.to_string()).or_insert(ProviderSpeedStats {
@@ -1482,23 +1552,49 @@ pub fn record_provider_probe_result(family: &str, elapsed_ms: u64, succeeded: bo
             entry.consecutive_failures = 0;
             entry.last_fail_at = None;
         } else {
+            let already_cooling = entry.consecutive_failures >= PROVIDER_COOLDOWN_THRESHOLD
+                && entry
+                    .last_fail_at
+                    .is_some_and(|t| t.elapsed() < PROVIDER_COOLDOWN_WINDOW);
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-            entry.last_fail_at = Some(std::time::Instant::now());
+            // Never endlessly extend an active cooldown window when a shortened probe fails;
+            // once the 45s window elapses, the next probe gets a full timeout to recover cleanly.
+            if !already_cooling {
+                entry.last_fail_at = Some(std::time::Instant::now());
+            }
+        }
+    }
+}
+
+/// Clear all provider failure counters and cooldown windows (used by `[r] Retry` and dual-stack fallback).
+pub fn reset_provider_cooldowns() {
+    if let Ok(mut map) = provider_speed_table().lock() {
+        for st in map.values_mut() {
+            st.consecutive_failures = 0;
+            st.last_fail_at = None;
         }
     }
 }
 
 fn provider_in_cooldown(family: &str) -> bool {
-    provider_speed_table()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(family).copied())
-        .is_some_and(|st| {
-            st.consecutive_failures >= 3
-                && st
-                    .last_fail_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(75))
-        })
+    let Ok(mut map) = provider_speed_table().lock() else {
+        return false;
+    };
+    let Some(st) = map.get_mut(family) else {
+        return false;
+    };
+    if st.consecutive_failures < PROVIDER_COOLDOWN_THRESHOLD {
+        return false;
+    }
+    match st.last_fail_at {
+        Some(t) if t.elapsed() < PROVIDER_COOLDOWN_WINDOW => true,
+        _ => {
+            // Cooldown expired: grant a clean full-timeout probe so recovered providers aren't starved.
+            st.consecutive_failures = 0;
+            st.last_fail_at = None;
+            false
+        }
+    }
 }
 
 /// Sort key combining real video CDN throughput tier with clean-stream quality priority.
@@ -1509,7 +1605,7 @@ pub fn provider_speed_sort_key(id: &str) -> (u8, u64, u8) {
     let base = provider_rank_priority(id);
     if let Ok(map) = provider_speed_table().lock() {
         if let Some(st) = map.get(family) {
-            if st.consecutive_failures >= 3 {
+            if st.consecutive_failures >= PROVIDER_COOLDOWN_THRESHOLD {
                 return (3, st.consecutive_failures as u64, base);
             }
             if let Some(kbps) = st.cdn_kbps {
@@ -1840,8 +1936,95 @@ impl ProgressiveProbeAccumulator {
     }
 }
 
+/// Total independent provider tasks launched per progressive discovery pass
+/// (`zoko`, `megaplay`, `9anime`, `hianime`, `animeheaven`, `animegg`).
+pub const PROVIDER_PROBE_TOTAL: u8 = 6;
+
+/// Current phase of subtitle track discovery & 3-gate verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubLoadStage {
+    #[default]
+    Scanning,
+    Verifying,
+    Ready,
+}
+
+/// Real-time, non-faked completion progress for both Provider and Subtitle discovery panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamLoadProgress {
+    pub provider_done: u8,
+    pub provider_total: u8,
+    pub provider_pct: u8,
+    pub sub_done: u16,
+    pub sub_total: u16,
+    pub sub_pct: u8,
+    pub sub_stage: SubLoadStage,
+    pub retrying_dual_stack: bool,
+}
+
+impl Default for StreamLoadProgress {
+    fn default() -> Self {
+        Self {
+            provider_done: 0,
+            provider_total: PROVIDER_PROBE_TOTAL,
+            provider_pct: 0,
+            sub_done: 0,
+            sub_total: 0,
+            sub_pct: 0,
+            sub_stage: SubLoadStage::Scanning,
+            retrying_dual_stack: false,
+        }
+    }
+}
+
+/// Compute honest provider completion percentage (`0..=100`).
+pub fn compute_provider_pct(done: u8, total: u8) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    (((done as u32) * 100) / (total as u32)).min(100) as u8
+}
+
+/// Compute honest subtitle discovery & verification percentage (`0..=100`):
+/// - `Scanning`: provider-native scan (`0..=15%`) + external subtitle search (`+25%`, max `40%`)
+/// - `Verifying`: 0ms anchor ready (`50%`) + per-track 3-gate checks (`50%..=100%`)
+/// - `Ready`: `100%`
+pub fn compute_sub_pct(
+    provider_done: u8,
+    provider_total: u8,
+    ext_subs_done: bool,
+    stage: SubLoadStage,
+    anchor_ready: bool,
+    sub_done: u16,
+    sub_total: u16,
+) -> u8 {
+    match stage {
+        SubLoadStage::Ready => 100,
+        SubLoadStage::Scanning => {
+            let prov_part = if provider_total == 0 {
+                15
+            } else {
+                (((provider_done as u32) * 15) / (provider_total as u32)).min(15) as u8
+            };
+            let ext_part = if ext_subs_done { 25 } else { 0 };
+            (prov_part + ext_part).min(40)
+        }
+        SubLoadStage::Verifying => {
+            if !anchor_ready {
+                40
+            } else if sub_total == 0 {
+                100
+            } else {
+                let verify_part = (((sub_done as u32) * 50) / (sub_total as u32)).min(50) as u8;
+                (50 + verify_part).min(100)
+            }
+        }
+    }
+}
+
 enum ProbeBatch {
     Zoko(Option<StreamInfo>, bool, bool, bool),
+    MalSkipped,
     Hls(&'static str, Vec<(StreamInfo, ProviderOption)>),
     AnimeHeaven(Option<ProviderOption>),
     AnimeGg(Option<ProviderOption>),
@@ -1852,23 +2035,123 @@ enum ProbeBatch {
 /// Fires every provider concurrently at `t = 0ms` (never blocking non-MAL sources on `fetch_mal_id`)
 /// and invokes `on_update(snapshot, still_probing)` the instant the first healthy provider resolves,
 /// then streams additional providers and finally 3-gate verified subtitles without freezing the UI.
+///
+/// If `force_ipv4` is enabled and all providers return empty (e.g., IPv6-only Wi-Fi or broken IPv4 NAT),
+/// automatically retries once on dual-stack (`force_ipv4 = false`) before giving up.
+#[allow(dead_code)]
 pub async fn fetch_stream_info_progressive<F>(
     identity: &AnimeSearchIdentity,
     episode: u32,
     is_dub: bool,
     force_ipv4: bool,
     timeout_secs: u64,
-    mut on_update: F,
+    on_update: F,
 ) -> StreamInfo
 where
     F: FnMut(StreamInfo, bool) + Send,
 {
-    // Allow multi-hop API providers (MegaPlay Direct / 9anime / HiAnime) up to 9–10s so fast CDNs
-    // are never prematurely aborted, while `StreamInfoPartial` still unlocks the UI in 1–2s!
-    let client = build_http_client(force_ipv4, timeout_secs.clamp(6, 10));
-    let probe_timeout = Duration::from_secs(timeout_secs.clamp(8, 10));
+    fetch_stream_info_progressive_with_progress(
+        identity,
+        episode,
+        is_dub,
+        force_ipv4,
+        timeout_secs,
+        on_update,
+        |_| {},
+    )
+    .await
+}
+
+/// Progressive stream discovery with real-time `0% -> 100%` progress notifications for both
+/// Provider probing and 3-gate Subtitle verification.
+pub async fn fetch_stream_info_progressive_with_progress<F, P>(
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+    force_ipv4: bool,
+    timeout_secs: u64,
+    mut on_update: F,
+    on_progress: P,
+) -> StreamInfo
+where
+    F: FnMut(StreamInfo, bool) + Send,
+    P: Fn(StreamLoadProgress) + Send + Sync,
+{
+    let first = fetch_stream_info_progressive_once(
+        identity,
+        episode,
+        is_dub,
+        force_ipv4,
+        timeout_secs,
+        false,
+        force_ipv4,
+        &mut on_update,
+        &on_progress,
+    )
+    .await;
+
+    if first.providers.is_empty() && force_ipv4 {
+        crate::services::diagnostics::log_warn(
+            "PROVIDER",
+            &format!(
+                "0 providers resolved with force_ipv4=true for '{}' (anilist={} mal={:?} ep={} dub={}) — retrying dual-stack",
+                identity.primary_query(),
+                identity.anilist_id,
+                identity.mal_id,
+                episode,
+                is_dub
+            ),
+        );
+        reset_provider_cooldowns();
+        on_progress(StreamLoadProgress {
+            retrying_dual_stack: true,
+            ..Default::default()
+        });
+        return fetch_stream_info_progressive_once(
+            identity,
+            episode,
+            is_dub,
+            false,
+            timeout_secs,
+            true,
+            false,
+            &mut on_update,
+            &on_progress,
+        )
+        .await;
+    }
+
+    first
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_stream_info_progressive_once<F, P>(
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+    force_ipv4: bool,
+    timeout_secs: u64,
+    retrying_dual_stack: bool,
+    will_retry_on_empty: bool,
+    on_update: &mut F,
+    on_progress: &P,
+) -> StreamInfo
+where
+    F: FnMut(StreamInfo, bool) + Send,
+    P: Fn(StreamLoadProgress) + Send + Sync,
+{
+    // Give multi-hop API providers (MegaPlay Direct / Zoko / 9anime / HiAnime / AnimeHeaven)
+    // realistic headroom (10–14s) while `StreamInfoPartial` still unlocks the UI in 1–2s!
+    let client = build_http_client(force_ipv4, timeout_secs.clamp(8, 14));
+    let probe_timeout = Duration::from_secs(timeout_secs.clamp(10, 14));
     let query_title = identity.primary_query();
     let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<ProbeBatch>(16);
+    let probe_started = std::time::Instant::now();
+
+    on_progress(StreamLoadProgress {
+        retrying_dual_stack,
+        ..Default::default()
+    });
 
     // 1. MAL-based providers (Zoko + MegaPlay Direct): resolve MAL ID inside this branch only!
     {
@@ -1880,7 +2163,7 @@ where
             let resolved_mal = match mal_opt {
                 Some(mid) => Some(mid),
                 None => tokio::time::timeout(
-                    Duration::from_millis(2500),
+                    Duration::from_millis(4000),
                     fetch_mal_id(&c, anilist_id),
                 )
                 .await
@@ -1888,6 +2171,11 @@ where
                 .flatten(),
             };
             let Some(mid) = resolved_mal else {
+                crate::services::diagnostics::log_warn(
+                    "PROVIDER",
+                    &format!("MAL ID lookup failed for anilist_id={anilist_id}; skipping Zoko/MegaPlay Direct"),
+                );
+                let _ = tx.send(ProbeBatch::MalSkipped).await;
                 return;
             };
             let c_z = c.clone();
@@ -1895,7 +2183,7 @@ where
             let zoko_task = tokio::spawn(async move {
                 let t0 = std::time::Instant::now();
                 let z_timeout = if provider_in_cooldown("zoko") {
-                    Duration::from_secs(3)
+                    Duration::from_secs(6)
                 } else {
                     probe_timeout
                 };
@@ -1916,6 +2204,10 @@ where
                             probe_hls_segment_health(&c_z, probe_url, "https://zokoanime.video/")
                                 .await;
                         if !ok {
+                            crate::services::diagnostics::log_debug(
+                                "PROVIDER",
+                                &format!("zoko health probe rejected mal={mid} ep={episode}"),
+                            );
                             return (None, dub_avail, false, false);
                         }
                         for q in &mut z_info.qualities {
@@ -1936,7 +2228,7 @@ where
             let mp_task = tokio::spawn(async move {
                 let t0 = std::time::Instant::now();
                 let mp_timeout = if provider_in_cooldown("megaplay") {
-                    Duration::from_secs(3)
+                    Duration::from_secs(6)
                 } else {
                     probe_timeout
                 };
@@ -1965,7 +2257,7 @@ where
         tokio::spawn(async move {
             let t0 = std::time::Instant::now();
             let to = if provider_in_cooldown("9anime") {
-                Duration::from_secs(3)
+                Duration::from_secs(7)
             } else {
                 probe_timeout
             };
@@ -1988,7 +2280,7 @@ where
         tokio::spawn(async move {
             let t0 = std::time::Instant::now();
             let to = if provider_in_cooldown("hianime") {
-                Duration::from_secs(3)
+                Duration::from_secs(7)
             } else {
                 probe_timeout
             };
@@ -2011,9 +2303,9 @@ where
         tokio::spawn(async move {
             let t0 = std::time::Instant::now();
             let to = if provider_in_cooldown("animeheaven") {
-                Duration::from_secs(3)
+                Duration::from_secs(6)
             } else {
-                Duration::from_secs(5)
+                Duration::from_secs(9)
             };
             let prov = tokio::time::timeout(
                 to,
@@ -2035,9 +2327,9 @@ where
         tokio::spawn(async move {
             let t0 = std::time::Instant::now();
             let to = if provider_in_cooldown("animegg") {
-                Duration::from_secs(3)
-            } else {
                 Duration::from_secs(5)
+            } else {
+                Duration::from_secs(8)
             };
             let prov = tokio::time::timeout(
                 to,
@@ -2051,7 +2343,7 @@ where
         });
     }
 
-    // 6. External Subtitles (starts at t = 0ms, capped at 4.5s)
+    // 6. External Subtitles (starts at t = 0ms, capped at 6s)
     {
         let c = client.clone();
         let tx = batch_tx.clone();
@@ -2060,7 +2352,7 @@ where
         tokio::spawn(async move {
             let keys = configured_subtitle_provider_keys();
             let subs = tokio::time::timeout(
-                Duration::from_millis(5500),
+                Duration::from_millis(6000),
                 fetch_external_subtitles_with_keys(&c, aid, &q, episode, &keys),
             )
             .await
@@ -2073,6 +2365,9 @@ where
 
     let mut acc = ProgressiveProbeAccumulator::default();
     let mut emitted_provider_count = 0usize;
+    let mut provider_done: u8 = 0;
+    let mut ext_subs_done = false;
+    let mut diag_parts: Vec<String> = Vec::new();
     let overall_provider_deadline =
         tokio::time::Instant::now() + probe_timeout + Duration::from_secs(2);
 
@@ -2082,6 +2377,8 @@ where
                 let mut got_new_provider = false;
                 match batch {
                     ProbeBatch::Zoko(z_res, z_dub, z_proxy, z_hsub) => {
+                        provider_done = provider_done.saturating_add(1).min(PROVIDER_PROBE_TOTAL);
+                        diag_parts.push(format!("zoko={}", if z_res.is_some() { 1 } else { 0 }));
                         if z_res.is_some() {
                             got_new_provider = true;
                         }
@@ -2090,63 +2387,198 @@ where
                         acc.zoko_proxy = z_proxy;
                         acc.zoko_hsub = z_hsub;
                     }
-                    ProbeBatch::Hls(_, provs) => {
+                    ProbeBatch::MalSkipped => {
+                        // Both Zoko and MegaPlay depend on MAL ID; count both complete so progress reaches 100%.
+                        provider_done = provider_done.saturating_add(2).min(PROVIDER_PROBE_TOTAL);
+                        diag_parts.push("mal=skipped".to_string());
+                    }
+                    ProbeBatch::Hls(fam, provs) => {
+                        provider_done = provider_done.saturating_add(1).min(PROVIDER_PROBE_TOTAL);
+                        diag_parts.push(format!("{fam}={}", provs.len()));
                         if !provs.is_empty() {
                             got_new_provider = true;
                             acc.combined_hls_provs.extend(provs);
                         }
                     }
                     ProbeBatch::AnimeHeaven(prov) => {
+                        provider_done = provider_done.saturating_add(1).min(PROVIDER_PROBE_TOTAL);
+                        diag_parts.push(format!("animeheaven={}", if prov.is_some() { 1 } else { 0 }));
                         if prov.is_some() {
                             got_new_provider = true;
                             acc.animeheaven_prov = prov;
                         }
                     }
                     ProbeBatch::AnimeGg(prov) => {
+                        provider_done = provider_done.saturating_add(1).min(PROVIDER_PROBE_TOTAL);
+                        diag_parts.push(format!("animegg={}", if prov.is_some() { 1 } else { 0 }));
                         if prov.is_some() {
                             got_new_provider = true;
                             acc.animegg_prov = prov;
                         }
                     }
                     ProbeBatch::ExternalSubs(subs) => {
+                        ext_subs_done = true;
+                        diag_parts.push(format!("ext_subs={}", subs.len()));
                         acc.ext_subs = subs;
                     }
                 }
+                let p_pct = compute_provider_pct(provider_done, PROVIDER_PROBE_TOTAL);
+                let s_pct = compute_sub_pct(
+                    provider_done,
+                    PROVIDER_PROBE_TOTAL,
+                    ext_subs_done,
+                    SubLoadStage::Scanning,
+                    false,
+                    0,
+                    0,
+                );
+                on_progress(StreamLoadProgress {
+                    provider_done,
+                    provider_total: PROVIDER_PROBE_TOTAL,
+                    provider_pct: p_pct,
+                    sub_done: 0,
+                    sub_total: 0,
+                    sub_pct: s_pct,
+                    sub_stage: SubLoadStage::Scanning,
+                    retrying_dual_stack,
+                });
                 if got_new_provider {
                     let snap = acc.assemble_snapshot(identity, episode, is_dub, None);
                     if !snap.providers.is_empty() && snap.providers.len() != emitted_provider_count {
                         emitted_provider_count = snap.providers.len();
-                        on_update(snap, true);
+                        on_update(snap, provider_done < PROVIDER_PROBE_TOTAL);
                     }
                 }
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(_) => {
+                diag_parts.push("overall_deadline=hit".to_string());
+                break;
+            }
         }
     }
+
+    // If every provider returned empty on an IPv4-only pass and caller will immediately retry
+    // dual-stack, return early without wasting up to 8s verifying subtitles or flashing 100%.
+    let pre_snap = acc.assemble_snapshot(identity, episode, is_dub, None);
+    if emitted_provider_count == 0 && pre_snap.providers.is_empty() && will_retry_on_empty {
+        return pre_snap;
+    }
+
+    // All provider probes are finished (or overall deadline hit) -> Provider pane is now 100%.
+    let raw_subs = acc.collect_raw_subtitles(identity, episode, is_dub);
+    let raw_sub_total = raw_subs
+        .iter()
+        .filter(|s| !s.is_none() && !s.url.is_empty())
+        .count()
+        .min(u16::MAX as usize) as u16;
 
     // Emit all discovered providers immediately before running 3-gate subtitle pre-baking so the
     // UI never waits on subtitle downloads to unlock provider/quality selection!
-    let raw_subs = acc.collect_raw_subtitles(identity, episode, is_dub);
-    if emitted_provider_count == 0 {
-        let pre_snap = acc.assemble_snapshot(identity, episode, is_dub, None);
-        if !pre_snap.providers.is_empty() {
-            on_update(pre_snap, !raw_subs.is_empty());
-        }
+    if emitted_provider_count == 0 && !pre_snap.providers.is_empty() {
+        on_update(pre_snap, false);
     }
 
-    let verified_subs = if raw_subs.is_empty() {
+    let verified_subs = if raw_sub_total == 0 {
+        on_progress(StreamLoadProgress {
+            provider_done: PROVIDER_PROBE_TOTAL,
+            provider_total: PROVIDER_PROBE_TOTAL,
+            provider_pct: 100,
+            sub_done: 0,
+            sub_total: 0,
+            sub_pct: 100,
+            sub_stage: SubLoadStage::Ready,
+            retrying_dual_stack,
+        });
         Vec::new()
     } else {
-        crate::services::subsync::verify_and_prebake_subtitles(
+        on_progress(StreamLoadProgress {
+            provider_done: PROVIDER_PROBE_TOTAL,
+            provider_total: PROVIDER_PROBE_TOTAL,
+            provider_pct: 100,
+            sub_done: 0,
+            sub_total: raw_sub_total,
+            sub_pct: compute_sub_pct(
+                PROVIDER_PROBE_TOTAL,
+                PROVIDER_PROBE_TOTAL,
+                true,
+                SubLoadStage::Verifying,
+                false,
+                0,
+                raw_sub_total,
+            ),
+            sub_stage: SubLoadStage::Verifying,
+            retrying_dual_stack,
+        });
+        crate::services::subsync::verify_and_prebake_subtitles_with_progress(
             &client,
             identity.anilist_id,
             episode,
             raw_subs,
+            |done, total, anchor_ready| {
+                let done_u16 = done.min(u16::MAX as usize) as u16;
+                let total_u16 = total.min(u16::MAX as usize) as u16;
+                let stage = if anchor_ready && done >= total {
+                    SubLoadStage::Ready
+                } else {
+                    SubLoadStage::Verifying
+                };
+                let pct = compute_sub_pct(
+                    PROVIDER_PROBE_TOTAL,
+                    PROVIDER_PROBE_TOTAL,
+                    true,
+                    stage,
+                    anchor_ready,
+                    done_u16,
+                    total_u16,
+                );
+                on_progress(StreamLoadProgress {
+                    provider_done: PROVIDER_PROBE_TOTAL,
+                    provider_total: PROVIDER_PROBE_TOTAL,
+                    provider_pct: 100,
+                    sub_done: done_u16,
+                    sub_total: total_u16,
+                    sub_pct: pct,
+                    sub_stage: stage,
+                    retrying_dual_stack,
+                });
+            },
         )
         .await
     };
 
-    acc.assemble_snapshot(identity, episode, is_dub, Some(verified_subs))
+    on_progress(StreamLoadProgress {
+        provider_done: PROVIDER_PROBE_TOTAL,
+        provider_total: PROVIDER_PROBE_TOTAL,
+        provider_pct: 100,
+        sub_done: raw_sub_total,
+        sub_total: raw_sub_total,
+        sub_pct: 100,
+        sub_stage: SubLoadStage::Ready,
+        retrying_dual_stack,
+    });
+
+    let final_snap = acc.assemble_snapshot(identity, episode, is_dub, Some(verified_subs));
+    let elapsed_ms = probe_started.elapsed().as_millis();
+    let summary = format!(
+        "'{}' (anilist={} mal={:?} ep={} dub={} ipv4={}) -> {} providers, {} subs in {}ms [{}]",
+        identity.primary_query(),
+        identity.anilist_id,
+        identity.mal_id,
+        episode,
+        is_dub,
+        force_ipv4,
+        final_snap.providers.len(),
+        final_snap.subtitles.len().saturating_sub(1),
+        elapsed_ms,
+        diag_parts.join(", ")
+    );
+    if final_snap.providers.is_empty() {
+        crate::services::diagnostics::log_warn("PROVIDER", &summary);
+    } else {
+        crate::services::diagnostics::log_debug("PROVIDER", &summary);
+    }
+    final_snap
 }
 
 /// Zero-prompt multi-alias stream discovery across independent verified providers:
@@ -2639,9 +3071,9 @@ async fn fetch_animegg_provider(
     let aliases = identity.ordered_aliases();
     let mut best_slug: Option<(i32, String)> = None;
 
-    for alias in aliases.iter().take(3) {
+    for alias in aliases.iter().take(2) {
         let search_url = format!("https://www.animegg.org/search/?q={}", urlencoding::encode(alias));
-        let Ok(resp) = client.get(&search_url).timeout(Duration::from_secs(3)).send().await else {
+        let Ok(resp) = client.get(&search_url).timeout(Duration::from_secs(5)).send().await else {
             continue;
         };
         let Ok(search_html) = resp.text().await else {
@@ -2818,7 +3250,7 @@ fn animeheaven_cdn_priority(url: &str) -> u8 {
 }
 
 /// Extract playable `.mp4` `<source src='...'>` URLs from AnimeHeaven `gate.php` HTML,
-/// rejecting `ax.animeheaven.me` 3-second decoys, `&error` mirrors, and mismatched episode keys.
+/// rejecting `ax.animeheaven.me` 3-second decoys, `&error`/`&bot` anti-bot traps, and mismatched episode keys.
 pub fn parse_animeheaven_gate_videos_for_key(html: &str, expected_hex_key: Option<&str>) -> Vec<String> {
     let mut candidates = Vec::new();
     let mut pos = 0usize;
@@ -2832,7 +3264,11 @@ pub fn parse_animeheaven_gate_videos_for_key(html: &str, expected_hex_key: Optio
                 let url = after[..end].trim().to_string();
                 let lower = url.to_ascii_lowercase();
                 let is_http = lower.starts_with("http://") || lower.starts_with("https://");
-                let is_decoy = lower.contains("//ax.animeheaven.") || lower.contains("2c523c8cd9cc129bd13fc7407fa81220");
+                let is_decoy = lower.contains("//ax.animeheaven.")
+                    || lower.contains("2c523c8cd9cc129bd13fc7407fa81220")
+                    || lower.contains("&bot")
+                    || lower.contains("?bot")
+                    || lower.contains("bot=");
                 let is_error = lower.contains("&error");
                 let key_ok = expected_hex_key.is_none_or(|k| url.contains(k));
                 if is_http && !is_decoy && !is_error && key_ok && !candidates.contains(&url) {
@@ -2927,7 +3363,8 @@ async fn fetch_animeheaven_provider(
     let probe_futs = mp4s.into_iter().map(|candidate_url| {
         let client = client.clone();
         async move {
-            if verify_mp4_stream(&client, &candidate_url, "https://animeheaven.me/", 512_000).await {
+            // Real episodes are >= 4 MB; anti-bot decoy MP4 clips are typically ~2.3 MB.
+            if verify_mp4_stream(&client, &candidate_url, "https://animeheaven.me/", 4_000_000).await {
                 Some(candidate_url)
             } else {
                 None
@@ -4184,7 +4621,7 @@ async fn fetch_mal_id(client: &reqwest::Client, anilist_id: i64) -> Option<i64> 
     json.pointer("/data/Media/idMal")?.as_i64()
 }
 
-/// Fetch and parse stream info using MAL ID directly on ZokoAnime embed (`sub` -> `hsub` fallback),
+/// Fetch and parse stream info using MAL ID directly on ZokoAnime embed (`sub` + `hsub` concurrently),
 /// returning `(StreamInfo, used_hardsub_fallback)`.
 async fn fetch_stream_for_mal_with_mode(
     client: &reqwest::Client,
@@ -4192,22 +4629,28 @@ async fn fetch_stream_for_mal_with_mode(
     episode: u32,
     is_dub: bool,
 ) -> Result<(StreamInfo, bool), ()> {
-    let modes: &[(&str, bool)] = if is_dub {
-        &[("dub", false)]
-    } else {
-        &[("sub", false), ("hsub", true)]
-    };
-    for &(mode_str, is_hsub) in modes {
-        let url = format!("https://zokoanime.video/stream/mal/{}/{}/{}", mal_id, episode, mode_str);
-        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(4)).send().await {
-            if let Ok(html) = resp.text().await {
-                if let Ok(info) = parse_stream_embed(client, &html, is_dub).await {
-                    return Ok((info, is_hsub));
-                }
-            }
+    let fetch_one = |mode_str: &'static str| {
+        let client = client.clone();
+        async move {
+            let url = format!("https://zokoanime.video/stream/mal/{}/{}/{}", mal_id, episode, mode_str);
+            let resp = client.get(&url).timeout(Duration::from_secs(5)).send().await.ok()?;
+            let html = resp.text().await.ok()?;
+            parse_stream_embed(&client, &html, is_dub).await.ok()
         }
+    };
+
+    if is_dub {
+        return fetch_one("dub").await.map(|info| (info, false)).ok_or(());
     }
-    Err(())
+
+    let (sub_res, hsub_res) = tokio::join!(fetch_one("sub"), fetch_one("hsub"));
+    if let Some(info) = sub_res {
+        Ok((info, false))
+    } else if let Some(info) = hsub_res {
+        Ok((info, true))
+    } else {
+        Err(())
+    }
 }
 
 #[allow(dead_code)]
@@ -4261,7 +4704,13 @@ async fn parse_stream_embed(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     if let Some(ref m_url) = master_url {
-        if let Ok(resp) = client.get(m_url).header("Referer", "https://zokoanime.video/").send().await {
+        if let Ok(resp) = client
+            .get(m_url)
+            .header("Referer", "https://zokoanime.video/")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
             if let Ok(text) = resp.text().await {
                 let parsed_ladder = parse_m3u8_ladder(m_url, &text, 0, 0, is_dub, now_unix);
                 qualities = parse_m3u8_qualities_for_mode(m_url, &text, is_dub);
@@ -5698,5 +6147,52 @@ index-f1.m3u8
         assert_eq!(resolve_lang_meta("Slovak", "sk").0, "slk");
         assert_eq!(resolve_lang_meta("Slovenian", "sl").0, "slv");
         assert_eq!(resolve_lang_meta("", "sr").0, "srp");
+    }
+
+    #[test]
+    fn test_animeheaven_rejects_bot_decoy_urls() {
+        let gate_html = r#"<video><source src='https://ct.animeheaven.me/video.mp4?abc123&bot'><source src='https://ci.animeheaven.me/video.mp4?abc123&token=ok'></video>"#;
+        let videos = parse_animeheaven_gate_videos_for_key(gate_html, Some("abc123"));
+        assert_eq!(videos, vec!["https://ci.animeheaven.me/video.mp4?abc123&token=ok"]);
+    }
+
+    #[test]
+    fn test_html_error_detector_allows_mpegts_and_rejects_html() {
+        let mut ts_packet = vec![0x47, 0x40, 0x00, 0x10];
+        ts_packet.extend_from_slice(b"error_inside_binary_payload");
+        assert!(!is_html_or_text_error_payload(&ts_packet));
+        assert!(is_html_or_text_error_payload(b"<!DOCTYPE html><html>403</html>"));
+        assert!(is_html_or_text_error_payload(b"{\"error\":\"expired\"}"));
+    }
+
+    #[test]
+    fn test_reset_provider_cooldowns_clears_failure_state() {
+        for _ in 0..5 {
+            record_provider_probe_result("test_cooldown_fam", 3000, false);
+        }
+        assert!(provider_in_cooldown("test_cooldown_fam"));
+        reset_provider_cooldowns();
+        assert!(!provider_in_cooldown("test_cooldown_fam"));
+    }
+
+    #[test]
+    fn test_stream_load_progress_math_monotonic_and_complete() {
+        assert_eq!(compute_provider_pct(0, 6), 0);
+        assert_eq!(compute_provider_pct(1, 6), 16);
+        assert_eq!(compute_provider_pct(2, 6), 33); // e.g. MAL skipped (+2)
+        assert_eq!(compute_provider_pct(3, 6), 50);
+        assert_eq!(compute_provider_pct(6, 6), 100);
+        assert_eq!(compute_provider_pct(9, 6), 100);
+
+        // Scanning: provider scan up to 15%, external subs adds +25% (max 40%)
+        assert_eq!(compute_sub_pct(0, 6, false, SubLoadStage::Scanning, false, 0, 0), 0);
+        assert_eq!(compute_sub_pct(6, 6, false, SubLoadStage::Scanning, false, 0, 0), 15);
+        assert_eq!(compute_sub_pct(6, 6, true, SubLoadStage::Scanning, false, 0, 0), 40);
+        // Verifying: before anchor = 40%, anchor ready = 50%, half tracks = 75%, all tracks = 100%
+        assert_eq!(compute_sub_pct(6, 6, true, SubLoadStage::Verifying, false, 0, 10), 40);
+        assert_eq!(compute_sub_pct(6, 6, true, SubLoadStage::Verifying, true, 0, 10), 50);
+        assert_eq!(compute_sub_pct(6, 6, true, SubLoadStage::Verifying, true, 5, 10), 75);
+        assert_eq!(compute_sub_pct(6, 6, true, SubLoadStage::Verifying, true, 10, 10), 100);
+        assert_eq!(compute_sub_pct(0, 6, false, SubLoadStage::Ready, false, 0, 0), 100);
     }
 }

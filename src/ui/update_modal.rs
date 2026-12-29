@@ -26,7 +26,7 @@ const CORAL: Color = Color::Rgb(255, 80, 80);
 /// scrollable 2-tab `[1 · What's New]` / `[2 · Shoutouts]` support.
 pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
     state.update_modal_tab_hitboxes = [None, None];
-    state.update_modal_preview_hitboxes = [None; 5];
+    state.update_modal_preview_hitboxes = [None; UPDATE_MODAL_PAGER_SLOTS];
     state.update_modal_action_hitbox = None;
     let Some(phase) = state.update_modal_phase.clone() else {
         return;
@@ -109,14 +109,17 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
     state.update_modal_scroll = scroll;
 }
 
-const WHATS_NEW_V3_0_PROXY_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v3_0_proxy_tunnel.jpg");
-const WHATS_NEW_V3_0_QUALITY_MPRIS_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v3_0_quality_menu.jpg");
-const WHATS_NEW_V3_0_RELIABILITY_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v3_0_reliability_diagnostics.jpg");
+const WHATS_NEW_V3_1_PROGRESS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v3_1_loading_progress.jpg");
+const WHATS_NEW_V3_1_LAIN_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v3_1_loader_lain.jpg");
+const WHATS_NEW_V3_1_MISA_REM_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v3_1_loader_misa_rem.jpg");
+const WHATS_NEW_V3_1_CHROLLO_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v3_1_loader_chrollo.jpg");
 
-pub const UPDATE_MODAL_SLIDE_COUNT: usize = 3;
+pub const UPDATE_MODAL_SLIDE_COUNT: usize = 4;
+pub const UPDATE_MODAL_PAGER_SLOTS: usize = UPDATE_MODAL_SLIDE_COUNT + 2;
 
 fn render_notes_with_gallery(
     frame: &mut Frame,
@@ -127,7 +130,7 @@ fn render_notes_with_gallery(
     show_gallery: bool,
     state: &mut AppState,
 ) {
-    state.update_modal_preview_hitboxes = [None; 5];
+    state.update_modal_preview_hitboxes = [None; UPDATE_MODAL_PAGER_SLOTS];
 
     if show_gallery && area.width >= 82 && area.height >= 12 {
         let cols = Layout::default()
@@ -149,19 +152,24 @@ fn render_notes_with_gallery(
 
         let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_SLIDE_COUNT] = [
             (
-                " Preview 1/3 · SOCKS5 / HTTP Proxy & Tunnel ",
-                "__whats_new_v3_0_proxy_tunnel__",
-                WHATS_NEW_V3_0_PROXY_JPG,
+                " Preview 1/4 · Live Provider & Subtitle Progress ",
+                "__whats_new_v3_1_loading_progress__",
+                WHATS_NEW_V3_1_PROGRESS_JPG,
             ),
             (
-                " Preview 2/3 · Quality, Upscaling & MPRIS ",
-                "__whats_new_v3_0_quality_menu__",
-                WHATS_NEW_V3_0_QUALITY_MPRIS_JPG,
+                " Preview 2/4 · Lain — Connecting to the Wired ",
+                "__whats_new_v3_1_loader_lain__",
+                WHATS_NEW_V3_1_LAIN_JPG,
             ),
             (
-                " Preview 3/3 · Wayland Recovery, Konsole & Logs ",
-                "__whats_new_v3_0_reliability_diagnostics__",
-                WHATS_NEW_V3_0_RELIABILITY_JPG,
+                " Preview 3/4 · Misa & Rem — Gothic Arch ",
+                "__whats_new_v3_1_loader_misa_rem__",
+                WHATS_NEW_V3_1_MISA_REM_JPG,
+            ),
+            (
+                " Preview 4/4 · Chrollo — Gilded Requiem ",
+                "__whats_new_v3_1_loader_chrollo__",
+                WHATS_NEW_V3_1_CHROLLO_JPG,
             ),
         ];
 
@@ -191,13 +199,14 @@ fn render_notes_with_gallery(
             frame, img_area, cache_id, bytes, state,
         );
 
-        // Interactive clickable gallery pager:  ◀ [1] 2 3 ▶
+        // Interactive clickable gallery pager:  ◀ [1] 2 3 4 ▶
         let pager_area = right_chunks[1];
-        let parts: [&str; 5] = [
+        let parts: [&str; UPDATE_MODAL_PAGER_SLOTS] = [
             "◀",
             if idx == 0 { "[1]" } else { "1" },
             if idx == 1 { "[2]" } else { "2" },
             if idx == 2 { "[3]" } else { "3" },
+            if idx == 3 { "[4]" } else { "4" },
             "▶",
         ];
         let gap: u16 = 1;
@@ -205,15 +214,16 @@ fn render_notes_with_gallery(
             .iter()
             .map(|s| s.chars().count() as u16)
             .sum::<u16>()
-            + gap * 4;
+            + gap * (UPDATE_MODAL_PAGER_SLOTS.saturating_sub(1) as u16);
         let mut cx = pager_area.x + pager_area.width.saturating_sub(total_w) / 2;
         let py = pager_area.y;
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(9);
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(UPDATE_MODAL_PAGER_SLOTS * 2);
+        let last_slot = UPDATE_MODAL_PAGER_SLOTS - 1;
         for (i, lbl) in parts.iter().enumerate() {
             let w = lbl.chars().count() as u16;
             state.update_modal_preview_hitboxes[i] = Some(Rect::new(cx, py, w, 1));
             cx = cx.saturating_add(w + gap);
-            let style = if i == 0 || i == 4 {
+            let style = if i == 0 || i == last_slot {
                 Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
             } else if i - 1 == idx {
                 Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)
@@ -221,7 +231,7 @@ fn render_notes_with_gallery(
                 Style::default().fg(Color::Rgb(150, 155, 175))
             };
             spans.push(Span::styled((*lbl).to_string(), style));
-            if i < 4 {
+            if i < last_slot {
                 spans.push(Span::raw(" "));
             }
         }
@@ -229,7 +239,7 @@ fn render_notes_with_gallery(
             Paragraph::new(vec![
                 Line::from(spans),
                 Line::from(Span::styled(
-                    "Press ← / → or click 1–3 to flip previews",
+                    "Press ← / → or click 1–4 to flip previews",
                     Style::default().fg(Color::Rgb(135, 142, 165)),
                 )),
             ])
@@ -737,7 +747,7 @@ fn render_post_update_welcome(
     render_tab_bar(frame, chunks[0], active_tab, accent, &mut state.update_modal_tab_hitboxes);
 
     let display_ver = if _version_label.trim().is_empty() {
-        "v2.2.0"
+        "v3.1.0"
     } else {
         _version_label.trim()
     };
@@ -902,25 +912,26 @@ mod tests {
         assert!(dl_text.contains("64.0%"));
         assert!(dl_text.contains("Episodes stay in your queue until 90% completion"));
 
-        // 3. PostUpdateWelcome phase (Tab 1 What's New + 3-slide preview gallery + Tab 2 Shoutouts)
-        state.open_post_update_welcome("v2.2.0".to_string(), default_current_release_notes());
+        // 3. PostUpdateWelcome phase (Tab 1 What's New + 4-slide preview gallery + Tab 2 Shoutouts)
+        state.open_post_update_welcome("v3.1.0".to_string(), default_current_release_notes());
         state.update_modal_tab = 0;
         for (idx, expected) in [
-            (0, "Preview 1/3"),
-            (1, "Preview 2/3"),
-            (2, "Preview 3/3"),
+            (0, "Preview 1/4"),
+            (1, "Preview 2/4"),
+            (2, "Preview 3/4"),
+            (3, "Preview 4/4"),
         ] {
             state.update_modal_slide = idx;
             terminal.draw(|f| render_overlay(f, &mut state)).unwrap();
             let welcome_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-            assert!(welcome_text.contains("Solus Just Got Better! (v2.2.0)"));
+            assert!(welcome_text.contains("Solus Just Got Better! (v3.1.0)"));
             assert!(welcome_text.contains(expected), "missing {expected}");
             assert!(welcome_text.contains("Continue"));
             assert!(state.update_modal_tab_hitboxes[0].is_some());
             assert!(state.update_modal_tab_hitboxes[1].is_some());
             assert!(
                 state.update_modal_preview_hitboxes.iter().all(|h| h.is_some()),
-                "all 5 preview pager hitboxes should be populated"
+                "all 6 preview pager hitboxes should be populated"
             );
         }
 

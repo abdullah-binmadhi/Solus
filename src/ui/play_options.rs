@@ -175,6 +175,104 @@ fn clamp_label(text: &str, max_chars: usize) -> String {
     crate::ui::bidi::truncate_to_width(text, max_chars)
 }
 
+fn render_progress_badge(
+    pct: u8,
+    empty_done: bool,
+    count_suffix: Option<usize>,
+    spinner_idx: usize,
+    theme: &crate::ui::theme::ThemePalette,
+) -> Line<'static> {
+    const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    let pct = pct.min(100);
+    if pct < 100 {
+        let glyph = SPINNER[spinner_idx % SPINNER.len()];
+        Line::from(Span::styled(
+            format!(" {glyph} {pct}% "),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .right_aligned()
+    } else if empty_done {
+        Line::from(Span::styled(
+            " ✗ 100% ".to_string(),
+            Style::default()
+                .fg(Color::Rgb(255, 110, 110))
+                .add_modifier(Modifier::BOLD),
+        ))
+        .right_aligned()
+    } else {
+        let label = match count_suffix {
+            Some(n) => format!(" ✓ 100% ({n}) "),
+            None => " ✓ 100% ".to_string(),
+        };
+        Line::from(Span::styled(
+            label,
+            Style::default()
+                .fg(Color::Rgb(80, 220, 145))
+                .add_modifier(Modifier::BOLD),
+        ))
+        .right_aligned()
+    }
+}
+
+fn render_inline_progress_bar(
+    pct: u8,
+    detail: &str,
+    width: u16,
+    theme: &crate::ui::theme::ThemePalette,
+) -> Line<'static> {
+    let pct = pct.min(100);
+    let full_suffix = if detail.is_empty() {
+        format!(" {pct}%")
+    } else {
+        format!(" {pct}% · {detail}")
+    };
+    let short_suffix = format!(" {pct}%");
+    let avail = width as usize;
+
+    let full_w = crate::ui::bidi::display_width(&full_suffix);
+    let (suffix, suffix_w) = if avail >= full_w + 7 {
+        (full_suffix, full_w)
+    } else {
+        let short_w = crate::ui::bidi::display_width(&short_suffix);
+        (short_suffix, short_w)
+    };
+
+    let bar_w = avail.saturating_sub(suffix_w + 2);
+    if bar_w < 4 {
+        return Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                clamp_label(suffix.trim_start(), avail.saturating_sub(1).max(1)),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+    }
+
+    let filled = ((bar_w * pct as usize) + 50) / 100;
+    let filled = filled.min(bar_w);
+    let empty = bar_w.saturating_sub(filled);
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            "━".repeat(filled),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("─".repeat(empty), Style::default().fg(theme.border_idle)),
+        Span::styled(
+            suffix,
+            Style::default()
+                .fg(theme.text_dim)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
 /// Render the playback options overlay on top of the detail screen.
 pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let layout = compute_layout_for(frame.area(), state.modal_proportion, state.is_sprout_mode());
@@ -457,20 +555,29 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     } else {
         Style::default().fg(theme.border_idle)
     };
+    let spinner_idx = state
+        .stream_load_started_at
+        .map(|t| (t.elapsed().as_millis() / 120) as usize)
+        .unwrap_or(0);
 
-    let p_title = match (p_focused, state.is_probing_more_sources) {
-        (true, true) => " 󰢹 Provider (Active · ↻) ",
-        (true, false) => " 󰢹 Provider (Active) ",
-        (false, true) => " 󰢹 Provider · ↻ ",
-        (false, false) => " 󰢹 Provider ",
+    let p_pct = state.provider_load_pct.min(100);
+    let p_empty_done = p_pct >= 100 && state.playback_providers.is_empty();
+    let p_title = if layout.provider_rect.width >= 30 {
+        if p_focused { " 󰢹 Provider (Active) " } else { " 󰢹 Provider " }
+    } else if layout.provider_rect.width >= 22 {
+        " 󰢹 Provider "
+    } else {
+        " 󰢹 Prov "
     };
+    let p_badge = render_progress_badge(p_pct, p_empty_done, None, spinner_idx, &theme);
     let p_block = Block::default()
-        .title(Span::styled(
+        .title_top(Line::from(Span::styled(
             p_title,
             Style::default()
                 .fg(if p_focused { theme.border_focus } else { theme.text_dim })
                 .add_modifier(Modifier::BOLD),
-        ))
+        )))
+        .title_top(p_badge)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(p_border_style);
@@ -478,17 +585,48 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let p_inner = p_block.inner(layout.provider_rect);
     frame.render_widget(p_block, layout.provider_rect);
 
-    let p_budget = (p_inner.width as usize).saturating_sub(7).max(4);
-    let p_items: Vec<ListItem> = if state.is_loading_subs && state.playback_providers.is_empty() {
+    let (p_list_area, p_bar_area) = if p_pct < 100 && p_inner.height >= 2 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(p_inner);
+        (split[0], Some(split[1]))
+    } else {
+        (p_inner, None)
+    };
+
+    let p_budget = (p_list_area.width as usize).saturating_sub(7).max(4);
+    let p_items: Vec<ListItem> = if (state.is_loading_subs || p_pct < 100) && state.playback_providers.is_empty() {
+        let probe_msg = if state.provider_retrying_dual_stack {
+            "Retrying dual-stack…"
+        } else {
+            "Probing sources…"
+        };
         vec![ListItem::new(Line::from(vec![
             Span::styled(" ⟳ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(clamp_label("Probing sources…", p_budget), Style::default().fg(theme.text_dim)),
+            Span::styled(clamp_label(probe_msg, p_budget), Style::default().fg(theme.text_dim)),
         ]))]
     } else if state.playback_providers.is_empty() {
-        vec![ListItem::new(Line::from(vec![
-            Span::styled(" ✗ ", Style::default().fg(Color::Rgb(255, 110, 110)).add_modifier(Modifier::BOLD)),
-            Span::styled(clamp_label("No source for Ep", p_budget), Style::default().fg(Color::Rgb(255, 130, 130))),
-        ]))]
+        vec![
+            ListItem::new(Line::from(vec![
+                Span::styled(" ✗ ", Style::default().fg(Color::Rgb(255, 110, 110)).add_modifier(Modifier::BOLD)),
+                Span::styled(clamp_label("No source for Ep", p_budget), Style::default().fg(Color::Rgb(255, 130, 130))),
+            ])),
+            ListItem::new(Line::from(vec![
+                Span::styled(" ↻ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    clamp_label(
+                        if p_budget >= 18 {
+                            "Press [r] to retry"
+                        } else {
+                            "[r] Retry"
+                        },
+                        p_budget,
+                    ),
+                    Style::default().fg(theme.text_dim),
+                ),
+            ])),
+        ]
     } else {
         state
             .playback_providers
@@ -552,7 +690,16 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let mut p_state = ListState::default().with_selected(Some(
         state.playback_provider_cursor.min(p_items.len().saturating_sub(1)),
     ));
-    frame.render_stateful_widget(List::new(p_items), p_inner, &mut p_state);
+    frame.render_stateful_widget(List::new(p_items), p_list_area, &mut p_state);
+    if let Some(bar_rect) = p_bar_area {
+        let p_detail = if state.provider_retrying_dual_stack {
+            format!("retry {}/{}", state.provider_load_done, state.provider_load_total.max(1))
+        } else {
+            format!("{}/{}", state.provider_load_done, state.provider_load_total.max(1))
+        };
+        let bar_line = render_inline_progress_bar(p_pct, &p_detail, bar_rect.width, &theme);
+        frame.render_widget(Paragraph::new(bar_line), bar_rect);
+    }
 
     // ── Col 2: Quality Selection ──────────────────────────────────────────
     let q_focused = state.playback_focus_column == 2;
@@ -651,13 +798,45 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         Style::default().fg(theme.border_idle)
     };
 
+    let active_prov_hardsub = state
+        .playback_providers
+        .get(state.playback_provider_cursor)
+        .is_some_and(|p| p.embedded_sub.has_baked_english());
+    let sub_pct = if active_prov_hardsub {
+        100
+    } else {
+        state.sub_load_pct.min(100)
+    };
+    let lang_count = state
+        .playback_sub_languages
+        .iter()
+        .filter(|s| !s.is_none())
+        .count();
+    let sub_count_suffix = if !active_prov_hardsub
+        && sub_pct >= 100
+        && lang_count > 0
+        && layout.subtitle_rect.width >= 38
+    {
+        Some(lang_count)
+    } else {
+        None
+    };
+    let sub_title = if layout.subtitle_rect.width >= 36 {
+        if sub_focused { " 󰨖 Subtitles (Active) " } else { " 󰨖 Available Subtitles " }
+    } else if layout.subtitle_rect.width >= 24 {
+        " 󰨖 Subtitles "
+    } else {
+        " 󰨖 Subs "
+    };
+    let sub_badge = render_progress_badge(sub_pct, false, sub_count_suffix, spinner_idx, &theme);
     let sub_block = Block::default()
-        .title(Span::styled(
-            if sub_focused { " 󰨖 Subtitles (Active) " } else { " 󰨖 Available Subtitles " },
+        .title_top(Line::from(Span::styled(
+            sub_title,
             Style::default()
                 .fg(if sub_focused { theme.border_focus } else { theme.text_dim })
                 .add_modifier(Modifier::BOLD),
-        ))
+        )))
+        .title_top(sub_badge)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(sub_border_style);
@@ -665,11 +844,17 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let sub_inner = sub_block.inner(layout.subtitle_rect);
     frame.render_widget(sub_block, layout.subtitle_rect);
 
-    let active_prov_hardsub = state
-        .playback_providers
-        .get(state.playback_provider_cursor)
-        .is_some_and(|p| p.embedded_sub.has_baked_english());
-    let sub_budget = (sub_inner.width as usize).saturating_sub(7).max(4);
+    let (sub_list_area, sub_bar_area) = if !active_prov_hardsub && sub_pct < 100 && sub_inner.height >= 2 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(sub_inner);
+        (split[0], Some(split[1]))
+    } else {
+        (sub_inner, None)
+    };
+
+    let sub_budget = (sub_list_area.width as usize).saturating_sub(7).max(4);
     let (sub_items, sub_sel): (Vec<ListItem>, usize) = if active_prov_hardsub {
         (
             vec![ListItem::new(Line::from(vec![
@@ -727,7 +912,22 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     };
 
     let mut sub_state = ListState::default().with_selected(Some(sub_sel));
-    frame.render_stateful_widget(List::new(sub_items), sub_inner, &mut sub_state);
+    frame.render_stateful_widget(List::new(sub_items), sub_list_area, &mut sub_state);
+    if let Some(bar_rect) = sub_bar_area {
+        let sub_detail = match state.sub_load_stage {
+            crate::api::subtitles::SubLoadStage::Scanning => "Scanning".to_string(),
+            crate::api::subtitles::SubLoadStage::Verifying => {
+                if state.sub_load_total > 0 {
+                    format!("{}/{} subs", state.sub_load_done, state.sub_load_total)
+                } else {
+                    "Verifying".to_string()
+                }
+            }
+            crate::api::subtitles::SubLoadStage::Ready => String::new(),
+        };
+        let bar_line = render_inline_progress_bar(sub_pct, &sub_detail, bar_rect.width, &theme);
+        frame.render_widget(Paragraph::new(bar_line), bar_rect);
+    }
 
     // ── Footer: Width-Budgeted Pure Ink Keymap Bar (zero mid-token slicing!) ──
     let enter_label = match state.playback_options_purpose {
@@ -741,9 +941,15 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     if state.playback_options_purpose == crate::state::PlaybackOptionsPurpose::LaunchNow {
         chips.push(("[e]", "Enqueue", theme.accent, 2));
     }
+    let retry_prio: u8 = if state.playback_providers.is_empty() && !state.is_loading_subs {
+        0
+    } else {
+        3
+    };
     chips.extend([
         ("[Tab/h/l]", "Col", theme.primary, 1),
         ("[j/k]", "Pick", theme.primary, 1),
+        ("[r]", "Retry", theme.accent, retry_prio),
         ("[p]", "Player", theme.primary, 2),
         ("[a]", "Audio", theme.primary, 1),
         ("[n/N]", "Net", theme.primary, 3),
@@ -992,5 +1198,123 @@ mod tests {
                 assert!(footer_text.contains("[i/I] HUD"), "sliced [i/I token at w={w}: {footer_text}");
             }
         }
+    }
+
+    #[test]
+    fn test_play_options_progress_badges_and_bottom_bars_transition_to_100_pct() {
+        let mut state = AppState::new();
+        state.selected_episode = Some(1);
+        state.open_playback_options("Monster".to_string(), 0, false, crate::config::Player::Mpv);
+        state.apply_stream_load_progress(crate::api::subtitles::StreamLoadProgress {
+            provider_done: 3,
+            provider_total: 6,
+            provider_pct: 50,
+            sub_done: 7,
+            sub_total: 12,
+            sub_pct: 79,
+            sub_stage: crate::api::subtitles::SubLoadStage::Verifying,
+            retrying_dual_stack: false,
+        });
+
+        let mut term = Terminal::new(TestBackend::new(124, 34)).unwrap();
+        term.draw(|f| render_overlay(f, &state)).unwrap();
+        let buf = term.backend().buffer();
+        let mut mid_text = String::new();
+        for y in 0..34 {
+            for x in 0..124 {
+                mid_text.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(mid_text.contains("50%"), "provider 50% badge missing: {mid_text}");
+        assert!(mid_text.contains("3/6"), "provider 3/6 bar detail missing: {mid_text}");
+        assert!(mid_text.contains("79%"), "subtitle 79% badge missing: {mid_text}");
+        assert!(mid_text.contains("7/12 subs"), "subtitle 7/12 bar detail missing: {mid_text}");
+
+        // Now complete loading -> both badges lock to ✓ 100% and bottom progress bars disappear.
+        state.is_loading_subs = false;
+        state.playback_providers = vec![crate::api::subtitles::ProviderOption {
+            id: "zoko".into(),
+            name: "ZokoAnime".into(),
+            server_label: "Zoko".into(),
+            supports_sub: true,
+            supports_dub: false,
+            is_verified: true,
+            verified_res: Some("1080p".into()),
+            master_url: Some("https://example.com/master.m3u8".into()),
+            qualities: vec![],
+            subtitles: vec![],
+            referer: None,
+            needs_hls_proxy: false,
+            embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::None,
+        }];
+        state.playback_sub_languages = vec![
+            crate::api::subtitles::SubtitleOption::none_option(),
+            crate::api::subtitles::SubtitleOption::default_english(),
+        ];
+        state.finish_stream_loading();
+
+        let mut term_done = Terminal::new(TestBackend::new(124, 34)).unwrap();
+        term_done.draw(|f| render_overlay(f, &state)).unwrap();
+        let buf_done = term_done.backend().buffer();
+        let mut done_text = String::new();
+        for y in 0..34 {
+            for x in 0..124 {
+                done_text.push_str(buf_done[(x, y)].symbol());
+            }
+        }
+        assert!(done_text.contains("✓ 100%"), "100% checkmark badge missing");
+        assert!(!done_text.contains("3/6"), "provider bottom bar should collapse at 100%");
+        assert!(!done_text.contains("7/12 subs"), "subtitle bottom bar should collapse at 100%");
+    }
+
+    #[test]
+    fn test_play_options_hardsub_and_empty_provider_badges() {
+        let mut state = AppState::new();
+        state.selected_episode = Some(1);
+        state.open_playback_options("Monster".to_string(), 0, false, crate::config::Player::Mpv);
+        // Hardsub provider selected while subtitles are still scanning -> subtitle pane immediately ✓ 100%
+        state.playback_providers = vec![crate::api::subtitles::ProviderOption {
+            id: "animeheaven".into(),
+            name: "AnimeHeaven".into(),
+            server_label: "AH".into(),
+            supports_sub: true,
+            supports_dub: false,
+            is_verified: true,
+            verified_res: Some("1080p".into()),
+            master_url: Some("https://example.com/v.mp4".into()),
+            qualities: vec![],
+            subtitles: vec![],
+            referer: None,
+            needs_hls_proxy: false,
+            embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::HardsubEn,
+        }];
+        state.sub_load_pct = 25;
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| render_overlay(f, &state)).unwrap();
+        let buf = term.backend().buffer();
+        let mut txt = String::new();
+        for y in 0..30 {
+            for x in 0..110 {
+                txt.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(txt.contains("Embedded EN (Hardsub only)"));
+        assert!(txt.contains("✓ 100%"));
+
+        // 0 providers at 100% -> ✗ 100% badge
+        state.playback_providers.clear();
+        state.is_loading_subs = false;
+        state.finish_stream_loading();
+        let mut term_empty = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term_empty.draw(|f| render_overlay(f, &state)).unwrap();
+        let buf_e = term_empty.backend().buffer();
+        let mut txt_e = String::new();
+        for y in 0..30 {
+            for x in 0..110 {
+                txt_e.push_str(buf_e[(x, y)].symbol());
+            }
+        }
+        assert!(txt_e.contains("✗ 100%"));
+        assert!(txt_e.contains("[r]"));
     }
 }

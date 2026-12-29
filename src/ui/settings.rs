@@ -1,7 +1,7 @@
 //! Control Hub v2 (`[s]`) — network-aware command palette, contextual inspector, and live telemetry.
 
 use crate::config::{self, NetworkMode};
-use crate::services::loading_art::{raw_y2k_art, Y2K_ART_COUNT};
+use crate::services::loading_art::{raw_loading_art, LOADING_ART_COUNT};
 use crate::services::remote::{find_remote_theme, REMOTE_THEMES};
 use crate::services::substyler::SubtitlePreset;
 use crate::state::AppState;
@@ -162,7 +162,7 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
 
     let active_theme = find_remote_theme(&cfg.remote.theme_id);
     let art_idx = cfg.remote.art_index.unwrap_or(active_theme.default_art_idx);
-    let art_slot = (art_idx % Y2K_ART_COUNT) + 1;
+    let art_slot = (art_idx % LOADING_ART_COUNT) + 1;
     let abr_badge = if state.live_playback.started_at.is_some() {
         format!("{}p LIVE", state.live_playback.current_height.max(360))
     } else {
@@ -1819,7 +1819,7 @@ fn render_active_profile_summary(
 
     let r_theme = find_remote_theme(&cfg.remote.theme_id);
     let art_idx = cfg.remote.art_index.unwrap_or(r_theme.default_art_idx);
-    let (_bytes, art_tag) = raw_y2k_art(art_idx);
+    let (_bytes, art_tag) = raw_loading_art(art_idx);
     let lines = vec![
         Line::from(vec![
             Span::styled(" Profile: ", Style::default().fg(theme.text_dim)),
@@ -1954,7 +1954,7 @@ fn render_inspector_card(
         HubActionId::RemoteTheme | HubActionId::RemoteArtMode => {
             let meta = find_remote_theme(&cfg.remote.theme_id);
             let art_idx = cfg.remote.art_index.unwrap_or(meta.default_art_idx);
-            let (_bytes, art_tag) = raw_y2k_art(art_idx);
+            let (_bytes, art_tag) = raw_loading_art(art_idx);
             let bg = Color::Rgb(meta.swatch_bg.0, meta.swatch_bg.1, meta.swatch_bg.2);
             let acc = Color::Rgb(meta.swatch_accent.0, meta.swatch_accent.1, meta.swatch_accent.2);
 
@@ -1982,7 +1982,7 @@ fn render_inspector_card(
                     format!(
                         "{} (#{:02} {})",
                         cfg.remote.art_mode.to_ascii_uppercase(),
-                        (art_idx % Y2K_ART_COUNT) + 1,
+                        (art_idx % LOADING_ART_COUNT) + 1,
                         art_tag
                     ),
                     Style::default().fg(theme.accent),

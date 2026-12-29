@@ -210,6 +210,8 @@ enum AppMessage {
     BannerProgress(i64, usize),
     /// Fastest-first progressive stream update emitted as soon as the first provider resolves
     StreamInfoPartial(i64, u32, bool, u64, api::subtitles::StreamInfo, bool),
+    /// Real-time 0% -> 100% Provider & Subtitle discovery progress snapshot
+    StreamLoadProgress(i64, u32, bool, u64, api::subtitles::StreamLoadProgress),
     /// Dynamic stream info (qualities, subtitles, master_url) detected for an anime episode
     StreamInfoDetected(i64, u32, bool, u64, api::subtitles::StreamInfo),
     /// Background focused-episode hover prefetch finished (anime_id, ep, is_dub, Option<StreamInfo>)
@@ -1596,7 +1598,6 @@ async fn main() -> anyhow::Result<()> {
                         sub_style: Some(cfg.subtitle_style.clone()),
                         sub_delay_ms: state.subtitle_delay_ms,
                         subtitles_disabled,
-                        loading_image: None,
                         loading_art_dir: None,
                         loading_variant_idx: 0,
                         network_mode: state.network_mode,
@@ -2321,6 +2322,15 @@ async fn main() -> anyhow::Result<()> {
                         state.is_probing_more_sources = still_probing;
                     }
                 }
+                AppMessage::StreamLoadProgress(anime_id, ep, is_dub, req_gen, progress) => {
+                    if req_gen == state.playback_request_generation
+                        && state.selected_anime.as_ref().is_some_and(|a| a.id == anime_id)
+                        && state.selected_episode == Some(ep)
+                        && state.pending_dub == is_dub
+                    {
+                        state.apply_stream_load_progress(progress);
+                    }
+                }
                 AppMessage::StreamInfoDetected(anime_id, ep, is_dub, req_gen, mut info) => {
                     if !info.providers.is_empty() || info.master_url.is_some() || !info.qualities.is_empty() {
                         state.episode_prefetch.insert(
@@ -2424,6 +2434,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                         state.is_loading_subs = false;
                         state.is_probing_more_sources = false;
+                        state.finish_stream_loading();
 
                         let r_state = state.remote_state.clone();
                         let r_subs: Vec<services::remote::RemoteSubtitleTrack> = state
@@ -6126,13 +6137,34 @@ async fn handle_mouse(
                             );
                         } else {
                             state.pending_dub = !state.pending_dub;
-                            state.is_loading_subs = true;
                             if let Some(ref anime) = state.selected_anime {
                                 let anime_c = anime.clone();
                                 let ep = state.selected_episode.unwrap_or(1);
                                 let dub = state.pending_dub;
+                                state.playback_providers.clear();
+                                state.playback_qualities.clear();
+                                state.playback_provider_cursor = 0;
+                                state.playback_provider_user_locked = false;
+                                state.is_loading_subs = true;
+                                state.is_probing_more_sources = true;
+                                state.begin_stream_loading();
                                 let req_gen = state.bump_playback_request_generation();
-                                trigger_stream_detection(&anime_c, ep, dub, req_gen, tx);
+                                if let Some(cached) = state
+                                    .episode_prefetch
+                                    .get_fresh((anime_c.id, ep, dub), std::time::Instant::now())
+                                {
+                                    let _ = tx
+                                        .send(AppMessage::StreamInfoDetected(
+                                            anime_c.id,
+                                            ep,
+                                            dub,
+                                            req_gen,
+                                            cached,
+                                        ))
+                                        .await;
+                                } else {
+                                    trigger_stream_detection(&anime_c, ep, dub, req_gen, tx);
+                                }
                             }
                         }
                         return true;
@@ -6187,7 +6219,15 @@ async fn handle_mouse(
                     if let Some((col_idx, rect)) = clicked_col {
                         state.playback_focus_column = col_idx;
                         state.playback_sub_focused = col_idx == 3;
-                        if my > rect.y && my + 1 < rect.bottom() {
+                        let active_prov_hardsub = state
+                            .playback_providers
+                            .get(state.playback_provider_cursor)
+                            .is_some_and(|p| p.embedded_sub.has_baked_english());
+                        let clicked_progress_bar = rect.height >= 4
+                            && my + 2 == rect.bottom()
+                            && ((col_idx == 1 && state.provider_load_pct < 100)
+                                || (col_idx == 3 && !active_prov_hardsub && state.sub_load_pct < 100));
+                        if my > rect.y && my + 1 < rect.bottom() && !clicked_progress_bar {
                             let rel_item_row = (my - (rect.y + 1)) as usize;
                             match col_idx {
                                 0 if rel_item_row < state.playback_players.len() => {
@@ -6412,12 +6452,12 @@ async fn handle_mouse(
                     for (idx, rect_opt) in state.update_modal_preview_hitboxes.iter().enumerate() {
                         if rect_opt.is_some_and(|r| r.contains(pos)) {
                             let n = ui::update_modal::UPDATE_MODAL_SLIDE_COUNT;
-                            state.update_modal_slide = match idx {
-                                0 => (state.update_modal_slide + n - 1) % n,
-                                1 => 0,
-                                2 => 1,
-                                3 => 2,
-                                _ => (state.update_modal_slide + 1) % n,
+                            state.update_modal_slide = if idx == 0 {
+                                (state.update_modal_slide + n - 1) % n
+                            } else if idx <= n {
+                                idx - 1
+                            } else {
+                                (state.update_modal_slide + 1) % n
                             };
                             state.needs_terminal_clear = true;
                             return true;
@@ -7193,7 +7233,8 @@ fn trigger_stream_detection(
     let tx = tx.clone();
     tokio::spawn(async move {
         let tx_partial = tx.clone();
-        let info = api::subtitles::fetch_stream_info_progressive(
+        let tx_progress = tx.clone();
+        let info = api::subtitles::fetch_stream_info_progressive_with_progress(
             &identity,
             episode,
             is_dub,
@@ -7207,6 +7248,15 @@ fn trigger_stream_detection(
                     request_generation,
                     partial_info,
                     still_probing,
+                ));
+            },
+            move |progress| {
+                let _ = tx_progress.try_send(AppMessage::StreamLoadProgress(
+                    anime_id,
+                    episode,
+                    is_dub,
+                    request_generation,
+                    progress,
                 ));
             },
         )
@@ -8907,7 +8957,6 @@ async fn play_offline_library_entry(
         start_pos: None,
         glsl_shaders: None,
         sub_style: Some(cfg.subtitle_style.clone()),
-        loading_image: None,
         loading_art_dir: None,
         loading_variant_idx: 0,
         sub_delay_ms: state.subtitle_delay_ms,
@@ -9890,13 +9939,34 @@ async fn handle_playback_options(
                 return;
             }
             state.pending_dub = !state.pending_dub;
-            state.is_loading_subs = true;
             if let Some(ref anime) = state.selected_anime {
                 let anime_c = anime.clone();
                 let ep = state.selected_episode.unwrap_or(1);
                 let dub = state.pending_dub;
+                state.playback_providers.clear();
+                state.playback_qualities.clear();
+                state.playback_provider_cursor = 0;
+                state.playback_provider_user_locked = false;
+                state.is_loading_subs = true;
+                state.is_probing_more_sources = true;
+                state.begin_stream_loading();
                 let req_gen = state.bump_playback_request_generation();
-                trigger_stream_detection(&anime_c, ep, dub, req_gen, tx);
+                if let Some(cached) = state
+                    .episode_prefetch
+                    .get_fresh((anime_c.id, ep, dub), std::time::Instant::now())
+                {
+                    let _ = tx
+                        .send(AppMessage::StreamInfoDetected(
+                            anime_c.id,
+                            ep,
+                            dub,
+                            req_gen,
+                            cached,
+                        ))
+                        .await;
+                } else {
+                    trigger_stream_detection(&anime_c, ep, dub, req_gen, tx);
+                }
             }
         }
         KeyCode::Char('[') | KeyCode::Char('-') => {
@@ -9911,6 +9981,25 @@ async fn handle_playback_options(
         KeyCode::Char('u') | KeyCode::Char('U') => {
             state.toggle_anime4k();
             state.show_toast(format!("Anime4K: {}", state.anime4k_mode.as_str()), unix_now());
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            if let Some(ref anime) = state.selected_anime {
+                let anime_c = anime.clone();
+                let ep = state.selected_episode.unwrap_or(1);
+                let dub = state.pending_dub;
+                api::subtitles::reset_provider_cooldowns();
+                state.episode_prefetch.invalidate((anime_c.id, ep, dub));
+                state.playback_providers.clear();
+                state.playback_qualities.clear();
+                state.playback_provider_cursor = 0;
+                state.playback_provider_user_locked = false;
+                state.is_loading_subs = true;
+                state.is_probing_more_sources = true;
+                state.begin_stream_loading();
+                let req_gen = state.bump_playback_request_generation();
+                trigger_stream_detection(&anime_c, ep, dub, req_gen, tx);
+                state.show_toast("⟳ Re-probing stream providers…", unix_now());
+            }
         }
         KeyCode::Char('n') | KeyCode::Char('N') => {
             cycle_network_mode(state, cfg, true, tx).await;
@@ -10125,7 +10214,6 @@ async fn handle_playback_options(
                             sub_style:  Some(cfg.subtitle_style.clone()),
                             sub_delay_ms: state.subtitle_delay_ms,
                             subtitles_disabled,
-                            loading_image: None,
                             loading_art_dir: None,
                             loading_variant_idx: 0,
                             network_mode: state.network_mode,
@@ -10933,9 +11021,9 @@ async fn execute_hub_action(
                 let base_idx = cfg.remote.art_index.unwrap_or_else(|| {
                     services::remote::find_remote_theme(&cfg.remote.theme_id).default_art_idx
                 });
-                let next_idx = (base_idx + 1) % services::loading_art::Y2K_ART_COUNT;
+                let next_idx = (base_idx + 1) % services::loading_art::LOADING_ART_COUNT;
                 cfg.remote.art_index = Some(next_idx);
-                let (_bytes, tag) = services::loading_art::raw_y2k_art(next_idx);
+                let (_bytes, tag) = services::loading_art::raw_loading_art(next_idx);
                 state.show_toast(
                     format!("❖ Remote Portrait #{:02}: {}", next_idx + 1, tag),
                     unix_now(),
@@ -13625,7 +13713,6 @@ async fn play_queue_item(
             sub_style: Some(cfg.subtitle_style.clone()),
             sub_delay_ms: state.subtitle_delay_ms,
             subtitles_disabled: sub_disabled,
-            loading_image: None,
             loading_art_dir: None,
             loading_variant_idx: 0,
             network_mode: state.network_mode,
@@ -13656,7 +13743,6 @@ async fn play_queue_item(
     opts.wayland_compat_tier = state.wayland_compat_tier;
     opts.suppress_external_mpv_scripts =
         cfg.mpris_enabled && api::player::detect_external_mpv_mpris();
-    opts.loading_image = None;
     opts.loading_art_dir = None;
     opts.loading_variant_idx = 0;
     opts.network_mode = state.network_mode;
@@ -16448,15 +16534,10 @@ async fn start_playback(
     // 5. Route all remote HLS streams through the Turbo 6x Parallel-Prefetch Local Proxy
     wrap_opts_with_hls_proxy_if_needed(state, cfg, &mut opts, false).await;
 
-    // 6. Prepare zero-delay Y2K anime loading overlay for direct libmpv engines (mpv / mpv.net)
+    // 6. Prepare zero-delay 19-Plate Fine-Art Exhibition loading overlay for direct libmpv engines (mpv / mpv.net)
     // AniSkip intervals are resolved concurrently by the IPC monitor.
     let mal_id_opt = state.anime_mal_ids.get(&anime_id).copied();
     let (resolved_engine, _) = api::player::resolve_engine_executable(&opts.player);
-
-    // Never prepend a blocking static playlist image; instead use the zero-delay GPU overlay
-    // pack so the Y2K art appears immediately at 0ms while mpv connects and dismisses on frame 1.
-    opts.loading_image = None;
-    let has_loading_screen = opts.loading_image.is_some();
 
     state.terminal_video.reset();
     let pip_backend = services::pip::detect_linux_pip_backend();
@@ -16483,7 +16564,7 @@ async fn start_playback(
         && resolved_engine != config::Player::Celluloid
         && !use_piped_terminal_box
     {
-        opts.loading_art_dir = services::loading_art::ensure_y2k_portrait_pack()
+        opts.loading_art_dir = services::loading_art::ensure_loading_art_pack()
             .map(|p| p.to_string_lossy().into_owned());
         opts.loading_variant_idx = services::loading_art::next_loading_variant_index();
     }
@@ -16726,7 +16807,6 @@ async fn start_playback(
         trackers: cfg.trackers.clone(),
         skip_intervals: Vec::new(),
         auto_skip_intro: cfg.auto_skip_intro,
-        has_loading_screen,
         playback_exit_kind: Some(playback_exit_kind.clone()),
     };
     services::ipc::spawn_mpv_ipc_monitor(ipc_cfg);

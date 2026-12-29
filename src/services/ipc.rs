@@ -458,7 +458,6 @@ pub struct IpcMonitorConfig {
     pub trackers:           crate::config::TrackersConfig,
     pub skip_intervals:     Vec<SkipResult>,
     pub auto_skip_intro:    bool,
-    pub has_loading_screen: bool,
     pub playback_exit_kind: Option<Arc<AtomicU8>>,
 }
 
@@ -517,34 +516,6 @@ pub fn parse_bool_property_change(line: &str, target_name: &str) -> Option<bool>
         return parsed.get("data")?.as_bool();
     }
     None
-}
-
-/// Format a live buffering progress bar for mpv OSD while the stream connects.
-pub fn format_y2k_loader_osd(elapsed_ms: u64) -> String {
-    let cycle = (elapsed_ms / 120) as usize % 12;
-    let filled = (cycle + 1).min(10);
-    let empty = 10usize.saturating_sub(filled);
-    let secs = elapsed_ms as f64 / 1000.0;
-    format!(
-        "◈ SOLUS // STREAM LOADER  [{}{}]  {:.1}s",
-        "■".repeat(filled),
-        "□".repeat(empty),
-        secs
-    )
-}
-
-/// Format an ASS `osd-overlay` vector bar (outer border + animated fill together in 1280x720 coordinates
-/// so outline and progress bar never drift on 16:10 or ultrawide displays).
-pub fn format_loader_ass_overlay(elapsed_ms: u64) -> String {
-    let pct = if elapsed_ms < 2500 {
-        (elapsed_ms as f64 / 2500.0) * 0.95
-    } else {
-        0.95
-    };
-    let bar_w = ((572.0 * pct).round() as u32).clamp(16, 572);
-    format!(
-        "{{\\an7\\pos(594,386)\\bord2\\shad0\\1c&H100C09&\\3c&HBDA82D&\\p1}}m 0 0 l 580 0 l 580 26 l 0 26{{\\p0}}\n{{\\an7\\pos(598,390)\\bord0\\shad0\\1c&HFFFFFF&\\p1}}m 0 0 l {bar_w} 0 l {bar_w} 18 l 0 18{{\\p0}}"
-    )
 }
 
 /// Helper to parse property change data from mpv JSON-RPC.
@@ -863,7 +834,6 @@ async fn drive_ipc_stream<S>(
         trackers,
         mut skip_intervals,
         auto_skip_intro,
-        has_loading_screen,
         playback_exit_kind,
     } = config;
 
@@ -907,13 +877,8 @@ async fn drive_ipc_stream<S>(
     let mut near_eof_prefetched = false;
     let mut skipped_intervals: HashSet<String> = HashSet::new();
     let mut last_audio_tracks: Vec<crate::services::remote::RemoteAudioTrack> = Vec::new();
-    let mut in_loading_screen = has_loading_screen;
-    let mut switched_to_stream = false;
-    let mut retried_playlist_next = false;
-    let mut stream_started = !has_loading_screen;
+    let mut stream_started = true;
     let mut skip_rx_pending = true;
-    let loader_start = tokio::time::Instant::now();
-    let mut loader_tick = tokio::time::interval(Duration::from_millis(120));
     let mut paused_for_cache = false;
     let mut buffering_pct: u8 = 100;
     let mut cache_duration_secs: f64 = 0.0;
@@ -957,22 +922,6 @@ async fn drive_ipc_stream<S>(
                     }
                     None => break,
                 }
-            }
-            _ = loader_tick.tick(), if in_loading_screen => {
-                let elapsed_ms = loader_start.elapsed().as_millis() as u64;
-                let ass_data = format_loader_ass_overlay(elapsed_ms);
-                let osd_cmd = serde_json::json!({
-                    "command": ["osd-overlay", 1, "ass-events", ass_data, 1280, 720]
-                });
-                let _ = writer_half.write_all(format!("{osd_cmd}\n").as_bytes()).await;
-                if elapsed_ms >= 1500 && !switched_to_stream {
-                    switched_to_stream = true;
-                    let _ = writer_half.write_all(b"{\"command\":[\"playlist-next\"]}\n").await;
-                } else if elapsed_ms >= 3200 && !stream_started && !retried_playlist_next {
-                    retried_playlist_next = true;
-                    let _ = writer_half.write_all(b"{\"command\":[\"playlist-next\"]}\n").await;
-                }
-                let _ = writer_half.flush().await;
             }
             line_res = reader.next_line() => {
                 let Ok(Some(line)) = line_res else {
@@ -1075,26 +1024,6 @@ async fn drive_ipc_stream<S>(
                         break;
                     } else if let Some(ref kind) = playback_exit_kind {
                         kind.store(PLAYBACK_EXIT_STREAM_FAILED, Ordering::Relaxed);
-                    }
-                }
-
-                if in_loading_screen {
-                    if let Some((ref name, val)) = parse_property_change(&line) {
-                        if name == "duration" && val > 10.0 {
-                            current_duration = val;
-                            stream_started = true;
-                            continue;
-                        }
-                        if stream_started && name == "time-pos" && val > 0.05 {
-                            current_pos = val;
-                            in_loading_screen = false;
-                            let _ = writer_half.write_all(b"{\"command\":[\"osd-overlay\",1,\"none\",\"\"]}\n").await;
-                            let _ = writer_half.flush().await;
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        continue;
                     }
                 }
 
@@ -1448,7 +1377,6 @@ mod tests {
             trackers: crate::config::TrackersConfig::default(),
             skip_intervals: Vec::new(),
             auto_skip_intro: false,
-            has_loading_screen: false,
             playback_exit_kind: None,
         };
 
@@ -1529,15 +1457,11 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_playlist_pos_change_and_loader_osd() {
+    fn test_parse_playlist_pos_change_and_end_file_events() {
         let ev0 = r#"{"event":"property-change","id":4,"name":"playlist-pos","data":0}"#;
         let ev1 = r#"{"event":"property-change","id":4,"name":"playlist-pos","data":1}"#;
         assert_eq!(parse_playlist_pos_change(ev0), Some(0));
         assert_eq!(parse_playlist_pos_change(ev1), Some(1));
-        let osd = format_y2k_loader_osd(600);
-        assert!(osd.contains("STREAM LOADER"));
-        assert!(!osd.contains("Y2K"));
-        assert!(osd.contains("0.6s"));
         assert_eq!(
             parse_end_file_reason(r#"{"event":"end-file","reason":"eof"}"#).as_deref(),
             Some("eof")

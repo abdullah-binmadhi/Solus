@@ -819,7 +819,7 @@ pub fn parse_art_index(path: &str) -> Option<usize> {
     digits
         .parse::<usize>()
         .ok()
-        .filter(|&i| i < crate::services::loading_art::Y2K_ART_COUNT)
+        .filter(|&i| i < crate::services::loading_art::LOADING_ART_COUNT)
 }
 
 /// Decrements active WS client count when a mobile companion disconnects or errors out.
@@ -937,7 +937,7 @@ async fn handle_http_client(
         let _ = socket.write_all(resp.as_bytes()).await;
     } else if method == "GET" && path.starts_with("/assets/art/") {
         if let Some(idx) = parse_art_index(path) {
-            let (bytes, _tag) = crate::services::loading_art::raw_y2k_art(idx);
+            let (bytes, _tag) = crate::services::loading_art::raw_loading_art(idx);
             let hdr = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: public, max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 bytes.len()
@@ -1482,7 +1482,7 @@ async fn handle_remote_action(
         "set_remote_theme" => {
             if let Some(ref theme_raw) = req.theme_id {
                 let meta = find_remote_theme(theme_raw);
-                let art_idx = req.art_index.map(|i| i % crate::services::loading_art::Y2K_ART_COUNT);
+                let art_idx = req.art_index.map(|i| i % crate::services::loading_art::LOADING_ART_COUNT);
                 {
                     let mut st = state.write().await;
                     st.remote_theme = meta.id.to_string();
@@ -1505,7 +1505,7 @@ async fn handle_remote_action(
             let new_mode = req.art_mode.as_deref().map(|m| normalize_art_mode(m).to_string());
             let new_idx = req
                 .art_index
-                .map(|i| i % crate::services::loading_art::Y2K_ART_COUNT);
+                .map(|i| i % crate::services::loading_art::LOADING_ART_COUNT);
             {
                 let mut st = state.write().await;
                 if let Some(ref m) = new_mode {
@@ -1794,7 +1794,8 @@ mod tests {
         assert_eq!(cycle_remote_theme_id("cassette-hifi", true).id, "lain-wired");
         assert_eq!(cycle_remote_theme_id("lain-wired", false).id, "cassette-hifi");
         assert_eq!(parse_art_index("/assets/art/0.jpg"), Some(0));
-        assert_eq!(parse_art_index("/assets/art/10.jpg"), Some(10));
+        assert_eq!(parse_art_index("/assets/art/18.jpg"), Some(18));
+        assert_eq!(parse_art_index("/assets/art/19.jpg"), None);
         assert_eq!(parse_art_index("/assets/art/99.jpg"), None);
         assert_eq!(parse_art_index("/assets/art/bad"), None);
         assert!(REMOTE_HTML.contains("data-theme=\"lain-wired\""));
