@@ -221,15 +221,24 @@ pub fn current_release_notes_hash() -> String {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[SECTION] What's New in v3.2.1 — Redesigned Playback Configuration & Zero Cut-Off Text",
+    "[NEW] Fresh Two-Column Playback Layout: Redesigned the Playback Configuration screen into a clean, balanced two-column layout with Providers on top, Quality and Player neatly side by side underneath, and a tall Available Subtitles list on the right.",
+    "[FIXED] Full Provider & Player Names (No Missing Letters): Streaming sources like MegaPlay Direct, AnimeOnsen, ZokoAnime, AniZone, AnimeGG Direct, and AnimeHeaven Direct now display their full names cleanly on the left with neatly aligned resolution tags on the right—no more cut-off words.",
+    "[IMPROVED] Cleaner Top Bar & Extra Breathing Room: Removed the bottom shortcut bar to give every list more room, tidied the top toggles so nothing gets clipped on smaller screens, added a quick [ ▶ Play ] button right in the header, and started focus straight on Provider.",
+    "[SECTION] What's New in v3.2.0 — Two New Independent Streaming Sources",
+    "[NEW] AniZone Added as an Independent Source: Solus now includes AniZone, a completely separate streaming source with crisp 1080p video, both Sub and Dub audio, and built-in multi-language subtitles (including Arabic, English, German, Spanish, French, and more).",
+    "[NEW] AnimeOnsen Added as an Extra Clean Backup: Added AnimeOnsen as another independent source with clean video and rich built-in multi-language subtitles, giving you extra backup options whenever another site is slow, down, or missing your language.",
+    "[IMPROVED] Stronger Fallback & Wider Subtitle Coverage: Solus now checks 8 streaming sources side by side instead of 6, and combines subtitles across all of them so you get more reliable playback and more language choices without waiting longer to start watching.",
     "[SECTION] What's New in v3.1.0 — Provider Fix, Live Loading % & 19 Animated Loading Screens",
     "[FIXED] Missing Providers Bug & Instant Refresh: Fixed an issue where a brief hiccup from a streaming site could make Solus pause it for too long or give up early, leaving episodes showing 'No source for Ep' until several minutes later. Solus now gives every source a fair chance to load, automatically tries a backup connection if needed, skips broken placeholder links, and lets you press [r] anytime to retry providers right away.",
     "[NEW] Live 0% to 100% Loading Indicators (Quality of Life): Both the Provider and Available Subtitles boxes now show a live loading percentage and slim progress bar while sources and languages are being gathered. You can pick a provider as soon as it pops in, and once each box turns green with ✓ 100%, you know everything has completely finished loading.",
     "[NEW] 19 Hand-Crafted Animated Loading Screens: Replaced the old loading screen with 19 bespoke animated anime scenes inspired by Phaenna, spanning Tokyo Ghoul, Hunter x Hunter, Blue Lock, Death Note, and Serial Experiments Lain. Each screen features its own custom frame, gentle floating effects, and matching progress bar, cycling through all 19 scenes without repeating back-to-back.",
-    "[SECTION] Featured Loading Screen Previews (Use ← / → to Flip Slides)",
-    "[NEW] Preview 1 · Live Provider & Subtitle Progress: Shows real-time loading percentages on both the Provider and Subtitle lists so you never have to guess whether more sources or languages are still arriving.",
-    "[NEW] Preview 2 · Lain — Connecting to the Wired: Frames Lain inside a curved retro monitor with glowing amber blocks and gentle drifting scanlines. Soft powerlines stretch across the dark backdrop while your episode gets ready to play.",
-    "[NEW] Preview 3 · Misa & Rem — Gothic Cathedral Arch: Sets Misa and Rem inside a pointed stone cathedral window warmed by soft candlelight from below. Delicate ash drifts upward beside a slim golden progress line as your stream loads.",
-    "[NEW] Preview 4 · Chrollo — Gilded Requiem: Displays Chrollo seated on his throne inside an ornate antique gold frame flanked by tall cathedral arches. Warm golden embers rise gently around the stage while your episode loads.",
+    "[SECTION] Featured Previews (Use ← / → to Flip Slides)",
+    "[NEW] Preview 1 · Redesigned Playback Configuration: Showcases the new two-column Playback Configuration screen with full, readable provider and player names, aligned resolution badges, a crisp top toggle bar with [ ▶ Play ], and zero bottom clutter.",
+    "[NEW] Preview 2 · Live Provider & Subtitle Progress: Shows real-time loading percentages on both the Provider and Subtitle lists so you never have to guess whether more sources or languages are still arriving.",
+    "[NEW] Preview 3 · Lain — Connecting to the Wired: Frames Lain inside a curved retro monitor with glowing amber blocks and gentle drifting scanlines. Soft powerlines stretch across the dark backdrop while your episode gets ready to play.",
+    "[NEW] Preview 4 · Misa & Rem — Gothic Cathedral Arch: Sets Misa and Rem inside a pointed stone cathedral window warmed by soft candlelight from below. Delicate ash drifts upward beside a slim golden progress line as your stream loads.",
+    "[NEW] Preview 5 · Chrollo — Gilded Requiem: Displays Chrollo seated on his throne inside an ornate antique gold frame flanked by tall cathedral arches. Warm golden embers rise gently around the stage while your episode loads.",
     "[IMPROVED] Matching Remote Companion Art: The phone remote and Settings preview now also showcase all 19 new anime art pieces in place of the older cards.",
 ];
 
@@ -1522,7 +1531,13 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
     #[test]
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
-        assert!(notes.len() >= 9, "v3.1.0 release notes should cover all highlights");
+        assert!(notes.len() >= 18, "v3.2.1 release notes should include v3.2.1 + v3.2.0 + v3.1.0 highlights");
+        assert!(notes.iter().any(|n| n.starts_with("[SECTION]") && n.contains("v3.2.1")));
+        assert!(notes.iter().any(|n| n.contains("Redesigned Playback Configuration")));
+        assert!(notes.iter().any(|n| n.contains("Full Provider & Player Names")));
+        assert!(notes.iter().any(|n| n.starts_with("[SECTION]") && n.contains("v3.2.0")));
+        assert!(notes.iter().any(|n| n.contains("AniZone")));
+        assert!(notes.iter().any(|n| n.contains("AnimeOnsen")));
         assert!(notes.iter().any(|n| n.starts_with("[SECTION]") && n.contains("v3.1.0")));
         assert!(notes.iter().any(|n| n.contains("Missing Providers Bug")));
         assert!(notes.iter().any(|n| n.contains("Live 0% to 100% Loading Indicators")));

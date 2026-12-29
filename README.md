@@ -14,7 +14,7 @@ https://github.com/user-attachments/assets/a7c6c35f-ac28-49ef-bb0f-fbfc72bc4177
 
 ## Solus vs. Anime Sites in a Web Browser
 
-| Feature | Anime Sites in a Browser | Solus v3.1 |
+| Feature | Anime Sites in a Browser | Solus v3.2 |
 | :--- | :--- | :--- |
 | **Memory (RAM) Usage** | Heavy (~900 MB – 2.5 GB+ per session) | Featherweight (~17 MB on launch) |
 | **App Size** | Full browser engine (500 MB – 1 GB+) | Tiny single app (~15 MB) |

@@ -331,6 +331,10 @@ pub struct PlayOptions {
     /// HTTP Referer header required by the active stream provider CDN
     #[serde(default)]
     pub referer: Option<String>,
+    /// Optional additional HTTP headers passed to `mpv` via `--http-header-fields`
+    /// (e.g., `Authorization: Bearer ...` and `Origin: ...` for AnimeOnsen MPEG-DASH streams).
+    #[serde(default)]
+    pub extra_http_headers: Vec<String>,
     /// Explicit demuxed HLS audio rendition URLs (ordered Sub/Dub first)
     #[serde(default)]
     pub audio_urls: Vec<String>,
@@ -3203,6 +3207,18 @@ pub fn shared_mpv_kv_flags(
         "audio-stream-silence=yes".to_string(),
         "audio-client-name=Solus".to_string(),
     ];
+    if !is_local_file && !opts.extra_http_headers.is_empty() {
+        let joined = opts
+            .extra_http_headers
+            .iter()
+            .map(|h| h.trim())
+            .filter(|h| !h.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            global_kv.push(format!("http-header-fields={joined}"));
+        }
+    }
     if opts.suppress_external_mpv_scripts {
         global_kv.push("load-scripts=no".to_string());
     }
@@ -3816,6 +3832,18 @@ pub fn spawn_terminal_video_mpv(
             .filter(|r| !r.is_empty())
             .unwrap_or("https://zokoanime.video/");
         cmd.arg(format!("--referrer={ref_url}"));
+        if !opts.extra_http_headers.is_empty() {
+            let joined = opts
+                .extra_http_headers
+                .iter()
+                .map(|h| h.trim())
+                .filter(|h| !h.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !joined.is_empty() {
+                cmd.arg(format!("--http-header-fields={joined}"));
+            }
+        }
         for kv in mpv_network_kv_args(opts.network_mode, opts.force_ipv4, false) {
             cmd.arg(format!("--{kv}"));
         }
@@ -3892,6 +3920,7 @@ mod tests {
             is_sprout: false,
             video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
             referer: None,
+            extra_http_headers: Vec::new(),
             audio_urls: Vec::new(),
             has_demuxed_audio: false,
             embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::None,
@@ -4067,5 +4096,30 @@ mod tests {
         assert!(script_opts.contains("solus_hud_font="));
         assert!(script_opts.contains("solus_serif_font="));
         assert!(script_opts.contains("solus_mono_font="));
+    }
+
+    #[test]
+    fn test_extra_http_headers_emits_mpv_header_fields_for_remote_streams() {
+        let mut o = opts("Frieren", 1, "720p", false);
+        o.referer = Some("https://www.animeonsen.xyz/".to_string());
+        o.extra_http_headers = vec![
+            "Authorization: Bearer tok123".to_string(),
+            "Origin: https://www.animeonsen.xyz".to_string(),
+        ];
+        let remote_args = build_mpv_direct_args(
+            &o,
+            "https://cdn.animeonsen.xyz/video/mp4-dash/abc/1/manifest.mpd",
+            None,
+        );
+        assert!(
+            remote_args.iter().any(|a| a
+                == "--http-header-fields=Authorization: Bearer tok123,Origin: https://www.animeonsen.xyz"),
+            "remote DASH streams must pass extra HTTP headers to mpv: {remote_args:?}"
+        );
+        let local_args = build_mpv_direct_args(&o, "/tmp/local_episode.mkv", None);
+        assert!(
+            !local_args.iter().any(|a| a.starts_with("--http-header-fields=")),
+            "local files must not emit --http-header-fields"
+        );
     }
 }

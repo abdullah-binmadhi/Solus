@@ -261,6 +261,7 @@ pub struct DownloadTask {
     pub target_height:          Option<u32>,
     pub stream_url:             String,
     pub referer:                Option<String>,
+    pub extra_http_headers:     Vec<String>,
     pub sub_url:                Option<String>,
     pub sub_mirror_urls:        Vec<String>,
     /// Language actually resolved (may be the English fallback).
@@ -625,6 +626,32 @@ pub fn build_yt_dlp_args_with_rate_limit(
     rate_limit: Option<&str>,
     target_height: Option<u32>,
 ) -> Vec<String> {
+    build_yt_dlp_args_with_headers(
+        stream_url,
+        out_path,
+        referer,
+        &[],
+        concurrent_fragments,
+        force_ipv4,
+        has_aria2c,
+        rate_limit,
+        target_height,
+    )
+}
+
+/// Build high-throughput `yt-dlp` arguments with optional extra HTTP headers (e.g., Bearer/Origin for DASH).
+#[allow(clippy::too_many_arguments)]
+pub fn build_yt_dlp_args_with_headers(
+    stream_url: &str,
+    out_path: &str,
+    referer: &str,
+    extra_http_headers: &[String],
+    concurrent_fragments: u8,
+    force_ipv4: bool,
+    has_aria2c: bool,
+    rate_limit: Option<&str>,
+    target_height: Option<u32>,
+) -> Vec<String> {
     let frags = concurrent_fragments.clamp(2, 16);
     let mut args = vec![
         "--hls-prefer-native".to_string(),
@@ -646,6 +673,13 @@ pub fn build_yt_dlp_args_with_rate_limit(
         "--referer".to_string(),
         referer.to_string(),
     ];
+    for hdr in extra_http_headers {
+        let trimmed = hdr.trim();
+        if !trimmed.is_empty() {
+            args.push("--add-header".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
     if let Some(proxy_url) = crate::services::proxy::active_ytdlp_proxy() {
         args.push("--proxy".to_string());
         args.push(proxy_url);
@@ -663,8 +697,9 @@ pub fn build_yt_dlp_args_with_rate_limit(
         args.push("--limit-rate".to_string());
         args.push(limit.to_string());
     }
-    // Use aria2c 16-connection accelerator automatically for direct non-HLS media streams
-    if has_aria2c && !stream_url.to_ascii_lowercase().contains(".m3u8") {
+    // Use aria2c 16-connection accelerator automatically for direct non-HLS / non-DASH media streams
+    let lower_url = stream_url.to_ascii_lowercase();
+    if has_aria2c && !lower_url.contains(".m3u8") && !lower_url.contains(".mpd") {
         args.extend([
             "--downloader".to_string(),
             "aria2c".to_string(),
@@ -1465,10 +1500,11 @@ async fn download_single_episode(
         .as_secs() as i64;
 
     let download_ok = if has_ytdlp {
-        let yt_args = build_yt_dlp_args_with_rate_limit(
+        let yt_args = build_yt_dlp_args_with_headers(
             &task.stream_url,
             &raw_video_str,
             referer,
+            &task.extra_http_headers,
             frags,
             task.force_ipv4,
             has_aria2c,
@@ -1550,6 +1586,14 @@ async fn download_single_episode(
         }
     } else {
         let ffmpeg_cmd = find_ffmpeg_bin();
+        let mut ffmpeg_headers = format!("Referer: {referer}\r\n");
+        for hdr in &task.extra_http_headers {
+            let trimmed = hdr.trim();
+            if !trimmed.is_empty() {
+                ffmpeg_headers.push_str(trimmed);
+                ffmpeg_headers.push_str("\r\n");
+            }
+        }
         let mut child = match Command::new(&ffmpeg_cmd)
             .kill_on_drop(true)
             .args([
@@ -1569,7 +1613,7 @@ async fn download_single_episode(
                 "-allowed_extensions",
                 "ALL",
                 "-headers",
-                &format!("Referer: {referer}\r\n"),
+                &ffmpeg_headers,
                 "-i",
                 &task.stream_url,
                 "-c",
@@ -2640,5 +2684,33 @@ mod tests {
         );
         let f_pos = args.iter().position(|a| a == "-f").expect("expected -f height cap");
         assert!(args[f_pos + 1].contains("height<=480"));
+
+        // MPEG-DASH (.mpd) must skip aria2c and emit --add-header for extra auth/origin headers.
+        let dash_args = build_yt_dlp_args_with_headers(
+            "https://cdn.animeonsen.xyz/video/mp4-dash/abc/1/manifest.mpd",
+            "/tmp/ep1.raw.mp4",
+            "https://www.animeonsen.xyz/",
+            &[
+                "Authorization: Bearer tok123".to_string(),
+                "Origin: https://www.animeonsen.xyz".to_string(),
+            ],
+            8,
+            false,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            !dash_args.iter().any(|a| a == "aria2c"),
+            "DASH .mpd downloads must not route through aria2c: {dash_args:?}"
+        );
+        assert!(
+            dash_args.windows(2).any(|w| w[0] == "--add-header" && w[1] == "Authorization: Bearer tok123"),
+            "DASH downloads must forward Authorization header: {dash_args:?}"
+        );
+        assert!(
+            dash_args.windows(2).any(|w| w[0] == "--add-header" && w[1] == "Origin: https://www.animeonsen.xyz"),
+            "DASH downloads must forward Origin header: {dash_args:?}"
+        );
     }
 }

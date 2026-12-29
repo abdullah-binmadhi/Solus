@@ -1479,6 +1479,10 @@ async fn main() -> anyhow::Result<()> {
                         .get(state.playback_provider_cursor)
                         .cloned();
                     let prov_referer = chosen_prov.as_ref().and_then(|p| p.referer.clone());
+                    let prov_extra_headers = chosen_prov
+                        .as_ref()
+                        .map(|p| p.extra_http_headers.clone())
+                        .unwrap_or_default();
 
                     let mut stream_url = None;
                     let mut chosen_audio_urls = Vec::new();
@@ -1612,6 +1616,7 @@ async fn main() -> anyhow::Result<()> {
                         is_sprout: state.is_sprout_mode(),
                         video_display_mode: cfg.video_display_mode,
                         referer: prov_referer,
+                        extra_http_headers: prov_extra_headers,
                         audio_urls: chosen_audio_urls,
                         has_demuxed_audio: chosen_has_demuxed,
                         embedded_sub: chosen_embedded,
@@ -6110,26 +6115,14 @@ async fn handle_mouse(
                     false
                 }
                 Screen::PlaybackOptions => {
-                    let layout = ui::play_options::compute_layout_for(
-                        term_area,
-                        state.modal_proportion,
-                        state.is_sprout_mode(),
-                    );
+                    let layout = ui::play_options::compute_layout_for_state(term_area, state);
                     let pos = ratatui::layout::Position { x: mx, y: my };
                     if !layout.modal_rect.contains(pos) {
                         state.go_back();
                         state.needs_terminal_clear = true;
                         return true;
                     }
-                    if layout.player_chip_rect.contains(pos) {
-                        state.cycle_playback_player();
-                        state.show_toast(
-                            format!("Player: {}", state.selected_player().as_str()),
-                            unix_now(),
-                        );
-                        return true;
-                    }
-                    if layout.audio_chip_rect.contains(pos) {
+                    if layout.audio_chip_rect.width > 0 && layout.audio_chip_rect.contains(pos) {
                         if !state.pending_dub && state.dub_available == Some(false) {
                             state.show_toast(
                                 "English Dub is not available for this anime (Sub only)",
@@ -6169,7 +6162,7 @@ async fn handle_mouse(
                         }
                         return true;
                     }
-                    if layout.anime4k_chip_rect.contains(pos) {
+                    if layout.anime4k_chip_rect.width > 0 && layout.anime4k_chip_rect.contains(pos) {
                         state.toggle_anime4k();
                         state.show_toast(
                             format!("Anime4K: {}", state.anime4k_mode.as_str()),
@@ -6177,33 +6170,37 @@ async fn handle_mouse(
                         );
                         return true;
                     }
-                    if layout.network_chip_rect.contains(pos) {
+                    if layout.network_chip_rect.width > 0 && layout.network_chip_rect.contains(pos) {
                         cycle_network_mode(state, cfg, true, tx).await;
                         return true;
                     }
-                    if layout.pip_chip_rect.contains(pos) {
+                    if layout.pip_chip_rect.width > 0 && layout.pip_chip_rect.contains(pos) {
                         toggle_pip_mode_action(state, cfg, tx);
                         return true;
                     }
-                    if layout.corner_chip_rect.contains(pos) {
+                    if layout.corner_chip_rect.width > 0 && layout.corner_chip_rect.contains(pos) {
                         cycle_pip_corner_action(state, cfg, tx);
                         return true;
                     }
-                    if layout.autofs_chip_rect.contains(pos) {
+                    if layout.autofs_chip_rect.width > 0 && layout.autofs_chip_rect.contains(pos) {
                         toggle_auto_fullscreen_action(state, cfg);
                         return true;
                     }
-                    if layout.hud_chip_rect.contains(pos) {
+                    if layout.hud_chip_rect.width > 0 && layout.hud_chip_rect.contains(pos) {
                         toggle_info_hud_action(state, false);
                         return true;
                     }
-                    if layout.launch_btn_rect.contains(pos) {
-                        let enter_key = event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-                        handle_playback_options(enter_key, state, pool, cfg, tx).await;
+                    if layout.delay_chip_rect.width > 0 && layout.delay_chip_rect.contains(pos) {
+                        if state.subtitle_delay_ms != 0 {
+                            adjust_subtitle_delay(state, pool, None).await;
+                        } else {
+                            state.show_toast("Use [ / ] to adjust subtitle delay", unix_now());
+                        }
                         return true;
                     }
-                    if layout.back_btn_rect.contains(pos) {
-                        state.go_back();
+                    if layout.launch_btn_rect.width > 0 && layout.launch_btn_rect.contains(pos) {
+                        let enter_key = event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                        handle_playback_options(enter_key, state, pool, cfg, tx).await;
                         return true;
                     }
 
@@ -6223,26 +6220,64 @@ async fn handle_mouse(
                             .playback_providers
                             .get(state.playback_provider_cursor)
                             .is_some_and(|p| p.embedded_sub.has_baked_english());
-                        let clicked_progress_bar = rect.height >= 4
-                            && my + 2 == rect.bottom()
+                        let has_progress_bar = rect.height >= 4
                             && ((col_idx == 1 && state.provider_load_pct < 100)
                                 || (col_idx == 3 && !active_prov_hardsub && state.sub_load_pct < 100));
+                        let clicked_progress_bar = has_progress_bar && my + 2 == rect.bottom();
                         if my > rect.y && my + 1 < rect.bottom() && !clicked_progress_bar {
                             let rel_item_row = (my - (rect.y + 1)) as usize;
+                            let visible_rows = rect
+                                .height
+                                .saturating_sub(2)
+                                .saturating_sub(u16::from(has_progress_bar))
+                                .max(1) as usize;
+                            let scroll_offset = |cursor: usize, len: usize| -> usize {
+                                let clamped = cursor.min(len.saturating_sub(1));
+                                if clamped >= visible_rows {
+                                    clamped + 1 - visible_rows
+                                } else {
+                                    0
+                                }
+                            };
                             match col_idx {
-                                0 if rel_item_row < state.playback_players.len() => {
-                                    state.playback_player_cursor = rel_item_row;
+                                0 => {
+                                    let idx = scroll_offset(
+                                        state.playback_player_cursor,
+                                        state.playback_players.len(),
+                                    ) + rel_item_row;
+                                    if idx < state.playback_players.len() {
+                                        state.playback_player_cursor = idx;
+                                    }
                                 }
-                                1 if rel_item_row < state.playback_providers.len() => {
-                                    state.playback_provider_cursor = rel_item_row;
-                                    state.playback_provider_user_locked = true;
-                                    state.sync_active_provider();
+                                1 => {
+                                    let idx = scroll_offset(
+                                        state.playback_provider_cursor,
+                                        state.playback_providers.len(),
+                                    ) + rel_item_row;
+                                    if idx < state.playback_providers.len() {
+                                        state.playback_provider_cursor = idx;
+                                        state.playback_provider_user_locked = true;
+                                        state.sync_active_provider();
+                                        sync_provider_delay_for_cursor(state, pool).await;
+                                    }
                                 }
-                                2 if rel_item_row < state.playback_qualities.len() => {
-                                    state.playback_quality_cursor = rel_item_row;
+                                2 => {
+                                    let idx = scroll_offset(
+                                        state.playback_quality_cursor,
+                                        state.playback_qualities.len(),
+                                    ) + rel_item_row;
+                                    if idx < state.playback_qualities.len() {
+                                        state.playback_quality_cursor = idx;
+                                    }
                                 }
-                                3 if rel_item_row < state.playback_sub_languages.len() => {
-                                    state.playback_sub_cursor = rel_item_row;
+                                3 => {
+                                    let idx = scroll_offset(
+                                        state.playback_sub_cursor,
+                                        state.playback_sub_languages.len(),
+                                    ) + rel_item_row;
+                                    if idx < state.playback_sub_languages.len() {
+                                        state.playback_sub_cursor = idx;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -8973,6 +9008,7 @@ async fn play_offline_library_entry(
         is_sprout: state.is_sprout_mode(),
         video_display_mode: cfg.video_display_mode,
         referer: None,
+        extra_http_headers: Vec::new(),
         audio_urls: Vec::new(),
         has_demuxed_audio: false,
         embedded_sub: api::subtitles::EmbeddedSubtitleKind::default(),
@@ -9464,7 +9500,7 @@ fn pump_download_queue(
                 .or_else(|| master.filter(|u| !u.is_empty()).cloned())
         };
 
-        let (stream_url, referer, provider_subs) = if let Some(prov) = chosen_provider {
+        let (stream_url, referer, extra_http_headers, provider_subs) = if let Some(prov) = chosen_provider {
             let url = pick_quality_url(&prov.qualities, prov.master_url.as_ref())
                 .or_else(|| pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref()));
             // Pool subtitle tracks from ALL non-hardsub providers (chosen provider first)
@@ -9476,10 +9512,10 @@ fn pump_download_queue(
                 }
                 merged_subs.extend(other.subtitles.iter().cloned());
             }
-            (url, prov.referer.clone(), merged_subs)
+            (url, prov.referer.clone(), prov.extra_http_headers.clone(), merged_subs)
         } else {
             let url = pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref());
-            (url, None, Vec::new())
+            (url, None, Vec::new(), Vec::new())
         };
 
         let Some(s_url) = stream_url else {
@@ -9663,6 +9699,7 @@ fn pump_download_queue(
             target_height: item.target_height,
             stream_url: s_url,
             referer,
+            extra_http_headers,
             sub_url,
             sub_mirror_urls,
             sub_lang,
@@ -9850,33 +9887,54 @@ async fn handle_playback_options(
         }
         KeyCode::Esc | KeyCode::Char('q') => state.go_back(),
         KeyCode::Tab => {
-            state.playback_focus_column = (state.playback_focus_column + 1) % 4;
+            // Clockwise Bento cycle: Provider (1) -> Quality (2) -> Player (0) -> Subtitles (3) -> Provider (1)
+            state.playback_focus_column = match state.playback_focus_column {
+                1 => 2,
+                2 => 0,
+                0 => 3,
+                _ => 1,
+            };
             state.playback_sub_focused = state.playback_focus_column == 3;
         }
         KeyCode::BackTab => {
-            state.playback_focus_column = if state.playback_focus_column == 0 { 3 } else { state.playback_focus_column - 1 };
+            // Counter-clockwise Bento cycle: Provider (1) -> Subtitles (3) -> Player (0) -> Quality (2) -> Provider (1)
+            state.playback_focus_column = match state.playback_focus_column {
+                1 => 3,
+                3 => 0,
+                0 => 2,
+                _ => 1,
+            };
             state.playback_sub_focused = state.playback_focus_column == 3;
         }
         KeyCode::Left | KeyCode::Char('h') => {
-            state.playback_focus_column = state.playback_focus_column.saturating_sub(1);
+            // Spatial left in the Bento grid: Subtitles (3) -> Provider (1), Player (0) -> Quality (2)
+            state.playback_focus_column = match state.playback_focus_column {
+                3 => 1,
+                0 => 2,
+                other => other,
+            };
             state.playback_sub_focused = state.playback_focus_column == 3;
         }
         KeyCode::Right | KeyCode::Char('l') => {
-            if state.playback_focus_column < 3 {
-                state.playback_focus_column += 1;
-                state.playback_sub_focused = state.playback_focus_column == 3;
-            }
+            // Spatial right in the Bento grid: Provider (1) -> Subtitles (3), Quality (2) -> Player (0) -> Subtitles (3)
+            state.playback_focus_column = match state.playback_focus_column {
+                1 => 3,
+                2 => 0,
+                0 => 3,
+                other => other,
+            };
+            state.playback_sub_focused = state.playback_focus_column == 3;
         }
         KeyCode::Char('1') => {
-            state.playback_focus_column = 0;
-            state.playback_sub_focused = false;
-        }
-        KeyCode::Char('2') => {
             state.playback_focus_column = 1;
             state.playback_sub_focused = false;
         }
-        KeyCode::Char('3') => {
+        KeyCode::Char('2') => {
             state.playback_focus_column = 2;
+            state.playback_sub_focused = false;
+        }
+        KeyCode::Char('3') => {
+            state.playback_focus_column = 0;
             state.playback_sub_focused = false;
         }
         KeyCode::Char('4') => {
@@ -10231,7 +10289,10 @@ async fn handle_playback_options(
                                 .as_ref()
                                 .map(|p| p.embedded_sub)
                                 .unwrap_or_default(),
-                            referer: chosen_prov.and_then(|p| p.referer),
+                            referer: chosen_prov.as_ref().and_then(|p| p.referer.clone()),
+                            extra_http_headers: chosen_prov
+                                .map(|p| p.extra_http_headers)
+                                .unwrap_or_default(),
                             audio_urls,
                             has_demuxed_audio,
                             gpu_backend: cfg.gpu_backend,
@@ -13727,6 +13788,7 @@ async fn play_queue_item(
             is_sprout: state.is_sprout_mode(),
             video_display_mode: cfg.video_display_mode,
             referer: None,
+            extra_http_headers: Vec::new(),
             audio_urls: Vec::new(),
             has_demuxed_audio: false,
             embedded_sub: Default::default(),

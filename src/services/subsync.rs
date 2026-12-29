@@ -4099,6 +4099,10 @@ fn smart_sub_referer(url: &str) -> Option<&'static str> {
         Some("https://www.animegg.org/")
     } else if lower.contains("animeheaven") {
         Some("https://animeheaven.me/")
+    } else if lower.contains("anizone") || lower.contains("vid-cdn.xyz") {
+        Some("https://anizone.to/")
+    } else if lower.contains("animeonsen") {
+        Some("https://www.animeonsen.xyz/")
     } else {
         None
     }

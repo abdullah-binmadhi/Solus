@@ -3275,7 +3275,7 @@ impl AppState {
         self.dub_available = None;
         self.playback_provider_cursor = 0;
         self.playback_provider_user_locked = false;
-        self.playback_focus_column = 0;
+        self.playback_focus_column = 1;
         self.playback_sub_focused = false;
         self.is_loading_subs = true;
         self.is_probing_more_sources = false;
@@ -4028,6 +4028,7 @@ mod tests {
                 provider_tag: None,
             }],
             referer: None,
+            extra_http_headers: Vec::new(),
             needs_hls_proxy: false,
             embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::None,
         }];

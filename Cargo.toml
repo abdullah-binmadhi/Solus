@@ -1,6 +1,6 @@
 [package]
 name = "solus"
-version = "3.1.0"
+version = "3.2.1"
 edition = "2021"
 description = "Solus — A high-definition terminal anime theatre, discovery crucible, and AniList companion powered by Ratatui and mpv"
 authors = ["Abdullah Binmadhi", "Logan"]

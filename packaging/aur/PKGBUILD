@@ -1,6 +1,6 @@
 # Maintainer: Abdullah Binmadhi <https://github.com/abdullah-binmadhi/Solus>
 pkgname=solus-bin
-pkgver=3.1.0
+pkgver=3.2.1
 pkgrel=1
 pkgdesc="Fast, ad-free terminal anime theatre & AniList/MyAnimeList companion powered by Ratatui and mpv"
 arch=('x86_64' 'aarch64')

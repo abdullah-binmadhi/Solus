@@ -1,5 +1,6 @@
 //! Playback options overlay.
-//! Allows selecting video stream quality and dynamic subtitle language.
+//! 2-column asymmetric Bento layout for selecting streaming provider,
+//! video quality, media player, and dynamic subtitle language.
 
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -19,7 +20,6 @@ pub struct PlaybackOptionsLayout {
     pub modal_rect:        Rect,
     pub header_rect:       Rect,
     pub header_bar_row:    u16,
-    pub player_chip_rect:  Rect,
     pub audio_chip_rect:   Rect,
     pub anime4k_chip_rect: Rect,
     pub network_chip_rect: Rect,
@@ -27,152 +27,469 @@ pub struct PlaybackOptionsLayout {
     pub corner_chip_rect:  Rect,
     pub autofs_chip_rect:  Rect,
     pub hud_chip_rect:     Rect,
+    pub delay_chip_rect:   Rect,
+    pub launch_btn_rect:   Rect,
     pub player_rect:       Rect,
     pub provider_rect:     Rect,
     pub quality_rect:      Rect,
     pub subtitle_rect:     Rect,
-    pub footer_rect:       Rect,
-    pub launch_btn_rect:   Rect,
-    pub back_btn_rect:     Rect,
 }
 
-/// Compute invariant modal geometry from the full terminal frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderPillId {
+    Audio,
+    Anime4K,
+    Network,
+    PiP,
+    Corner,
+    AutoFS,
+    Hud,
+    Delay,
+}
+
+struct HeaderPillSpec {
+    id:           HeaderPillId,
+    full_label:   String,
+    compact_label: String,
+    style:        Style,
+    priority:     u8,
+}
+
+struct BuiltHeaderRow2 {
+    line:              Line<'static>,
+    audio_chip_rect:   Rect,
+    anime4k_chip_rect: Rect,
+    network_chip_rect: Rect,
+    pip_chip_rect:     Rect,
+    corner_chip_rect:  Rect,
+    autofs_chip_rect:  Rect,
+    hud_chip_rect:     Rect,
+    delay_chip_rect:   Rect,
+    launch_btn_rect:   Rect,
+}
+
+fn build_header_row2(
+    header_rect: Rect,
+    state: &AppState,
+    theme: &crate::ui::theme::ThemePalette,
+) -> BuiltHeaderRow2 {
+    let row_y = header_rect.y.saturating_add(2);
+    let inner_x = header_rect.x.saturating_add(1);
+    let inner_w = header_rect.width.saturating_sub(2) as usize;
+    let mut out = BuiltHeaderRow2 {
+        line: Line::default(),
+        audio_chip_rect: Rect::default(),
+        anime4k_chip_rect: Rect::default(),
+        network_chip_rect: Rect::default(),
+        pip_chip_rect: Rect::default(),
+        corner_chip_rect: Rect::default(),
+        autofs_chip_rect: Rect::default(),
+        hud_chip_rect: Rect::default(),
+        delay_chip_rect: Rect::default(),
+        launch_btn_rect: Rect::default(),
+    };
+
+    if inner_w < 8 || header_rect.height < 4 {
+        return out;
+    }
+
+    let audio_text = if state.pending_dub { "[Dub]" } else { "[Sub]" };
+    let audio_style = if state.pending_dub {
+        Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)
+    } else if state.dub_available == Some(false) {
+        Style::default().fg(Color::Rgb(255, 160, 80)).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+    };
+
+    let (a4k_full, a4k_compact, a4k_style) = match state.anime4k_mode {
+        crate::config::Anime4KMode::Off => (
+            "[Anime4K: Off]".to_string(),
+            "[4K: Off]".to_string(),
+            Style::default().fg(theme.text_dim),
+        ),
+        crate::config::Anime4KMode::Balanced => (
+            "[Anime4K: Bal]".to_string(),
+            "[4K: Bal]".to_string(),
+            Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+        ),
+        crate::config::Anime4KMode::Ultra => (
+            "[Anime4K: Ultra]".to_string(),
+            "[4K: Ultra]".to_string(),
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+    };
+
+    let net_tag = format!("[{}]", state.network_mode.short_tag());
+    let net_fg = match state.network_mode {
+        crate::config::NetworkMode::Normal => theme.primary,
+        crate::config::NetworkMode::CongestedWifi => Color::Rgb(245, 185, 66),
+        crate::config::NetworkMode::UltraSaver => Color::Rgb(80, 220, 145),
+    };
+    let net_style = Style::default().fg(net_fg).add_modifier(Modifier::BOLD);
+
+    let pip_on = state.live_playback.pip_mode || state.auto_pip;
+    let pip_text = if pip_on { "[PiP:On]" } else { "[PiP:Off]" };
+    let pip_style = if pip_on {
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text_dim)
+    };
+
+    let autofs_full = if state.auto_fullscreen { "[AutoFS:On]" } else { "[AutoFS:Off]" };
+    let autofs_compact = if state.auto_fullscreen { "[FS:On]" } else { "[FS:Off]" };
+    let autofs_style = if state.auto_fullscreen {
+        Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text_dim)
+    };
+
+    let extreme_delay = state.subtitle_delay_ms.abs() > 15_000;
+    let (delay_full, delay_compact) = if state.subtitle_delay_ms == 0 {
+        ("[Delay: 0ms]".to_string(), "[0ms]".to_string())
+    } else {
+        (
+            format!("[Delay: {:+}ms]", state.subtitle_delay_ms),
+            format!("[{:+}ms]", state.subtitle_delay_ms),
+        )
+    };
+    let delay_style = if state.subtitle_delay_ms == 0 {
+        Style::default().fg(theme.text_dim)
+    } else if extreme_delay {
+        Style::default().fg(Color::Rgb(248, 189, 56)).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+    };
+
+    let mut pills = vec![
+        HeaderPillSpec {
+            id: HeaderPillId::Audio,
+            full_label: audio_text.to_string(),
+            compact_label: audio_text.to_string(),
+            style: audio_style,
+            priority: 0,
+        },
+        HeaderPillSpec {
+            id: HeaderPillId::Anime4K,
+            full_label: a4k_full,
+            compact_label: a4k_compact,
+            style: a4k_style,
+            priority: 1,
+        },
+        HeaderPillSpec {
+            id: HeaderPillId::Network,
+            full_label: net_tag.clone(),
+            compact_label: net_tag,
+            style: net_style,
+            priority: 1,
+        },
+        HeaderPillSpec {
+            id: HeaderPillId::PiP,
+            full_label: pip_text.to_string(),
+            compact_label: pip_text.to_string(),
+            style: pip_style,
+            priority: 2,
+        },
+    ];
+    if pip_on {
+        pills.push(HeaderPillSpec {
+            id: HeaderPillId::Corner,
+            full_label: "[Corner]".to_string(),
+            compact_label: "[Corner]".to_string(),
+            style: Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            priority: 2,
+        });
+    }
+    pills.extend([
+        HeaderPillSpec {
+            id: HeaderPillId::AutoFS,
+            full_label: autofs_full.to_string(),
+            compact_label: autofs_compact.to_string(),
+            style: autofs_style,
+            priority: 3,
+        },
+        HeaderPillSpec {
+            id: HeaderPillId::Hud,
+            full_label: "[HUD]".to_string(),
+            compact_label: "[HUD]".to_string(),
+            style: Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            priority: 3,
+        },
+        HeaderPillSpec {
+            id: HeaderPillId::Delay,
+            full_label: delay_full,
+            compact_label: delay_compact,
+            style: delay_style,
+            priority: if state.subtitle_delay_ms != 0 { 1 } else { 2 },
+        },
+    ]);
+
+    let (launch_full, launch_compact, launch_style) = match state.playback_options_purpose {
+        crate::state::PlaybackOptionsPurpose::LaunchNow => (
+            "[ ▶ Play ]",
+            "[▶ Play]",
+            Style::default()
+                .fg(Color::Rgb(80, 220, 145))
+                .add_modifier(Modifier::BOLD),
+        ),
+        crate::state::PlaybackOptionsPurpose::EnqueueSingle => (
+            "[ + Queue ]",
+            "[+ Queue]",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        crate::state::PlaybackOptionsPurpose::EditQueueItem { .. } => (
+            "[ ✓ Apply ]",
+            "[✓ Apply]",
+            Style::default()
+                .fg(Color::Rgb(80, 220, 145))
+                .add_modifier(Modifier::BOLD),
+        ),
+    };
+
+    // Reserve 1 leading space and 1 trailing space inside the header border.
+    let usable_w = inner_w.saturating_sub(2);
+    let launch_full_w = crate::ui::bidi::display_width(launch_full);
+    let launch_compact_w = crate::ui::bidi::display_width(launch_compact);
+
+    let total_width_for = |compact: bool, sep: usize| -> usize {
+        pills
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let s = if compact { &p.compact_label } else { &p.full_label };
+                (if i == 0 { 0 } else { sep }) + crate::ui::bidi::display_width(s)
+            })
+            .sum()
+    };
+
+    // Choose the roomiest layout mode where all pills + launch button fit cleanly.
+    let (use_compact, sep, launch_label, show_launch) =
+        if total_width_for(false, 2) + 2 + launch_full_w <= usable_w {
+            (false, 2usize, launch_full, true)
+        } else if total_width_for(false, 1) + 2 + launch_full_w <= usable_w {
+            (false, 1usize, launch_full, true)
+        } else if total_width_for(true, 2) + 2 + launch_full_w <= usable_w {
+            (true, 2usize, launch_full, true)
+        } else if total_width_for(true, 1) + 2 + launch_full_w <= usable_w {
+            (true, 1usize, launch_full, true)
+        } else if total_width_for(true, 1) + 1 + launch_compact_w <= usable_w {
+            (true, 1usize, launch_compact, true)
+        } else if usable_w >= launch_compact_w + 10 {
+            (true, 1usize, launch_compact, true)
+        } else {
+            (true, 1usize, "", false)
+        };
+
+    let launch_w = if show_launch {
+        crate::ui::bidi::display_width(launch_label)
+    } else {
+        0
+    };
+    let left_budget = if show_launch {
+        usable_w.saturating_sub(launch_w + 1)
+    } else {
+        usable_w
+    };
+
+    // Select complete pills by priority until `left_budget` is full, preserving visual order.
+    let mut order: Vec<usize> = (0..pills.len()).collect();
+    order.sort_by_key(|&idx| (pills[idx].priority, idx));
+    let mut keep = vec![false; pills.len()];
+    let mut used = 0usize;
+    let mut kept_count = 0usize;
+    for idx in order {
+        let label = if use_compact {
+            &pills[idx].compact_label
+        } else {
+            &pills[idx].full_label
+        };
+        let w = crate::ui::bidi::display_width(label);
+        let gap = if kept_count == 0 { 0 } else { sep };
+        if used + gap + w <= left_budget {
+            keep[idx] = true;
+            used += gap + w;
+            kept_count += 1;
+        }
+    }
+
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut cursor_x = inner_x.saturating_add(1);
+    let mut rendered_left_w = 0usize;
+    let mut first = true;
+
+    for (idx, pill) in pills.into_iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        if !first {
+            spans.push(Span::raw(" ".repeat(sep)));
+            cursor_x = cursor_x.saturating_add(sep as u16);
+            rendered_left_w += sep;
+        }
+        first = false;
+        let label = if use_compact {
+            pill.compact_label
+        } else {
+            pill.full_label
+        };
+        let w = crate::ui::bidi::display_width(&label);
+        let rect = Rect {
+            x: cursor_x,
+            y: row_y,
+            width: w as u16,
+            height: 1,
+        };
+        match pill.id {
+            HeaderPillId::Audio => out.audio_chip_rect = rect,
+            HeaderPillId::Anime4K => out.anime4k_chip_rect = rect,
+            HeaderPillId::Network => out.network_chip_rect = rect,
+            HeaderPillId::PiP => out.pip_chip_rect = rect,
+            HeaderPillId::Corner => out.corner_chip_rect = rect,
+            HeaderPillId::AutoFS => out.autofs_chip_rect = rect,
+            HeaderPillId::Hud => out.hud_chip_rect = rect,
+            HeaderPillId::Delay => out.delay_chip_rect = rect,
+        }
+        spans.push(Span::styled(label, pill.style));
+        cursor_x = cursor_x.saturating_add(w as u16);
+        rendered_left_w += w;
+    }
+
+    if show_launch && launch_w > 0 && rendered_left_w + 1 + launch_w <= usable_w {
+        let gap = usable_w.saturating_sub(rendered_left_w + launch_w);
+        spans.push(Span::raw(" ".repeat(gap)));
+        cursor_x = cursor_x.saturating_add(gap as u16);
+        out.launch_btn_rect = Rect {
+            x: cursor_x,
+            y: row_y,
+            width: launch_w as u16,
+            height: 1,
+        };
+        spans.push(Span::styled(launch_label.to_string(), launch_style));
+        spans.push(Span::raw(" "));
+    }
+
+    out.line = Line::from(spans);
+    out
+}
+
+/// Compute modal geometry from the full terminal frame using default modal settings.
 pub fn compute_layout(area: Rect) -> PlaybackOptionsLayout {
-    compute_layout_for(area, crate::config::ModalProportion::default(), false)
+    let default_state = AppState::new();
+    compute_layout_for_state(area, &default_state)
 }
 
 /// Compute modal geometry honoring `ModalProportion` & Sprout/Savage mode.
+/// For pixel-exact header pill hitboxes, prefer `compute_layout_for_state`.
 pub fn compute_layout_for(
     area: Rect,
     proportion: crate::config::ModalProportion,
     is_sprout: bool,
 ) -> PlaybackOptionsLayout {
+    let default_state = AppState::new();
+    compute_layout_inner(area, proportion, is_sprout, &default_state).0
+}
+
+/// Compute exact 2-column asymmetric Bento geometry & header pill hitboxes from `AppState`.
+pub fn compute_layout_for_state(area: Rect, state: &AppState) -> PlaybackOptionsLayout {
+    compute_layout_inner(area, state.modal_proportion, state.is_sprout_mode(), state).0
+}
+
+fn compute_layout_inner(
+    area: Rect,
+    proportion: crate::config::ModalProportion,
+    is_sprout: bool,
+    state: &AppState,
+) -> (PlaybackOptionsLayout, Line<'static>) {
     let modal_rect = crate::state::modal_rect_for(
         area,
         &crate::state::Screen::PlaybackOptions,
         proportion,
         is_sprout,
     );
+
+    // 4-row compact header + full-height Bento body (bottom keybind bar removed).
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5), // Header info + network telemetry bar
-            Constraint::Min(0),    // 4-column body (Player + Provider + Quality + Subtitles)
-            Constraint::Length(3), // Footer hints
+            Constraint::Length(4),
+            Constraint::Min(0),
         ])
         .split(modal_rect);
 
     let header_rect = chunks[0];
+    let body_rect = chunks[1];
+
+    // 2-column asymmetric Bento grid: 56% Left (Provider over Quality+Player) / 44% Right (Subtitles).
     let body_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(20),
-            Constraint::Percentage(24),
-            Constraint::Percentage(22),
-            Constraint::Percentage(34),
+            Constraint::Percentage(56),
+            Constraint::Percentage(44),
         ])
-        .split(chunks[1]);
-    let footer_rect = chunks[2];
+        .split(body_rect);
 
-    let header_bar_row = header_rect.y.saturating_add(2);
-    let inner_x = header_rect.x.saturating_add(1);
-    let inner_w = header_rect.width.saturating_sub(2);
-    let third = (inner_w / 3).max(1);
-    let player_chip_rect = Rect {
-        x: inner_x,
-        y: header_bar_row,
-        width: third.min(inner_w),
-        height: 1,
-    };
-    let audio_chip_rect = Rect {
-        x: inner_x.saturating_add(third),
-        y: header_bar_row,
-        width: third.min(inner_w.saturating_sub(third)),
-        height: 1,
-    };
-    let a4k_x = inner_x.saturating_add(third.saturating_mul(2));
-    let anime4k_chip_rect = Rect {
-        x: a4k_x,
-        y: header_bar_row,
-        width: inner_x.saturating_add(inner_w).saturating_sub(a4k_x),
-        height: 1,
-    };
-    let net_row = header_rect.y.saturating_add(3);
-    let network_chip_rect = Rect {
-        x: inner_x,
-        y: net_row,
-        width: 24.min(inner_w),
-        height: 1,
-    };
-    let pip_x = inner_x.saturating_add(25);
-    let pip_chip_rect = Rect {
-        x: pip_x,
-        y: net_row,
-        width: 10.min(inner_x.saturating_add(inner_w).saturating_sub(pip_x)),
-        height: 1,
-    };
-    let corner_x = pip_x.saturating_add(11);
-    let corner_chip_rect = Rect {
-        x: corner_x,
-        y: net_row,
-        width: 9.min(inner_x.saturating_add(inner_w).saturating_sub(corner_x)),
-        height: 1,
-    };
-    let autofs_x = corner_x.saturating_add(10);
-    let autofs_chip_rect = Rect {
-        x: autofs_x,
-        y: net_row,
-        width: 13.min(inner_x.saturating_add(inner_w).saturating_sub(autofs_x)),
-        height: 1,
-    };
-    let hud_x = autofs_x.saturating_add(14);
-    let hud_chip_rect = Rect {
-        x: hud_x,
-        y: net_row,
-        width: 8.min(inner_x.saturating_add(inner_w).saturating_sub(hud_x)),
-        height: 1,
+    let left_col = body_cols[0];
+    let subtitle_rect = body_cols[1];
+
+    let left_rows = if left_col.height >= 13 {
+        let prov_h = ((left_col.height as u32 * 58) / 100)
+            .max(7)
+            .min(left_col.height.saturating_sub(6) as u32) as u16;
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(prov_h), Constraint::Min(0)])
+            .split(left_col)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(left_col)
     };
 
-    let f_inner_h = footer_rect.height.min(3);
-    let launch_w = 18.min(footer_rect.width);
-    let back_w = 16.min(footer_rect.width);
-    let launch_btn_rect = Rect {
-        x: footer_rect.x,
-        y: footer_rect.y,
-        width: launch_w,
-        height: f_inner_h,
-    };
-    let back_btn_rect = Rect {
-        x: footer_rect.right().saturating_sub(back_w),
-        y: footer_rect.y,
-        width: back_w,
-        height: f_inner_h,
-    };
+    let provider_rect = left_rows[0];
+    let left_bottom = left_rows[1];
 
-    PlaybackOptionsLayout {
-        modal_rect,
-        header_rect,
-        header_bar_row,
-        player_chip_rect,
-        audio_chip_rect,
-        anime4k_chip_rect,
-        network_chip_rect,
-        pip_chip_rect,
-        corner_chip_rect,
-        autofs_chip_rect,
-        hud_chip_rect,
-        player_rect: body_cols[0],
-        provider_rect: body_cols[1],
-        quality_rect: body_cols[2],
-        subtitle_rect: body_cols[3],
-        footer_rect,
-        launch_btn_rect,
-        back_btn_rect,
-    }
+    let bottom_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(48),
+            Constraint::Percentage(52),
+        ])
+        .split(left_bottom);
+
+    let quality_rect = bottom_cols[0];
+    let player_rect = bottom_cols[1];
+
+    let theme = state.theme();
+    let row2 = build_header_row2(header_rect, state, &theme);
+
+    (
+        PlaybackOptionsLayout {
+            modal_rect,
+            header_rect,
+            header_bar_row: header_rect.y.saturating_add(2),
+            audio_chip_rect: row2.audio_chip_rect,
+            anime4k_chip_rect: row2.anime4k_chip_rect,
+            network_chip_rect: row2.network_chip_rect,
+            pip_chip_rect: row2.pip_chip_rect,
+            corner_chip_rect: row2.corner_chip_rect,
+            autofs_chip_rect: row2.autofs_chip_rect,
+            hud_chip_rect: row2.hud_chip_rect,
+            delay_chip_rect: row2.delay_chip_rect,
+            launch_btn_rect: row2.launch_btn_rect,
+            player_rect,
+            provider_rect,
+            quality_rect,
+            subtitle_rect,
+        },
+        row2.line,
+    )
 }
 
 fn clamp_label(text: &str, max_chars: usize) -> String {
-    crate::ui::bidi::truncate_to_width(text, max_chars)
+    crate::ui::bidi::truncate_words_width(text, max_chars)
 }
 
 fn render_progress_badge(
@@ -273,195 +590,142 @@ fn render_inline_progress_bar(
     ])
 }
 
+/// Format right-aligned provider badge cleanly (borderless colored `CLN · 1080p` / `EN · 1080p` / `MUX · 1080p`).
+fn format_provider_badge(provider: &crate::api::subtitles::ProviderOption) -> (String, Color) {
+    let (kind, fallback_res, color) = match provider.embedded_sub {
+        crate::api::subtitles::EmbeddedSubtitleKind::None => ("CLN", "✓", Color::Rgb(80, 220, 145)),
+        crate::api::subtitles::EmbeddedSubtitleKind::HardsubEn => ("EN", "SD", Color::Rgb(248, 189, 56)),
+        crate::api::subtitles::EmbeddedSubtitleKind::SoftMuxed => ("MUX", "✓", Color::Rgb(110, 210, 255)),
+    };
+    let res = provider.verified_res.as_deref().unwrap_or(fallback_res);
+    let badge = if res.ends_with('p') && res.len() <= 5 {
+        format!("{kind:>3} · {res:>5}")
+    } else {
+        format!("{kind:>3} · {res}")
+    };
+    (badge, color)
+}
+
 /// Render the playback options overlay on top of the detail screen.
 pub fn render_overlay(frame: &mut Frame, state: &AppState) {
-    let layout = compute_layout_for(frame.area(), state.modal_proportion, state.is_sprout_mode());
+    let (layout, row2_line) = compute_layout_inner(
+        frame.area(),
+        state.modal_proportion,
+        state.is_sprout_mode(),
+        state,
+    );
     frame.render_widget(Clear, layout.modal_rect);
     let theme = state.theme();
 
-    let audio_label = if state.pending_dub {
-        "Dub"
-    } else {
-        "Sub"
+    // ── Header (Row 1: Title + Right Badges, Row 2: Clickable Control Pills) ──
+    let header_inner_w = layout.header_rect.width.saturating_sub(2) as usize;
+    let header_icon = match state.playback_options_purpose {
+        crate::state::PlaybackOptionsPurpose::LaunchNow => "  ",
+        crate::state::PlaybackOptionsPurpose::EnqueueSingle => " ◈ ADD TO QUEUE: ",
+        crate::state::PlaybackOptionsPurpose::EditQueueItem { .. } => " ◈ EDIT QUEUE: ",
     };
-
-    let (header_icon, title_suffix) = match state.playback_options_purpose {
-        crate::state::PlaybackOptionsPurpose::LaunchNow => ("  ", String::new()),
-        crate::state::PlaybackOptionsPurpose::EnqueueSingle => (" ◈ ADD TO QUEUE: ", String::new()),
-        crate::state::PlaybackOptionsPurpose::EditQueueItem { .. } => (" ◈ EDIT QUEUE ENTRY: ", String::new()),
-    };
-
-    let title_budget = (layout.header_rect.width as usize).saturating_sub(36).max(10);
-    let title_line = state
-        .selected_anime
-        .as_ref()
-        .map(|a| {
-            let ep = state.selected_episode.unwrap_or(1);
-            let raw = format!("{} • Ep {}{}", a.short_title(), ep, title_suffix);
-            clamp_label(&raw, title_budget)
-        })
-        .unwrap_or_else(|| "Choose options before launch".to_string());
 
     let (dub_badge_text, dub_badge_style) = match state.dub_available {
-        Some(true) => (" [Sub + Dub] ", Style::default().fg(Color::Rgb(100, 255, 120)).add_modifier(Modifier::BOLD)),
-        Some(false) => (" [Sub only] ", Style::default().fg(Color::Rgb(255, 160, 80)).add_modifier(Modifier::BOLD)),
+        Some(true) => (
+            "[Sub + Dub]",
+            Style::default()
+                .fg(Color::Rgb(100, 255, 120))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(false) => (
+            "[Sub only]",
+            Style::default()
+                .fg(Color::Rgb(255, 160, 80))
+                .add_modifier(Modifier::BOLD),
+        ),
         None => ("", Style::default()),
     };
 
     let season_year = state.selected_anime.as_ref().and_then(|a| a.season_year);
     let era = crate::services::shaders::AnimeEra::from_year(season_year);
+    let era_short = match era {
+        crate::services::shaders::AnimeEra::RetroCel => "RETRO",
+        crate::services::shaders::AnimeEra::ModernDigital => "MODERN",
+    };
     let era_text = match season_year {
-        Some(y) => format!(" [{} • {}] ", era.short_badge(), y),
-        None => format!(" [{}] ", era.short_badge()),
+        Some(y) => format!("[{era_short} · {y}]"),
+        None => format!("[{era_short}]"),
     };
     let era_style = match era {
-        crate::services::shaders::AnimeEra::RetroCel => Style::default().fg(Color::Rgb(255, 190, 90)).add_modifier(Modifier::BOLD),
-        crate::services::shaders::AnimeEra::ModernDigital => Style::default().fg(Color::Rgb(90, 210, 255)).add_modifier(Modifier::BOLD),
+        crate::services::shaders::AnimeEra::RetroCel => Style::default()
+            .fg(Color::Rgb(255, 190, 90))
+            .add_modifier(Modifier::BOLD),
+        crate::services::shaders::AnimeEra::ModernDigital => Style::default()
+            .fg(Color::Rgb(90, 210, 255))
+            .add_modifier(Modifier::BOLD),
     };
 
-    let player_badge = if state.selected_player() == crate::config::Player::AutoBest {
-        let eff = if state.has_mpv {
-            "mpv"
-        } else if cfg!(windows) && state.has_mpvnet {
-            "mpv.net"
-        } else if cfg!(target_os = "linux") && state.has_celluloid {
-            "Celluloid"
+    let icon_w = crate::ui::bidi::display_width(header_icon);
+    let dub_w = crate::ui::bidi::display_width(dub_badge_text);
+    let era_w = crate::ui::bidi::display_width(&era_text);
+    let both_badges_w = if dub_w > 0 { dub_w + 2 + era_w } else { era_w };
+
+    // Decide which right-aligned badges fit while keeping at least 14 cols for the title.
+    let (show_dub, show_era, right_w) =
+        if header_inner_w >= icon_w + 14 + 2 + both_badges_w + 1 {
+            (dub_w > 0, true, both_badges_w)
+        } else if dub_w > 0 && header_inner_w >= icon_w + 14 + 2 + dub_w + 1 {
+            (true, false, dub_w)
+        } else if header_inner_w >= icon_w + 14 + 2 + era_w + 1 {
+            (false, true, era_w)
         } else {
-            "mpv"
+            (false, false, 0)
         };
-        format!(" Auto-Best ({eff}) ")
+
+    let title_budget = if right_w > 0 {
+        header_inner_w.saturating_sub(icon_w + right_w + 3).max(8)
     } else {
-        format!(" {} ", state.selected_player().label())
+        header_inner_w.saturating_sub(icon_w + 1).max(8)
     };
-    let header = Paragraph::new(vec![
-        Line::from(vec![
-            Span::styled(
-                header_icon,
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                title_line,
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(dub_badge_text, dub_badge_style),
-            Span::styled(era_text, era_style),
-        ]),
-        Line::from(vec![
-            Span::styled(" Player: ", Style::default().fg(theme.text_dim)),
-            Span::styled(
-                format!("[{}]", player_badge.trim()),
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled("([p] toggle)", Style::default().fg(theme.text_dim)),
-            Span::raw("   "),
-            Span::styled("Audio: ", Style::default().fg(theme.text_dim)),
-            Span::styled(
-                format!("[{}]", audio_label),
-                Style::default()
-                    .fg(if state.pending_dub { theme.secondary } else { Color::White })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                if state.dub_available == Some(false) {
-                    "([a] Sub only)"
-                } else {
-                    "([a] toggle)"
-                },
-                Style::default().fg(if state.dub_available == Some(false) { Color::Rgb(220, 120, 80) } else { theme.text_dim }),
-            ),
-            Span::raw("   "),
-            Span::styled("Anime4K: ", Style::default().fg(theme.text_dim)),
-            Span::styled(
-                format!("[{}]", state.anime4k_mode.as_str()),
-                Style::default()
-                    .fg(match state.anime4k_mode {
-                        crate::config::Anime4KMode::Off => theme.text_dim,
-                        crate::config::Anime4KMode::Balanced => theme.secondary,
-                        crate::config::Anime4KMode::Ultra => theme.primary,
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled("([u])", Style::default().fg(theme.text_dim)),
-            Span::raw("   "),
-            Span::styled("Delay: ", Style::default().fg(theme.text_dim)),
-            {
-                let extreme_delay = state.subtitle_delay_ms.abs() > 15_000;
-                let text = if state.subtitle_delay_ms == 0 {
-                    "[0ms]".to_string()
-                } else if extreme_delay {
-                    format!("[{:+}ms [0]]", state.subtitle_delay_ms)
-                } else {
-                    format!("[{:+}ms]", state.subtitle_delay_ms)
-                };
-                let fg = if state.subtitle_delay_ms == 0 {
-                    theme.text_dim
-                } else if extreme_delay {
-                    Color::Rgb(248, 189, 56)
-                } else {
-                    theme.accent
-                };
-                Span::styled(text, Style::default().fg(fg).add_modifier(Modifier::BOLD))
-            },
-        ]),
-        {
-            let net_fg = match state.network_mode {
-                crate::config::NetworkMode::Normal => theme.primary,
-                crate::config::NetworkMode::CongestedWifi => Color::Rgb(245, 185, 66),
-                crate::config::NetworkMode::UltraSaver => Color::Rgb(80, 220, 145),
-            };
-            let cap_desc = match state.network_mode {
-                crate::config::NetworkMode::Normal => "Uncapped · 45s buf · Auto-ABR",
-                crate::config::NetworkMode::CongestedWifi => "<=720p30 · 120s Disk · Compact Thumbs",
-                crate::config::NetworkMode::UltraSaver => "<=480p30 · 180s Disk · Low Bandwidth",
-            };
-            let pip_on = state.live_playback.pip_mode || state.auto_pip;
-            let pip_pill = if pip_on { "[PiP:ON]" } else { "[PiP:OFF]" };
-            let autofs_pill = if state.auto_fullscreen { "[AutoFS:ON]" } else { "[AutoFS:OFF]" };
-            let mut row3 = vec![
-                Span::styled(" Network: ", Style::default().fg(theme.text_dim)),
-                Span::styled(
-                    format!("[{}]", state.network_mode.short_tag()),
-                    Style::default().fg(net_fg).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" [n] ", Style::default().fg(theme.text_dim)),
-                Span::styled(
-                    format!(" {pip_pill} "),
-                    Style::default()
-                        .fg(if pip_on { theme.primary } else { theme.text_dim })
-                        .add_modifier(if pip_on { Modifier::BOLD } else { Modifier::empty() }),
-                ),
-                Span::styled(
-                    " [Corner] ",
-                    Style::default().fg(if pip_on { theme.accent } else { theme.text_dim }),
-                ),
-                Span::styled(
-                    format!(" {autofs_pill} "),
-                    Style::default()
-                        .fg(if state.auto_fullscreen { theme.secondary } else { theme.text_dim })
-                        .add_modifier(if state.auto_fullscreen { Modifier::BOLD } else { Modifier::empty() }),
-                ),
-                Span::styled(" [i HUD] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            ];
-            if state.live_playback.started_at.is_some() {
-                row3.push(Span::styled(" · ", Style::default().fg(theme.divider)));
-                row3.push(Span::styled(
-                    state.live_playback.compact_status_text(),
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                row3.push(Span::styled(" · ", Style::default().fg(theme.divider)));
-                row3.push(Span::styled(cap_desc, Style::default().fg(theme.text_dim)));
+
+    let raw_title = state
+        .selected_anime
+        .as_ref()
+        .map(|a| {
+            let ep = state.selected_episode.unwrap_or(1);
+            format!("{} · Ep {}", a.short_title(), ep)
+        })
+        .unwrap_or_else(|| "Choose options before launch".to_string());
+    let title_line = clamp_label(&raw_title, title_budget);
+    let rendered_title_w = crate::ui::bidi::display_width(&title_line);
+
+    let mut row1_spans = vec![
+        Span::styled(
+            header_icon,
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            title_line,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if right_w > 0 {
+        let gap = header_inner_w
+            .saturating_sub(icon_w + rendered_title_w + right_w + 1)
+            .max(1);
+        row1_spans.push(Span::raw(" ".repeat(gap)));
+        if show_dub {
+            row1_spans.push(Span::styled(dub_badge_text, dub_badge_style));
+            if show_era {
+                row1_spans.push(Span::raw("  "));
             }
-            Line::from(row3)
-        },
-    ])
-    .block(
+        }
+        if show_era {
+            row1_spans.push(Span::styled(era_text, era_style));
+        }
+        row1_spans.push(Span::raw(" "));
+    }
+
+    let header = Paragraph::new(vec![Line::from(row1_spans), row2_line]).block(
         Block::default()
             .title(Span::styled(
                 "  Playback Configuration ",
@@ -475,95 +739,27 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     );
     frame.render_widget(header, layout.header_rect);
 
-    // ── Col 0: Media Player Selection ────────────────────────────────────
-    let pl_focused = state.playback_focus_column == 0;
-    let pl_border_style = if pl_focused {
-        Style::default().fg(theme.border_focus)
-    } else {
-        Style::default().fg(theme.border_idle)
-    };
+    let spinner_idx = state
+        .stream_load_started_at
+        .map(|t| (t.elapsed().as_millis() / 120) as usize)
+        .unwrap_or(0);
 
-    let pl_block = Block::default()
-        .title(Span::styled(
-            if pl_focused { " 󰐊 Player (Active) " } else { " 󰐊 Player " },
-            Style::default()
-                .fg(if pl_focused { theme.border_focus } else { theme.text_dim })
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(pl_border_style);
-
-    let pl_inner = pl_block.inner(layout.player_rect);
-    frame.render_widget(pl_block, layout.player_rect);
-
-    let pl_budget = (pl_inner.width as usize).saturating_sub(7).max(4);
-    let pl_items: Vec<ListItem> = state
-        .playback_players
-        .iter()
-        .enumerate()
-        .map(|(i, player)| {
-            let is_selected = i == state.playback_player_cursor;
-            let radio = if is_selected { " [●] " } else { " [○] " };
-            let (name, is_avail) = match player {
-                crate::config::Player::AutoBest => ("Auto-Best (libmpv)", state.has_any_player()),
-                crate::config::Player::Mpv => ("mpv (100%)", state.has_mpv),
-                crate::config::Player::MpvNet => {
-                    if cfg!(windows) {
-                        ("mpv.net (Win 99%)", state.has_mpvnet)
-                    } else {
-                        ("mpv.net (Win)", false)
-                    }
-                }
-                crate::config::Player::Celluloid => {
-                    if cfg!(target_os = "linux") {
-                        ("Celluloid (GTK 95%)", state.has_celluloid)
-                    } else {
-                        ("Celluloid (Linux)", false)
-                    }
-                }
-            };
-
-            let style = if !is_avail {
-                Style::default().fg(Color::Rgb(110, 110, 125))
-            } else if is_selected {
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Rgb(170, 170, 185))
-            };
-
-            let radio_style = if is_selected {
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text_dim)
-            };
-
-            ListItem::new(Line::from(vec![
-                Span::styled(radio, radio_style),
-                Span::styled(clamp_label(name, pl_budget), style),
-            ]))
-        })
-        .collect();
-
-    let mut pl_state = ListState::default().with_selected(Some(state.playback_player_cursor));
-    frame.render_stateful_widget(List::new(pl_items), pl_inner, &mut pl_state);
-
-    // ── Col 1: Streaming Provider Selection ──────────────────────────────
+    // ── Left Top (Col 1): Streaming Provider Selection ───────────────────
     let p_focused = state.playback_focus_column == 1;
     let p_border_style = if p_focused {
         Style::default().fg(theme.border_focus)
     } else {
         Style::default().fg(theme.border_idle)
     };
-    let spinner_idx = state
-        .stream_load_started_at
-        .map(|t| (t.elapsed().as_millis() / 120) as usize)
-        .unwrap_or(0);
 
     let p_pct = state.provider_load_pct.min(100);
     let p_empty_done = p_pct >= 100 && state.playback_providers.is_empty();
-    let p_title = if layout.provider_rect.width >= 30 {
-        if p_focused { " 󰢹 Provider (Active) " } else { " 󰢹 Provider " }
+    let p_title = if layout.provider_rect.width >= 32 {
+        if p_focused {
+            " 󰢹 Provider (Active) "
+        } else {
+            " 󰢹 Provider "
+        }
     } else if layout.provider_rect.width >= 22 {
         " 󰢹 Provider "
     } else {
@@ -574,7 +770,11 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         .title_top(Line::from(Span::styled(
             p_title,
             Style::default()
-                .fg(if p_focused { theme.border_focus } else { theme.text_dim })
+                .fg(if p_focused {
+                    theme.border_focus
+                } else {
+                    theme.text_dim
+                })
                 .add_modifier(Modifier::BOLD),
         )))
         .title_top(p_badge)
@@ -595,25 +795,49 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         (p_inner, None)
     };
 
-    let p_budget = (p_list_area.width as usize).saturating_sub(7).max(4);
-    let p_items: Vec<ListItem> = if (state.is_loading_subs || p_pct < 100) && state.playback_providers.is_empty() {
+    let p_inner_w = p_list_area.width as usize;
+    let p_budget = p_inner_w.saturating_sub(4).max(4);
+    let p_items: Vec<ListItem> = if (state.is_loading_subs || p_pct < 100)
+        && state.playback_providers.is_empty()
+    {
         let probe_msg = if state.provider_retrying_dual_stack {
             "Retrying dual-stack…"
         } else {
             "Probing sources…"
         };
         vec![ListItem::new(Line::from(vec![
-            Span::styled(" ⟳ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(clamp_label(probe_msg, p_budget), Style::default().fg(theme.text_dim)),
+            Span::styled(
+                " ⟳ ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                clamp_label(probe_msg, p_budget),
+                Style::default().fg(theme.text_dim),
+            ),
         ]))]
     } else if state.playback_providers.is_empty() {
         vec![
             ListItem::new(Line::from(vec![
-                Span::styled(" ✗ ", Style::default().fg(Color::Rgb(255, 110, 110)).add_modifier(Modifier::BOLD)),
-                Span::styled(clamp_label("No source for Ep", p_budget), Style::default().fg(Color::Rgb(255, 130, 130))),
+                Span::styled(
+                    " ✗ ",
+                    Style::default()
+                        .fg(Color::Rgb(255, 110, 110))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    clamp_label("No source for Ep", p_budget),
+                    Style::default().fg(Color::Rgb(255, 130, 130)),
+                ),
             ])),
             ListItem::new(Line::from(vec![
-                Span::styled(" ↻ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " ↻ ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     clamp_label(
                         if p_budget >= 18 {
@@ -634,74 +858,83 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
             .enumerate()
             .map(|(i, provider)| {
                 let is_selected = i == state.playback_provider_cursor;
-                let radio = if is_selected { " [●] " } else { " [○] " };
+                let radio = if is_selected { " ● " } else { " ○ " };
                 let is_unsupported_dub = state.pending_dub && !provider.supports_dub;
-                let style = if is_unsupported_dub {
-                    Style::default().fg(Color::Rgb(90, 90, 105))
-                } else if is_selected {
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::Rgb(160, 160, 175))
-                };
                 let radio_style = if is_selected {
-                    Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text_dim)
                 };
-                if is_unsupported_dub {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(radio, radio_style),
-                        Span::styled(clamp_label(&format!("{} (No Dub)", provider.name), p_budget), style),
-                    ]))
+
+                let (badge_str, badge_style, name_style) = if is_unsupported_dub {
+                    (
+                        "No Dub".to_string(),
+                        Style::default().fg(Color::Rgb(110, 110, 125)),
+                        Style::default().fg(Color::Rgb(100, 100, 115)),
+                    )
                 } else {
-                    let (tag_str, tag_color) = match provider.embedded_sub {
-                        crate::api::subtitles::EmbeddedSubtitleKind::None => {
-                            let r = provider.verified_res.as_deref().unwrap_or("✓");
-                            (format!("[CLN {r}]"), Color::Rgb(80, 220, 145))
-                        }
-                        crate::api::subtitles::EmbeddedSubtitleKind::HardsubEn => {
-                            let r = provider.verified_res.as_deref().unwrap_or("SD");
-                            (format!("[EN {r}]"), Color::Rgb(248, 189, 56))
-                        }
-                        crate::api::subtitles::EmbeddedSubtitleKind::SoftMuxed => {
-                            let r = provider.verified_res.as_deref().unwrap_or("✓");
-                            (format!("[MUX {r}]"), Color::Rgb(110, 210, 255))
-                        }
-                    };
-                    let tag_len = tag_str.chars().count();
-                    let name_budget = p_budget.saturating_sub(tag_len + 1).max(3);
-                    let tag_style = Style::default().fg(tag_color).add_modifier(Modifier::BOLD);
-                    let name_style = if !is_selected && provider.embedded_sub.has_baked_english() {
+                    let (tag, color) = format_provider_badge(provider);
+                    let n_style = if is_selected {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else if provider.embedded_sub.has_baked_english() {
                         Style::default().fg(Color::Rgb(245, 190, 95))
                     } else {
-                        style
+                        Style::default().fg(Color::Rgb(185, 185, 200))
                     };
-                    ListItem::new(Line::from(vec![
-                        Span::styled(radio, radio_style),
-                        Span::styled(tag_str, tag_style),
-                        Span::raw(" "),
-                        Span::styled(clamp_label(&provider.name, name_budget), name_style),
-                    ]))
-                }
+                    (
+                        tag,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        n_style,
+                    )
+                };
+
+                let badge_w = crate::ui::bidi::display_width(&badge_str);
+                let min_gap = 2usize;
+                let name_budget = p_inner_w.saturating_sub(3 + badge_w + 1 + min_gap).max(4);
+                let rendered_name = clamp_label(&provider.name, name_budget);
+                let name_w = crate::ui::bidi::display_width(&rendered_name);
+                let pad = p_inner_w.saturating_sub(3 + name_w + badge_w + 1).max(1);
+
+                ListItem::new(Line::from(vec![
+                    Span::styled(radio, radio_style),
+                    Span::styled(rendered_name, name_style),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(badge_str, badge_style),
+                    Span::raw(" "),
+                ]))
             })
             .collect()
     };
 
     let mut p_state = ListState::default().with_selected(Some(
-        state.playback_provider_cursor.min(p_items.len().saturating_sub(1)),
+        state
+            .playback_provider_cursor
+            .min(p_items.len().saturating_sub(1)),
     ));
     frame.render_stateful_widget(List::new(p_items), p_list_area, &mut p_state);
     if let Some(bar_rect) = p_bar_area {
         let p_detail = if state.provider_retrying_dual_stack {
-            format!("retry {}/{}", state.provider_load_done, state.provider_load_total.max(1))
+            format!(
+                "retry {}/{}",
+                state.provider_load_done,
+                state.provider_load_total.max(1)
+            )
         } else {
-            format!("{}/{}", state.provider_load_done, state.provider_load_total.max(1))
+            format!(
+                "{}/{}",
+                state.provider_load_done,
+                state.provider_load_total.max(1)
+            )
         };
         let bar_line = render_inline_progress_bar(p_pct, &p_detail, bar_rect.width, &theme);
         frame.render_widget(Paragraph::new(bar_line), bar_rect);
     }
 
-    // ── Col 2: Quality Selection ──────────────────────────────────────────
+    // ── Left Bottom-Left (Col 2): Quality Selection ──────────────────────
     let q_focused = state.playback_focus_column == 2;
     let q_border_style = if q_focused {
         Style::default().fg(theme.border_focus)
@@ -714,7 +947,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         .max_height_cap()
         .map(|h| format!(" (<={h}p)"))
         .unwrap_or_default();
-    let q_title = if q_focused {
+    let q_title = if q_focused && layout.quality_rect.width >= 24 {
         format!(" 󰗃 Quality{q_cap_tag} (Active) ")
     } else {
         format!(" 󰗃 Quality{q_cap_tag} ")
@@ -724,7 +957,11 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         .title(Span::styled(
             q_title,
             Style::default()
-                .fg(if q_focused { theme.border_focus } else { theme.text_dim })
+                .fg(if q_focused {
+                    theme.border_focus
+                } else {
+                    theme.text_dim
+                })
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -734,17 +971,25 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let q_inner = q_block.inner(layout.quality_rect);
     frame.render_widget(q_block, layout.quality_rect);
 
-    let q_budget = (q_inner.width as usize).saturating_sub(7).max(4);
-    let (q_items, q_sel): (Vec<ListItem>, usize) = if state.is_loading_subs && state.playback_qualities.is_empty() {
+    let q_budget = (q_inner.width as usize).saturating_sub(4).max(4);
+    let (q_items, q_sel): (Vec<ListItem>, usize) = if state.is_loading_subs
+        && state.playback_qualities.is_empty()
+    {
         (
             vec![
                 ListItem::new(Line::from(vec![
-                    Span::styled(" [·] ", Style::default().fg(theme.primary)),
-                    Span::styled(clamp_label("Detecting resolutions...", q_budget), Style::default().fg(theme.text_dim)),
+                    Span::styled(" · ", Style::default().fg(theme.primary)),
+                    Span::styled(
+                        clamp_label("Detecting resolutions…", q_budget),
+                        Style::default().fg(theme.text_dim),
+                    ),
                 ])),
                 ListItem::new(Line::from(vec![
-                    Span::styled("     ", Style::default()),
-                    Span::styled(clamp_label("Verifying codecs...", q_budget), Style::default().fg(theme.text_dim)),
+                    Span::raw("   "),
+                    Span::styled(
+                        clamp_label("Verifying codecs…", q_budget),
+                        Style::default().fg(theme.text_dim),
+                    ),
                 ])),
             ],
             0,
@@ -752,45 +997,172 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     } else if state.playback_qualities.is_empty() {
         (
             vec![ListItem::new(Line::from(vec![
-                Span::styled(" [●] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-                Span::styled(clamp_label("Default Stream", q_budget), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " ● ",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    clamp_label("Default Stream", q_budget),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]))],
             0,
         )
     } else {
+        let has_wide_res = state
+            .playback_qualities
+            .iter()
+            .any(|q| q.label.starts_with("1080p") || q.label.starts_with("2160p"));
         let items: Vec<ListItem> = state
             .playback_qualities
             .iter()
             .enumerate()
             .map(|(i, quality)| {
                 let is_selected = i == state.playback_quality_cursor;
-                let radio = if is_selected { " [●] " } else { " [○] " };
+                let radio = if is_selected { " ● " } else { " ○ " };
                 let style = if is_selected {
                     Style::default()
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::Rgb(160, 160, 175))
+                    Style::default().fg(Color::Rgb(175, 175, 190))
                 };
                 let radio_style = if is_selected {
-                    Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text_dim)
                 };
+                let raw = quality.display_with_bitrate();
+                let aligned = if has_wide_res
+                    && (raw.starts_with("720p")
+                        || raw.starts_with("480p")
+                        || raw.starts_with("360p"))
+                    && q_budget >= crate::ui::bidi::display_width(&raw) + 1
+                {
+                    format!(" {raw}")
+                } else {
+                    clamp_label(&raw, q_budget)
+                };
                 ListItem::new(Line::from(vec![
                     Span::styled(radio, radio_style),
-                    Span::styled(clamp_label(&quality.display_with_bitrate(), q_budget), style),
+                    Span::styled(aligned, style),
                 ]))
             })
             .collect();
-        let sel = state.playback_quality_cursor.min(items.len().saturating_sub(1));
+        let sel = state
+            .playback_quality_cursor
+            .min(items.len().saturating_sub(1));
         (items, sel)
     };
 
     let mut q_state = ListState::default().with_selected(Some(q_sel));
     frame.render_stateful_widget(List::new(q_items), q_inner, &mut q_state);
 
-    // ── Col 3: Subtitle Language Selection ───────────────────────────────
+    // ── Left Bottom-Right (Col 0): Media Player Selection ────────────────
+    let pl_focused = state.playback_focus_column == 0;
+    let pl_border_style = if pl_focused {
+        Style::default().fg(theme.border_focus)
+    } else {
+        Style::default().fg(theme.border_idle)
+    };
+
+    let pl_title = if pl_focused && layout.player_rect.width >= 24 {
+        " 󰐊 Player (Active) "
+    } else {
+        " 󰐊 Player "
+    };
+    let pl_block = Block::default()
+        .title(Span::styled(
+            pl_title,
+            Style::default()
+                .fg(if pl_focused {
+                    theme.border_focus
+                } else {
+                    theme.text_dim
+                })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pl_border_style);
+
+    let pl_inner = pl_block.inner(layout.player_rect);
+    frame.render_widget(pl_block, layout.player_rect);
+
+    let eff_auto_player = if state.has_mpv {
+        "mpv"
+    } else if cfg!(windows) && state.has_mpvnet {
+        "mpv.net"
+    } else if cfg!(target_os = "linux") && state.has_celluloid {
+        "Celluloid"
+    } else {
+        "mpv"
+    };
+    let pl_budget = (pl_inner.width as usize).saturating_sub(4).max(4);
+    let pl_items: Vec<ListItem> = state
+        .playback_players
+        .iter()
+        .enumerate()
+        .map(|(i, player)| {
+            let is_selected = i == state.playback_player_cursor;
+            let radio = if is_selected { " ● " } else { " ○ " };
+            let (name, is_avail) = match player {
+                crate::config::Player::AutoBest => (
+                    format!("Auto-Best ({eff_auto_player})"),
+                    state.has_any_player(),
+                ),
+                crate::config::Player::Mpv => ("mpv".to_string(), state.has_mpv),
+                crate::config::Player::MpvNet => {
+                    if cfg!(windows) {
+                        ("mpv.net".to_string(), state.has_mpvnet)
+                    } else {
+                        ("mpv.net (Win)".to_string(), false)
+                    }
+                }
+                crate::config::Player::Celluloid => {
+                    if cfg!(target_os = "linux") {
+                        ("Celluloid (GTK)".to_string(), state.has_celluloid)
+                    } else {
+                        ("Celluloid (Linux)".to_string(), false)
+                    }
+                }
+            };
+
+            let style = if !is_avail {
+                Style::default().fg(Color::Rgb(110, 110, 125))
+            } else if is_selected {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Rgb(175, 175, 190))
+            };
+
+            let radio_style = if is_selected {
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text_dim)
+            };
+
+            ListItem::new(Line::from(vec![
+                Span::styled(radio, radio_style),
+                Span::styled(clamp_label(&name, pl_budget), style),
+            ]))
+        })
+        .collect();
+
+    let mut pl_state = ListState::default().with_selected(Some(state.playback_player_cursor));
+    frame.render_stateful_widget(List::new(pl_items), pl_inner, &mut pl_state);
+
+    // ── Right Full-Height (Col 3): Subtitle Language Selection ───────────
     let sub_focused = state.playback_focus_column == 3;
     let sub_border_style = if sub_focused {
         Style::default().fg(theme.border_focus)
@@ -815,14 +1187,18 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let sub_count_suffix = if !active_prov_hardsub
         && sub_pct >= 100
         && lang_count > 0
-        && layout.subtitle_rect.width >= 38
+        && layout.subtitle_rect.width >= 40
     {
         Some(lang_count)
     } else {
         None
     };
     let sub_title = if layout.subtitle_rect.width >= 36 {
-        if sub_focused { " 󰨖 Subtitles (Active) " } else { " 󰨖 Available Subtitles " }
+        if sub_focused {
+            " 󰨖 Subtitles (Active) "
+        } else {
+            " 󰨖 Available Subtitles "
+        }
     } else if layout.subtitle_rect.width >= 24 {
         " 󰨖 Subtitles "
     } else {
@@ -833,7 +1209,11 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         .title_top(Line::from(Span::styled(
             sub_title,
             Style::default()
-                .fg(if sub_focused { theme.border_focus } else { theme.text_dim })
+                .fg(if sub_focused {
+                    theme.border_focus
+                } else {
+                    theme.text_dim
+                })
                 .add_modifier(Modifier::BOLD),
         )))
         .title_top(sub_badge)
@@ -844,24 +1224,32 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     let sub_inner = sub_block.inner(layout.subtitle_rect);
     frame.render_widget(sub_block, layout.subtitle_rect);
 
-    let (sub_list_area, sub_bar_area) = if !active_prov_hardsub && sub_pct < 100 && sub_inner.height >= 2 {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(sub_inner);
-        (split[0], Some(split[1]))
-    } else {
-        (sub_inner, None)
-    };
+    let (sub_list_area, sub_bar_area) =
+        if !active_prov_hardsub && sub_pct < 100 && sub_inner.height >= 2 {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(sub_inner);
+            (split[0], Some(split[1]))
+        } else {
+            (sub_inner, None)
+        };
 
-    let sub_budget = (sub_list_area.width as usize).saturating_sub(7).max(4);
+    let sub_budget = (sub_list_area.width as usize).saturating_sub(4).max(4);
     let (sub_items, sub_sel): (Vec<ListItem>, usize) = if active_prov_hardsub {
         (
             vec![ListItem::new(Line::from(vec![
-                Span::styled(" [●] ", Style::default().fg(Color::Rgb(248, 189, 56)).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " ● ",
+                    Style::default()
+                        .fg(Color::Rgb(248, 189, 56))
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     clamp_label("Embedded EN (Hardsub only)", sub_budget),
-                    Style::default().fg(Color::Rgb(248, 189, 56)).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Rgb(248, 189, 56))
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]))],
             0,
@@ -870,12 +1258,18 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         (
             vec![
                 ListItem::new(Line::from(vec![
-                    Span::styled(" [·] ", Style::default().fg(theme.primary)),
-                    Span::styled(clamp_label("No subtitles", sub_budget), Style::default().fg(theme.text_dim)),
+                    Span::styled(" · ", Style::default().fg(theme.primary)),
+                    Span::styled(
+                        clamp_label("No subtitles", sub_budget),
+                        Style::default().fg(theme.text_dim),
+                    ),
                 ])),
                 ListItem::new(Line::from(vec![
-                    Span::styled("     ", Style::default()),
-                    Span::styled(clamp_label("Detecting subtitle tracks...", sub_budget), Style::default().fg(theme.text_dim)),
+                    Span::raw("   "),
+                    Span::styled(
+                        clamp_label("Detecting subtitle tracks…", sub_budget),
+                        Style::default().fg(theme.text_dim),
+                    ),
                 ])),
             ],
             0,
@@ -887,16 +1281,18 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
             .enumerate()
             .map(|(i, sub)| {
                 let is_selected = i == state.playback_sub_cursor;
-                let radio = if is_selected { " [●] " } else { " [○] " };
+                let radio = if is_selected { " ● " } else { " ○ " };
                 let style = if is_selected {
                     Style::default()
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::Rgb(170, 170, 185))
+                    Style::default().fg(Color::Rgb(175, 175, 190))
                 };
                 let radio_style = if is_selected {
-                    Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text_dim)
                 };
@@ -929,85 +1325,6 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         frame.render_widget(Paragraph::new(bar_line), bar_rect);
     }
 
-    // ── Footer: Width-Budgeted Pure Ink Keymap Bar (zero mid-token slicing!) ──
-    let enter_label = match state.playback_options_purpose {
-        crate::state::PlaybackOptionsPurpose::LaunchNow => "Launch",
-        crate::state::PlaybackOptionsPurpose::EnqueueSingle => "Save Queue",
-        crate::state::PlaybackOptionsPurpose::EditQueueItem { .. } => "Apply",
-    };
-    let mut chips: Vec<(&str, &str, Color, u8)> = vec![
-        ("[Enter]", enter_label, Color::White, 0),
-    ];
-    if state.playback_options_purpose == crate::state::PlaybackOptionsPurpose::LaunchNow {
-        chips.push(("[e]", "Enqueue", theme.accent, 2));
-    }
-    let retry_prio: u8 = if state.playback_providers.is_empty() && !state.is_loading_subs {
-        0
-    } else {
-        3
-    };
-    chips.extend([
-        ("[Tab/h/l]", "Col", theme.primary, 1),
-        ("[j/k]", "Pick", theme.primary, 1),
-        ("[r]", "Retry", theme.accent, retry_prio),
-        ("[p]", "Player", theme.primary, 2),
-        ("[a]", "Audio", theme.primary, 1),
-        ("[n/N]", "Net", theme.primary, 3),
-        ("[w/W]", "PiP", theme.accent, 4),
-        ("[f]", "FS", theme.secondary, 4),
-        ("[i/I]", "HUD", theme.primary, 5),
-        ("[/]", "Delay", theme.primary, 5),
-        ("[c]", "Upload Sub", theme.accent, 2),
-        ("[Esc/q]", "Back", theme.text_dim, 0),
-    ]);
-
-    let footer_inner_w = layout.footer_rect.width.saturating_sub(4) as usize;
-    let chip_w = |(k, l, _, _): &(&str, &str, Color, u8)| -> usize {
-        crate::ui::bidi::display_width(k) + 1 + crate::ui::bidi::display_width(l)
-    };
-    // Select complete chips by priority until width budget is full, then emit in original visual order
-    let mut order: Vec<usize> = (0..chips.len()).collect();
-    order.sort_by_key(|&idx| (chips[idx].3, idx));
-    let mut keep = vec![false; chips.len()];
-    let mut used = 0usize;
-    let mut kept_count = 0usize;
-    for idx in order {
-        let sep = if kept_count == 0 { 0 } else { 2 };
-        let w = chip_w(&chips[idx]);
-        if used + sep + w <= footer_inner_w {
-            keep[idx] = true;
-            used += sep + w;
-            kept_count += 1;
-        }
-    }
-
-    let mut footer_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
-    let mut first = true;
-    for (idx, (key, lbl, color, _)) in chips.into_iter().enumerate() {
-        if !keep[idx] {
-            continue;
-        }
-        if !first {
-            footer_spans.push(Span::raw("  "));
-        }
-        first = false;
-        footer_spans.push(Span::styled(
-            key.to_string(),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
-        footer_spans.push(Span::styled(
-            format!(" {lbl}"),
-            Style::default().fg(theme.text_dim),
-        ));
-    }
-    let footer = Paragraph::new(Line::from(footer_spans)).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.border_focus)),
-    );
-    frame.render_widget(footer, layout.footer_rect);
-
     if state.custom_sub_import.open
         && state.custom_sub_import.target == crate::state::CustomSubImportTarget::PlayOptions
     {
@@ -1015,40 +1332,40 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     }
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 
+    fn make_provider(
+        id: &str,
+        name: &str,
+        res: &str,
+        embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind,
+    ) -> crate::api::subtitles::ProviderOption {
+        crate::api::subtitles::ProviderOption {
+            id: id.into(),
+            name: name.into(),
+            server_label: id.into(),
+            supports_sub: true,
+            supports_dub: true,
+            is_verified: true,
+            verified_res: Some(res.into()),
+            master_url: Some("https://example.com/master.m3u8".into()),
+            qualities: vec![],
+            subtitles: vec![],
+            referer: None,
+            extra_http_headers: Vec::new(),
+            needs_hls_proxy: false,
+            embedded_sub,
+        }
+    }
+
     #[test]
     fn test_play_options_modal_geometry_identical_between_loading_and_loaded() {
-        for &(w, h) in &[(84u16, 28u16), (90, 28), (120, 36)] {
+        for &(w, h) in &[(84u16, 26u16), (90, 28), (120, 36)] {
             let area = Rect::new(0, 0, w, h);
-            let layout_loading = compute_layout(area);
-            let layout_loaded = compute_layout(area);
-            assert_eq!(layout_loading, layout_loaded);
 
-            // Ensure loading state renders without overlapping or shifting box geometry.
             let mut loading_state = AppState::new();
             loading_state.selected_episode = Some(13);
             loading_state.open_playback_options(
@@ -1067,46 +1384,55 @@ mod tests {
                 crate::config::Player::Mpv,
             );
             loaded_state.is_loading_subs = false;
-            loaded_state.playback_providers = vec![crate::api::subtitles::ProviderOption {
-                id: "hd1".into(),
-                name: "HD-1 Very Long Stream Provider Label Name".into(),
-                server_label: "HD-1".into(),
-                supports_sub: true,
-                supports_dub: true,
-                is_verified: true,
-                verified_res: Some("1080p".into()),
-                master_url: None,
-                qualities: vec![],
-                subtitles: vec![],
-                referer: None,
-                needs_hls_proxy: false,
-                embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::None,
-            }];
+            loaded_state.playback_providers = vec![make_provider(
+                "hd1",
+                "MegaPlay Direct",
+                "1080p",
+                crate::api::subtitles::EmbeddedSubtitleKind::None,
+            )];
             loaded_state.playback_qualities = vec![
                 crate::api::subtitles::QualityOption::simple("1080p", ""),
                 crate::api::subtitles::QualityOption::simple("720p", ""),
             ];
             loaded_state.playback_sub_languages = vec![
                 crate::api::subtitles::SubtitleOption::none_option(),
-                crate::api::subtitles::SubtitleOption {
-                    name: "English (US) [Official]".into(),
-                    code: "eng".into(),
-                    url: "https://example.com/en.vtt".into(),
-                    stream_label: "Primary".into(),
-                    source: crate::api::subtitles::SubtitleSource::StreamNative,
-                    mirror_urls: Vec::new(),
-                    provider_tag: None,
-                },
-                crate::api::subtitles::SubtitleOption {
-                    name: "Arabic [Auto-Synced]".into(),
-                    code: "ara".into(),
-                    url: "https://example.com/ar.vtt".into(),
-                    stream_label: "Auto-Synced".into(),
-                    source: crate::api::subtitles::SubtitleSource::ImdbExact,
-                    mirror_urls: Vec::new(),
-                    provider_tag: None,
-                },
+                crate::api::subtitles::SubtitleOption::default_english(),
             ];
+
+            let layout_loading = compute_layout_for_state(area, &loading_state);
+            let layout_loaded = compute_layout_for_state(area, &loaded_state);
+            assert_eq!(layout_loading, layout_loaded);
+
+            // Verify 2-column Bento layout invariants & zero bottom footer.
+            assert_eq!(layout_loading.header_rect.height, 4);
+            assert_eq!(
+                layout_loading.provider_rect.y,
+                layout_loading.header_rect.bottom()
+            );
+            assert_eq!(
+                layout_loading.subtitle_rect.y,
+                layout_loading.header_rect.bottom()
+            );
+            assert_eq!(
+                layout_loading.subtitle_rect.bottom(),
+                layout_loading.modal_rect.bottom()
+            );
+            assert_eq!(
+                layout_loading.quality_rect.y,
+                layout_loading.provider_rect.bottom()
+            );
+            assert_eq!(
+                layout_loading.player_rect.y,
+                layout_loading.provider_rect.bottom()
+            );
+            assert_eq!(
+                layout_loading.quality_rect.bottom(),
+                layout_loading.modal_rect.bottom()
+            );
+            assert_eq!(
+                layout_loading.player_rect.bottom(),
+                layout_loading.modal_rect.bottom()
+            );
 
             let mut term_loading = Terminal::new(TestBackend::new(w, h)).unwrap();
             term_loading
@@ -1118,24 +1444,27 @@ mod tests {
                 .draw(|f| render_overlay(f, &loaded_state))
                 .unwrap();
 
-            // Verify header top border and column border x-positions match identically.
             let buf_loading = term_loading.backend().buffer();
             let buf_loaded = term_loaded.backend().buffer();
-            let body_top_y = layout_loading.provider_rect.y;
             for rect in [
-                layout_loading.player_rect,
                 layout_loading.provider_rect,
                 layout_loading.quality_rect,
+                layout_loading.player_rect,
                 layout_loading.subtitle_rect,
             ] {
-                assert_eq!(rect.y, body_top_y);
                 assert_eq!(
                     buf_loading.cell((rect.x, rect.y)).unwrap().symbol(),
                     buf_loaded.cell((rect.x, rect.y)).unwrap().symbol()
                 );
                 assert_eq!(
-                    buf_loading.cell((rect.right() - 1, rect.bottom() - 1)).unwrap().symbol(),
-                    buf_loaded.cell((rect.right() - 1, rect.bottom() - 1)).unwrap().symbol()
+                    buf_loading
+                        .cell((rect.right() - 1, rect.bottom() - 1))
+                        .unwrap()
+                        .symbol(),
+                    buf_loaded
+                        .cell((rect.right() - 1, rect.bottom() - 1))
+                        .unwrap()
+                        .symbol()
                 );
             }
         }
@@ -1159,8 +1488,9 @@ mod tests {
             needs_hls_proxy: false,
         }];
         let area = Rect::new(0, 0, 120, 36);
-        let layout = compute_layout(area);
+        let layout = compute_layout_for_state(area, &state);
         assert_eq!(layout.network_chip_rect.height, 1);
+        assert!(layout.network_chip_rect.width > 0);
         let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
         term.draw(|f| render_overlay(f, &state)).unwrap();
         let mut text = String::new();
@@ -1176,27 +1506,192 @@ mod tests {
     }
 
     #[test]
-    fn test_play_options_footer_never_slices_tokens() {
+    fn test_play_options_header_chips_never_overflow_or_slice() {
         let mut state = AppState::new();
-        state.selected_episode = Some(1);
-        state.open_playback_options("Reincarnated as a Sword".to_string(), 0, false, crate::config::Player::Mpv);
+        state.selected_episode = Some(7);
+        state.anime4k_mode = crate::config::Anime4KMode::Ultra;
+        state.open_playback_options(
+            "Serial Experiments Lain".to_string(),
+            0,
+            false,
+            crate::config::Player::AutoBest,
+        );
+        state.dub_available = Some(true);
         state.is_loading_subs = false;
 
-        for w in [96u16, 114, 132, 160] {
-            let mut term = Terminal::new(TestBackend::new(w, 34)).unwrap();
+        for w in [76u16, 84, 96, 110, 130] {
+            let area = Rect::new(0, 0, w, 28);
+            let layout = compute_layout_for_state(area, &state);
+            let mut term = Terminal::new(TestBackend::new(w, 28)).unwrap();
             term.draw(|f| render_overlay(f, &state)).unwrap();
             let buf = term.backend().buffer();
-            let layout = compute_layout(Rect::new(0, 0, w, 34));
-            let fy = layout.footer_rect.y + 1;
-            let mut footer_text = String::new();
-            for x in layout.footer_rect.x..layout.footer_rect.right() {
-                footer_text.push_str(buf[(x, fy)].symbol());
+
+            let row2_y = layout.header_bar_row;
+            let mut row2_text = String::new();
+            for x in (layout.header_rect.x + 1)..layout.header_rect.right().saturating_sub(1) {
+                row2_text.push_str(buf[(x, row2_y)].symbol());
             }
-            assert!(footer_text.contains("[Enter]"), "missing [Enter] at w={w}: {footer_text}");
-            assert!(footer_text.contains("[Esc/q]"), "missing [Esc/q] at w={w}: {footer_text}");
-            if footer_text.contains("[i/I") {
-                assert!(footer_text.contains("[i/I] HUD"), "sliced [i/I token at w={w}: {footer_text}");
+
+            // Never slices `[Delay: 0ms]` / `[0ms]` into `[0m` and brackets stay balanced.
+            assert!(
+                !row2_text.contains("[0m "),
+                "sliced delay pill at w={w}: {row2_text}"
+            );
+            assert!(
+                row2_text.contains("[Delay: 0ms]") || row2_text.contains("[0ms]"),
+                "missing intact delay pill at w={w}: {row2_text}"
+            );
+            assert_eq!(
+                row2_text.matches('[').count(),
+                row2_text.matches(']').count(),
+                "unbalanced brackets at w={w}: {row2_text}"
+            );
+            assert!(
+                row2_text.contains("[ ▶ Play ]") || row2_text.contains("[▶ Play]"),
+                "missing right-aligned Play pill at w={w}: {row2_text}"
+            );
+
+            // Verify every rendered chip hitbox stays strictly inside header inner bounds.
+            let inner_left = layout.header_rect.x + 1;
+            let inner_right = layout.header_rect.right().saturating_sub(1);
+            for chip in [
+                layout.audio_chip_rect,
+                layout.anime4k_chip_rect,
+                layout.network_chip_rect,
+                layout.pip_chip_rect,
+                layout.corner_chip_rect,
+                layout.autofs_chip_rect,
+                layout.hud_chip_rect,
+                layout.delay_chip_rect,
+                layout.launch_btn_rect,
+            ] {
+                if chip.width > 0 {
+                    assert_eq!(chip.y, row2_y);
+                    assert!(chip.x >= inner_left, "chip out of left bound at w={w}: {chip:?}");
+                    assert!(
+                        chip.right() <= inner_right,
+                        "chip out of right bound at w={w}: {chip:?}"
+                    );
+                }
             }
+        }
+    }
+
+    #[test]
+    fn test_play_options_provider_and_player_names_never_truncated_mid_word() {
+        let mut state = AppState::new();
+        state.has_mpv = true;
+        state.has_celluloid = true;
+        state.selected_episode = Some(7);
+        state.open_playback_options(
+            "Serial Experiments Lain".to_string(),
+            0,
+            false,
+            crate::config::Player::AutoBest,
+        );
+        state.is_loading_subs = false;
+        state.finish_stream_loading();
+        state.playback_providers = vec![
+            make_provider(
+                "megaplay",
+                "MegaPlay Direct",
+                "1080p",
+                crate::api::subtitles::EmbeddedSubtitleKind::None,
+            ),
+            make_provider(
+                "animeonsen",
+                "AnimeOnsen",
+                "720p",
+                crate::api::subtitles::EmbeddedSubtitleKind::None,
+            ),
+            make_provider(
+                "zoko",
+                "ZokoAnime",
+                "1080p",
+                crate::api::subtitles::EmbeddedSubtitleKind::None,
+            ),
+            make_provider(
+                "anizone",
+                "AniZone",
+                "1080p",
+                crate::api::subtitles::EmbeddedSubtitleKind::None,
+            ),
+            make_provider(
+                "animegg",
+                "AnimeGG Direct",
+                "1080p",
+                crate::api::subtitles::EmbeddedSubtitleKind::HardsubEn,
+            ),
+            make_provider(
+                "animeheaven",
+                "AnimeHeaven Direct",
+                "1080p",
+                crate::api::subtitles::EmbeddedSubtitleKind::HardsubEn,
+            ),
+            make_provider(
+                "vidmoly",
+                "Vidmoly Direct",
+                "1080p",
+                crate::api::subtitles::EmbeddedSubtitleKind::None,
+            ),
+            make_provider(
+                "megaplay-hd1",
+                "MegaPlay HD-1",
+                "1080p",
+                crate::api::subtitles::EmbeddedSubtitleKind::None,
+            ),
+        ];
+
+        for &(w, h) in &[(84u16, 26u16), (100, 30)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render_overlay(f, &state)).unwrap();
+            let buf = term.backend().buffer();
+            let mut full_text = String::new();
+            for y in 0..h {
+                for x in 0..w {
+                    full_text.push_str(buf[(x, y)].symbol());
+                }
+                full_text.push('\n');
+            }
+
+            for expected_provider in [
+                "MegaPlay Direct",
+                "AnimeOnsen",
+                "ZokoAnime",
+                "AniZone",
+                "AnimeGG Direct",
+                "AnimeHeaven Direct",
+                "Vidmoly Direct",
+                "MegaPlay HD-1",
+            ] {
+                assert!(
+                    full_text.contains(expected_provider),
+                    "provider '{expected_provider}' truncated at {w}x{h}:\n{full_text}"
+                );
+            }
+
+            assert!(
+                full_text.contains("CLN · 1080p"),
+                "clean right badge missing at {w}x{h}:\n{full_text}"
+            );
+            assert!(
+                full_text.contains("EN · 1080p"),
+                "hardsub right badge missing at {w}x{h}:\n{full_text}"
+            );
+            assert!(
+                full_text.contains("Auto-Best (mpv)"),
+                "Auto-Best (mpv) truncated at {w}x{h}:\n{full_text}"
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                full_text.contains("Celluloid (GTK)"),
+                "Celluloid (GTK) truncated at {w}x{h}:\n{full_text}"
+            );
+            // Bottom keybind footer is completely removed.
+            assert!(
+                !full_text.contains("[Tab/h/l]"),
+                "old footer bar should be removed at {w}x{h}:\n{full_text}"
+            );
         }
     }
 
@@ -1207,7 +1702,7 @@ mod tests {
         state.open_playback_options("Monster".to_string(), 0, false, crate::config::Player::Mpv);
         state.apply_stream_load_progress(crate::api::subtitles::StreamLoadProgress {
             provider_done: 3,
-            provider_total: 6,
+            provider_total: 8,
             provider_pct: 50,
             sub_done: 7,
             sub_total: 12,
@@ -1226,27 +1721,18 @@ mod tests {
             }
         }
         assert!(mid_text.contains("50%"), "provider 50% badge missing: {mid_text}");
-        assert!(mid_text.contains("3/6"), "provider 3/6 bar detail missing: {mid_text}");
+        assert!(mid_text.contains("3/8"), "provider 3/8 bar detail missing: {mid_text}");
         assert!(mid_text.contains("79%"), "subtitle 79% badge missing: {mid_text}");
         assert!(mid_text.contains("7/12 subs"), "subtitle 7/12 bar detail missing: {mid_text}");
 
-        // Now complete loading -> both badges lock to ✓ 100% and bottom progress bars disappear.
+        // Complete loading -> both badges lock to ✓ 100% and bottom progress bars collapse.
         state.is_loading_subs = false;
-        state.playback_providers = vec![crate::api::subtitles::ProviderOption {
-            id: "zoko".into(),
-            name: "ZokoAnime".into(),
-            server_label: "Zoko".into(),
-            supports_sub: true,
-            supports_dub: false,
-            is_verified: true,
-            verified_res: Some("1080p".into()),
-            master_url: Some("https://example.com/master.m3u8".into()),
-            qualities: vec![],
-            subtitles: vec![],
-            referer: None,
-            needs_hls_proxy: false,
-            embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::None,
-        }];
+        state.playback_providers = vec![make_provider(
+            "zoko",
+            "ZokoAnime",
+            "1080p",
+            crate::api::subtitles::EmbeddedSubtitleKind::None,
+        )];
         state.playback_sub_languages = vec![
             crate::api::subtitles::SubtitleOption::none_option(),
             crate::api::subtitles::SubtitleOption::default_english(),
@@ -1263,7 +1749,7 @@ mod tests {
             }
         }
         assert!(done_text.contains("✓ 100%"), "100% checkmark badge missing");
-        assert!(!done_text.contains("3/6"), "provider bottom bar should collapse at 100%");
+        assert!(!done_text.contains("3/8"), "provider bottom bar should collapse at 100%");
         assert!(!done_text.contains("7/12 subs"), "subtitle bottom bar should collapse at 100%");
     }
 
@@ -1272,22 +1758,12 @@ mod tests {
         let mut state = AppState::new();
         state.selected_episode = Some(1);
         state.open_playback_options("Monster".to_string(), 0, false, crate::config::Player::Mpv);
-        // Hardsub provider selected while subtitles are still scanning -> subtitle pane immediately ✓ 100%
-        state.playback_providers = vec![crate::api::subtitles::ProviderOption {
-            id: "animeheaven".into(),
-            name: "AnimeHeaven".into(),
-            server_label: "AH".into(),
-            supports_sub: true,
-            supports_dub: false,
-            is_verified: true,
-            verified_res: Some("1080p".into()),
-            master_url: Some("https://example.com/v.mp4".into()),
-            qualities: vec![],
-            subtitles: vec![],
-            referer: None,
-            needs_hls_proxy: false,
-            embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::HardsubEn,
-        }];
+        state.playback_providers = vec![make_provider(
+            "animeheaven",
+            "AnimeHeaven",
+            "1080p",
+            crate::api::subtitles::EmbeddedSubtitleKind::HardsubEn,
+        )];
         state.sub_load_pct = 25;
         let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
         term.draw(|f| render_overlay(f, &state)).unwrap();

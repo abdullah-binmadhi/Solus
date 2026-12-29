@@ -444,6 +444,8 @@ pub struct ProviderOption {
     #[serde(default)]
     pub referer: Option<String>,
     #[serde(default)]
+    pub extra_http_headers: Vec<String>,
+    #[serde(default)]
     pub needs_hls_proxy: bool,
     #[serde(default)]
     pub embedded_sub: EmbeddedSubtitleKind,
@@ -534,6 +536,7 @@ pub fn default_providers() -> Vec<ProviderOption> {
             is_verified: false,
             verified_res: None,
             referer: Some("https://zokoanime.video/".to_string()),
+            extra_http_headers: Vec::new(),
             needs_hls_proxy: false,
             embedded_sub: EmbeddedSubtitleKind::None,
         },
@@ -553,6 +556,7 @@ pub fn default_providers() -> Vec<ProviderOption> {
             is_verified: false,
             verified_res: None,
             referer: Some("https://megaplay.buzz/".to_string()),
+            extra_http_headers: Vec::new(),
             needs_hls_proxy: false,
             embedded_sub: EmbeddedSubtitleKind::None,
         },
@@ -573,6 +577,7 @@ pub fn default_providers() -> Vec<ProviderOption> {
             is_verified: false,
             verified_res: None,
             referer: Some("https://www.animegg.org/".to_string()),
+            extra_http_headers: Vec::new(),
             needs_hls_proxy: false,
             embedded_sub: EmbeddedSubtitleKind::HardsubEn,
         },
@@ -1483,6 +1488,10 @@ fn provider_speed_table() -> &'static std::sync::Mutex<HashMap<String, ProviderS
 fn provider_family_key(id: &str) -> &'static str {
     if id.starts_with("megaplay") {
         "megaplay"
+    } else if id.starts_with("anizone") {
+        "anizone"
+    } else if id.starts_with("animeonsen") {
+        "animeonsen"
     } else if id.starts_with("vidmoly") || id.contains("9anime") {
         "9anime"
     } else if id.starts_with("hd") || id.contains("hianime") {
@@ -1502,6 +1511,10 @@ fn provider_family_from_referer(referer: &str) -> Option<&'static str> {
     let r = referer.to_ascii_lowercase();
     if r.contains("megaplay") {
         Some("megaplay")
+    } else if r.contains("anizone") || r.contains("vid-cdn.xyz") {
+        Some("anizone")
+    } else if r.contains("animeonsen") {
+        Some("animeonsen")
     } else if r.contains("zokoanime") {
         Some("zoko")
     } else if r.contains("vidmoly") || r.contains("9anime") {
@@ -1626,13 +1639,15 @@ pub fn provider_speed_sort_key(id: &str) -> (u8, u64, u8) {
 fn provider_rank_priority(id: &str) -> u8 {
     match id {
         "megaplay_mal" | "hd1" => 0,
-        "vidmoly" => 1,
-        "animeheaven" => 2,
-        "animegg" => 3,
-        "zoko" => 4,
-        "megaplay_hsub" => 5,
-        "hd2" => 6,
-        _ => 7,
+        "anizone" => 1,
+        "animeonsen" => 2,
+        "vidmoly" => 3,
+        "animeheaven" => 4,
+        "animegg" => 5,
+        "zoko" => 6,
+        "megaplay_hsub" => 7,
+        "hd2" => 8,
+        _ => 9,
     }
 }
 
@@ -1811,6 +1826,7 @@ impl ProgressiveProbeAccumulator {
                         is_verified: true,
                         verified_res: best_res,
                         referer: Some("https://zokoanime.video/".to_string()),
+                        extra_http_headers: Vec::new(),
                         needs_hls_proxy: self.zoko_proxy,
                         embedded_sub: if self.zoko_hsub {
                             EmbeddedSubtitleKind::HardsubEn
@@ -1937,8 +1953,8 @@ impl ProgressiveProbeAccumulator {
 }
 
 /// Total independent provider tasks launched per progressive discovery pass
-/// (`zoko`, `megaplay`, `9anime`, `hianime`, `animeheaven`, `animegg`).
-pub const PROVIDER_PROBE_TOTAL: u8 = 6;
+/// (`zoko`, `megaplay`, `9anime`, `hianime`, `animeheaven`, `animegg`, `anizone`, `animeonsen`).
+pub const PROVIDER_PROBE_TOTAL: u8 = 8;
 
 /// Current phase of subtitle track discovery & 3-gate verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2340,6 +2356,58 @@ where
             .flatten();
             record_provider_probe_result("animegg", t0.elapsed().as_millis() as u64, prov.is_some());
             let _ = tx.send(ProbeBatch::AnimeGg(prov)).await;
+        });
+    }
+
+    // 5b. AniZone Direct (independent clean HLS + multi-audio Sub/Dub + native .ass softsubs)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("anizone") {
+                Duration::from_secs(6)
+            } else {
+                probe_timeout
+            };
+            let res = tokio::time::timeout(
+                to,
+                fetch_anizone_provider(&c, &id, episode, is_dub),
+            )
+            .await
+            .ok()
+            .flatten();
+            record_provider_probe_result("anizone", t0.elapsed().as_millis() as u64, res.is_some());
+            let provs = res.into_iter().collect();
+            let _ = tx.send(ProbeBatch::Hls("anizone", provs)).await;
+        });
+    }
+
+    // 5c. AnimeOnsen Direct (independent clean MPEG-DASH + native [Erai-raws] .ass softsubs)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("animeonsen") {
+                Duration::from_secs(6)
+            } else {
+                probe_timeout
+            };
+            let res = tokio::time::timeout(
+                to,
+                fetch_animeonsen_provider(&c, &id, episode, is_dub),
+            )
+            .await
+            .ok()
+            .flatten();
+            if !is_dub {
+                record_provider_probe_result("animeonsen", t0.elapsed().as_millis() as u64, res.is_some());
+            }
+            let provs = res.into_iter().collect();
+            let _ = tx.send(ProbeBatch::Hls("animeonsen", provs)).await;
         });
     }
 
@@ -2757,6 +2825,7 @@ async fn fetch_all_hianime_providers_identity(
                     is_verified: true,
                     verified_res: best_res,
                     referer: Some(referer_hdr),
+                    extra_http_headers: Vec::new(),
                     needs_hls_proxy: needs_proxy,
                     embedded_sub: embed_kind,
                 };
@@ -3166,6 +3235,7 @@ async fn fetch_animegg_provider(
         is_verified: true,
         verified_res: best_res,
         referer: Some("https://www.animegg.org/".to_string()),
+        extra_http_headers: Vec::new(),
         needs_hls_proxy: false,
         embedded_sub: if is_dub {
             EmbeddedSubtitleKind::None
@@ -3399,6 +3469,7 @@ async fn fetch_animeheaven_provider(
         is_verified: true,
         verified_res: Some("1080p".to_string()),
         referer: Some("https://animeheaven.me/".to_string()),
+        extra_http_headers: Vec::new(),
         needs_hls_proxy: false,
         embedded_sub: if is_dub || supports_dub {
             EmbeddedSubtitleKind::None
@@ -3406,6 +3477,840 @@ async fn fetch_animeheaven_provider(
             EmbeddedSubtitleKind::HardsubEn
         },
     })
+}
+
+/// Unescape a single-quoted JavaScript string literal (e.g., `\u0022`, `\/`, `\\uXXXX`, `\'`)
+/// one level so the resulting payload can be parsed directly with `serde_json`.
+fn unescape_js_single_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('/') => out.push('/'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(h) = chars.next() {
+                        hex.push(h);
+                    }
+                }
+                if let Ok(code) = u16::from_str_radix(&hex, 16) {
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // Possible UTF-16 surrogate pair
+                        let mut pair_ok = false;
+                        if chars.peek() == Some(&'\\') {
+                            let mut look = chars.clone();
+                            look.next();
+                            if look.next() == Some('u') {
+                                let mut hex2 = String::with_capacity(4);
+                                for _ in 0..4 {
+                                    if let Some(h) = look.next() {
+                                        hex2.push(h);
+                                    }
+                                }
+                                if let Ok(low) = u16::from_str_radix(&hex2, 16) {
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let combined = 0x10000
+                                            + (((code as u32 - 0xD800) << 10)
+                                                | (low as u32 - 0xDC00));
+                                        if let Some(c) = char::from_u32(combined) {
+                                            out.push(c);
+                                            chars = look;
+                                            pair_ok = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !pair_ok {
+                            out.push('\u{FFFD}');
+                        }
+                    } else if let Some(c) = char::from_u32(code as u32) {
+                        out.push(c);
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Extract all `JSON.parse('...')` payloads whose single-quoted body starts with `starts_with`.
+fn extract_anizone_json_payloads(html: &str, starts_with: char) -> Vec<serde_json::Value> {
+    let mut results = Vec::new();
+    let needle = format!("JSON.parse('{starts_with}");
+    let mut offset = 0usize;
+    while let Some(rel) = html[offset..].find(&needle) {
+        let start = offset + rel + "JSON.parse('".len();
+        let bytes = html.as_bytes();
+        let mut i = start;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                break;
+            }
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'\'' {
+            let raw_js = &html[start..i];
+            let decoded = unescape_js_single_quoted(raw_js);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&decoded) {
+                results.push(val);
+            }
+            offset = i + 1;
+        } else {
+            break;
+        }
+    }
+    results
+}
+
+#[derive(Debug, Clone)]
+struct AniZoneSearchCandidate {
+    slug: String,
+    main_title: String,
+    all_titles: Vec<String>,
+    media_type: Option<String>,
+}
+
+fn parse_anizone_search_candidates(html: &str) -> Vec<AniZoneSearchCandidate> {
+    let mut out = Vec::new();
+    for val in extract_anizone_json_payloads(html, '[') {
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        for item in arr {
+            let Some(slug) = item.get("slug").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            if slug.is_empty() {
+                continue;
+            }
+            let main_title = item
+                .get("main_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut all_titles = Vec::new();
+            if !main_title.is_empty() {
+                all_titles.push(main_title.clone());
+            }
+            if let Some(tmap) = item.get("title_list").and_then(|v| v.as_object()) {
+                for v in tmap.values() {
+                    if let Some(t) = v.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                        if !all_titles.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+                            all_titles.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            let media_type = item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string());
+            out.push(AniZoneSearchCandidate {
+                slug: slug.to_string(),
+                main_title,
+                all_titles,
+                media_type,
+            });
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_anizone_episode_player(html: &str) -> Option<(String, Vec<SubtitleOption>)> {
+    for val in extract_anizone_json_payloads(html, '{') {
+        let Some(src) = val
+            .get("src")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|u| is_valid_http_url(u) && u.contains(".m3u8"))
+        else {
+            continue;
+        };
+
+        // Prefer non-CC full dialogue tracks and default tracks ahead of CC/signs tracks.
+        let mut raw_tracks: Vec<(u8, String, String, String)> = Vec::new();
+        if let Some(arr) = val.get("subtitles").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(file) = item
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|u| is_valid_http_url(u))
+                else {
+                    continue;
+                };
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let lang = item
+                    .get("language")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let is_default = item
+                    .get("default")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let title_lower = title.to_ascii_lowercase();
+                let is_cc_or_signs = title_lower.contains("(cc)")
+                    || title_lower.contains("signs")
+                    || title_lower.contains("songs only");
+                let rank = match (is_cc_or_signs, is_default) {
+                    (false, true) => 0,
+                    (false, false) => 1,
+                    (true, true) => 2,
+                    (true, false) => 3,
+                };
+                raw_tracks.push((rank, title, lang, file.to_string()));
+            }
+        }
+        raw_tracks.sort_by_key(|t| t.0);
+
+        let mut subs: Vec<SubtitleOption> = Vec::new();
+        let mut code_to_idx: HashMap<String, usize> = HashMap::new();
+        for (_, title, lang, url) in raw_tracks {
+            let (code, name) = resolve_lang_meta(&title, &lang);
+            if let Some(&idx) = code_to_idx.get(&code) {
+                let slot = &mut subs[idx];
+                if slot.url != url && !slot.mirror_urls.contains(&url) && slot.mirror_urls.len() < 3 {
+                    slot.mirror_urls.push(url);
+                }
+            } else {
+                let idx = subs.len();
+                code_to_idx.insert(code.clone(), idx);
+                subs.push(SubtitleOption {
+                    code,
+                    name: name.clone(),
+                    stream_label: if title.is_empty() { name } else { title },
+                    url,
+                    source: SubtitleSource::StreamNative,
+                    mirror_urls: Vec::new(),
+                    provider_tag: Some("AniZone".to_string()),
+                });
+            }
+        }
+        prioritize_subtitles(&mut subs);
+        return Some((src.to_string(), subs));
+    }
+    None
+}
+
+/// Independent clean-video HLS + multi-audio Sub/Dub + native `.ass` softsub provider via `anizone.to`.
+async fn fetch_anizone_provider(
+    client: &reqwest::Client,
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+) -> Option<(StreamInfo, ProviderOption)> {
+    let aliases = identity.ordered_aliases();
+    let mut best_match: Option<(i32, String)> = None;
+    let want_movie = identity
+        .format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("MOVIE"));
+
+    for alias in aliases.iter().take(2) {
+        let search_url = format!(
+            "https://anizone.to/anime?search={}",
+            urlencoding::encode(alias)
+        );
+        let Ok(resp) = client
+            .get(&search_url)
+            .header("Referer", "https://anizone.to/")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(html) = resp.text().await else {
+            continue;
+        };
+        for cand in parse_anizone_search_candidates(&html) {
+            let mut score = cand
+                .all_titles
+                .iter()
+                .map(|t| score_candidate_title(t, identity))
+                .max()
+                .unwrap_or(-100);
+            if let Some(ref mt) = cand.media_type {
+                let mt_l = mt.to_ascii_lowercase();
+                if want_movie {
+                    if mt_l.contains("movie") {
+                        score += 8;
+                    } else if mt_l.contains("tv") {
+                        score -= 10;
+                    }
+                } else if mt_l.contains("movie") || mt_l.contains("ova") || mt_l.contains("special") {
+                    score -= 12;
+                }
+            }
+            if let Some(year) = identity.season_year {
+                let y_tag = format!("({year})");
+                if cand.main_title.contains(&y_tag) {
+                    score += 12;
+                } else if let Some(pos) = cand.main_title.rfind('(') {
+                    let tail = &cand.main_title[pos + 1..];
+                    let tb = tail.as_bytes();
+                    if tb.len() >= 5
+                        && tb[4] == b')'
+                        && tb[..4].iter().all(u8::is_ascii_digit)
+                    {
+                        if let Ok(other_y) = std::str::from_utf8(&tb[..4])
+                            .unwrap_or("")
+                            .parse::<i64>()
+                        {
+                            if (other_y - year).abs() >= 1 {
+                                score -= 14;
+                            }
+                        }
+                    }
+                }
+            }
+            if best_match.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                best_match = Some((score, cand.slug));
+            }
+        }
+        if best_match.as_ref().is_some_and(|(s, _)| *s >= 28) {
+            break;
+        }
+    }
+
+    let (best_score, slug) = best_match?;
+    if best_score < 15 {
+        return None;
+    }
+
+    let ep_url = format!("https://anizone.to/anime/{slug}/{episode}");
+    let ep_resp = client
+        .get(&ep_url)
+        .header("Referer", format!("https://anizone.to/anime/{slug}"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !ep_resp.status().is_success() {
+        return None;
+    }
+    let ep_html = ep_resp.text().await.ok()?;
+    let (master_url, subtitles) = parse_anizone_episode_player(&ep_html)?;
+
+    let m3u8_resp = client
+        .get(&master_url)
+        .header("Referer", "https://anizone.to/")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !m3u8_resp.status().is_success() {
+        return None;
+    }
+    let m3u8_text = m3u8_resp.text().await.ok()?;
+    if !m3u8_text.contains("#EXTM3U") {
+        return None;
+    }
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let ladder = parse_m3u8_ladder(
+        &master_url,
+        &m3u8_text,
+        identity.anilist_id,
+        episode,
+        is_dub,
+        now_unix,
+    );
+    let has_en_audio = ladder.audio_variants.iter().any(|a| {
+        let c = a.code.to_ascii_lowercase();
+        c == "en" || c.starts_with("en-") || c.starts_with("eng")
+    });
+    let has_ja_audio = ladder.audio_variants.iter().any(|a| {
+        let c = a.code.to_ascii_lowercase();
+        c == "ja" || c.starts_with("ja-") || c.starts_with("jpn")
+    });
+    if is_dub && !has_en_audio {
+        return None;
+    }
+
+    let mut qualities = parse_m3u8_qualities_for_mode(&master_url, &m3u8_text, is_dub);
+    if qualities.is_empty() {
+        qualities.push(QualityOption::simple("1080p", master_url.clone()));
+    }
+    // Keep at most 2 audio renditions (preferred + fallback) so mpv never opens 9 playlists at startup.
+    for q in &mut qualities {
+        if q.audio_urls.len() > 2 {
+            q.audio_urls.truncate(2);
+        }
+    }
+
+    let probe_url = qualities
+        .first()
+        .map(|q| q.url.as_str())
+        .unwrap_or(&master_url);
+    let (ok, needs_proxy) = probe_hls_segment_health(client, probe_url, "https://anizone.to/").await;
+    if !ok {
+        crate::services::diagnostics::log_debug(
+            "PROVIDER",
+            &format!("anizone health probe rejected slug={slug} ep={episode}"),
+        );
+        return None;
+    }
+    for q in &mut qualities {
+        q.needs_hls_proxy = needs_proxy;
+    }
+
+    let best_res = qualities.first().map(|q| q.label.clone());
+    let audio_tracks = parse_m3u8_audio_tracks(&m3u8_text);
+    let info = StreamInfo {
+        master_url: Some(master_url.clone()),
+        qualities: qualities.clone(),
+        subtitles: subtitles.clone(),
+        audio_tracks,
+        providers: Vec::new(),
+        dub_available: has_en_audio,
+        ladder: Some(ladder),
+    };
+    let prov = ProviderOption {
+        id: "anizone".to_string(),
+        name: "AniZone".to_string(),
+        server_label: "AniZone HLS".to_string(),
+        master_url: Some(master_url),
+        qualities,
+        subtitles,
+        supports_sub: has_ja_audio || !has_en_audio,
+        supports_dub: has_en_audio,
+        is_verified: true,
+        verified_res: best_res,
+        referer: Some("https://anizone.to/".to_string()),
+        extra_http_headers: Vec::new(),
+        needs_hls_proxy: needs_proxy,
+        embedded_sub: EmbeddedSubtitleKind::None,
+    };
+    Some((info, prov))
+}
+
+fn percent_decode_ascii(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decode AnimeOnsen's public guest `ao.session` cookie into its Bearer JWT token.
+fn decode_animeonsen_session_cookie(encoded_cookie: &str) -> Option<String> {
+    let unescaped = percent_decode_ascii(encoded_cookie.trim());
+    if unescaped.is_empty() {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(unescaped.as_bytes())
+        .ok()?;
+    let raw = String::from_utf8(decoded).ok()?;
+    let mut tok = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let shifted = char::from_u32((ch as u32).checked_add(1)?)?;
+        tok.push(shifted);
+    }
+    if tok.len() < 16 {
+        return None;
+    }
+    Some(tok)
+}
+
+fn animeonsen_token_cache() -> &'static std::sync::Mutex<Option<(String, std::time::Instant)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, std::time::Instant)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+async fn get_animeonsen_guest_token(
+    client: &reqwest::Client,
+    content_id: &str,
+    force_refresh: bool,
+) -> Option<String> {
+    if !force_refresh {
+        if let Ok(guard) = animeonsen_token_cache().lock() {
+            if let Some((ref tok, fetched_at)) = *guard {
+                if fetched_at.elapsed() < Duration::from_secs(900) {
+                    return Some(tok.clone());
+                }
+            }
+        }
+    }
+    let watch_url = format!("https://www.animeonsen.xyz/watch/{content_id}");
+    let resp = client
+        .get(&watch_url)
+        .header("Referer", "https://www.animeonsen.xyz/")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    for hdr in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        let Ok(cookie_str) = hdr.to_str() else {
+            continue;
+        };
+        if let Some(after) = cookie_str.split("ao.session=").nth(1) {
+            let val = after.split(';').next().unwrap_or("");
+            if let Some(tok) = decode_animeonsen_session_cookie(val) {
+                if let Ok(mut guard) = animeonsen_token_cache().lock() {
+                    *guard = Some((tok.clone(), std::time::Instant::now()));
+                }
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(&tag[start..start + end])
+}
+
+/// Parse available video resolutions & first segment URL from an MPEG-DASH `manifest.mpd`.
+fn parse_dash_mpd_qualities(mpd_url: &str, mpd_xml: &str) -> (Vec<QualityOption>, Option<String>) {
+    let mut best_height: Option<u32> = None;
+    let mut best_kbps: Option<u32> = None;
+    let mut first_video_rep_id: Option<String> = None;
+    let mut first_video_rep_pos: Option<usize> = None;
+
+    let mut pos = 0usize;
+    while let Some(rel) = mpd_xml[pos..].find("<Representation") {
+        let abs = pos + rel;
+        let Some(end_rel) = mpd_xml[abs..].find('>') else {
+            break;
+        };
+        let tag = &mpd_xml[abs..abs + end_rel + 1];
+        pos = abs + end_rel + 1;
+
+        let is_video = extract_xml_attr(tag, "mimeType")
+            .is_some_and(|m| m.to_ascii_lowercase().contains("video"))
+            || extract_xml_attr(tag, "height").is_some();
+        if !is_video {
+            continue;
+        }
+        if first_video_rep_id.is_none() {
+            first_video_rep_id = extract_xml_attr(tag, "id").map(|s| s.to_string());
+            first_video_rep_pos = Some(abs);
+        }
+        if let Some(h) = extract_xml_attr(tag, "height").and_then(|v| v.parse::<u32>().ok()) {
+            if best_height.is_none_or(|bh| h > bh) {
+                best_height = Some(h);
+                best_kbps = extract_xml_attr(tag, "bandwidth")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .map(|b| b / 1000)
+                    .filter(|&k| k >= 100);
+            }
+        }
+    }
+
+    let height = best_height.unwrap_or(720);
+    let label = format!("{height}p");
+    let mut q = QualityOption::simple(label, mpd_url);
+    q.height = Some(height);
+    q.tbr_kbps = best_kbps;
+
+    // Derive first init/media segment URL scoped to the video AdaptationSet (so a leading
+    // audio AdaptationSet's SegmentTemplate never overrides the video init segment).
+    let base_url = mpd_url.rfind('/').map(|i| &mpd_url[..i]).unwrap_or(mpd_url);
+    let rep_id = first_video_rep_id.as_deref().unwrap_or("0");
+    let video_scope = first_video_rep_pos
+        .map(|rep_pos| {
+            let start = mpd_xml[..rep_pos].rfind("<AdaptationSet").unwrap_or(0);
+            let end = mpd_xml[rep_pos..]
+                .find("</AdaptationSet>")
+                .map(|rel| rep_pos + rel)
+                .unwrap_or(mpd_xml.len());
+            &mpd_xml[start..end]
+        })
+        .unwrap_or(mpd_xml);
+    let find_init_in = |scope: &str| -> Option<String> {
+        scope.find("<SegmentTemplate").and_then(|s| {
+            let end = scope[s..].find('>')?;
+            let tpl = &scope[s..s + end + 1];
+            extract_xml_attr(tpl, "initialization").map(|init| {
+                let resolved_name = init.replace("$RepresentationID$", rep_id);
+                resolve_hls_uri(base_url, &resolved_name)
+            })
+        })
+    };
+    let init_seg = find_init_in(video_scope).or_else(|| find_init_in(mpd_xml));
+
+    (vec![q], init_seg)
+}
+
+/// Independent clean MPEG-DASH + native `[Erai-raws]` `.ass` softsub provider via `animeonsen.xyz`.
+async fn fetch_animeonsen_provider(
+    client: &reqwest::Client,
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+) -> Option<(StreamInfo, ProviderOption)> {
+    // AnimeOnsen provides Japanese audio + multi-language softsubs (no English Dub).
+    if is_dub {
+        return None;
+    }
+
+    let aliases = identity.ordered_aliases();
+    let mut best_match: Option<(i32, String)> = None;
+
+    for alias in aliases.iter().take(2) {
+        let search_url = format!(
+            "https://api.animeonsen.xyz/v4/search/{}",
+            urlencoding::encode(alias)
+        );
+        let Ok(resp) = client
+            .get(&search_url)
+            .header("Referer", "https://www.animeonsen.xyz/")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(json) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(items) = json.get("result").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in items {
+            let Some(cid) = item
+                .get("content_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let t_jp = item
+                .get("content_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let t_en = item
+                .get("content_title_en")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let score = score_candidate_title(t_jp, identity)
+                .max(score_candidate_title(t_en, identity));
+            if best_match.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                best_match = Some((score, cid.to_string()));
+            }
+        }
+        if best_match.as_ref().is_some_and(|(s, _)| *s >= 28) {
+            break;
+        }
+    }
+
+    let (best_score, content_id) = best_match?;
+    if best_score < 15 {
+        return None;
+    }
+
+    let mut token = get_animeonsen_guest_token(client, &content_id, false).await?;
+    let video_api_url = format!(
+        "https://api.animeonsen.xyz/v4/content/{content_id}/video/{episode}"
+    );
+    let mut vid_resp = client
+        .get(&video_api_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Referer", "https://www.animeonsen.xyz/")
+        .header("Origin", "https://www.animeonsen.xyz")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if vid_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        token = get_animeonsen_guest_token(client, &content_id, true).await?;
+        vid_resp = client
+            .get(&video_api_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Referer", "https://www.animeonsen.xyz/")
+            .header("Origin", "https://www.animeonsen.xyz")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?;
+    }
+    if !vid_resp.status().is_success() {
+        return None;
+    }
+    let vid_json = vid_resp.json::<serde_json::Value>().await.ok()?;
+    let uri = vid_json.get("uri")?;
+    let stream_url = uri
+        .get("stream")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| is_valid_http_url(u))?
+        .to_string();
+
+    // Fetch & verify the MPEG-DASH manifest.mpd
+    let mpd_resp = client
+        .get(&stream_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Referer", "https://www.animeonsen.xyz/")
+        .header("Origin", "https://www.animeonsen.xyz")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !mpd_resp.status().is_success() {
+        return None;
+    }
+    let mpd_xml = mpd_resp.text().await.ok()?;
+    if !mpd_xml.contains("<MPD") {
+        return None;
+    }
+
+    let (qualities, init_seg_opt) = parse_dash_mpd_qualities(&stream_url, &mpd_xml);
+    if let Some(ref seg_url) = init_seg_opt {
+        let t0 = std::time::Instant::now();
+        let seg_resp = client
+            .get(seg_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Referer", "https://www.animeonsen.xyz/")
+            .header("Origin", "https://www.animeonsen.xyz")
+            .header("Range", "bytes=0-65535")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?;
+        if !seg_resp.status().is_success() {
+            return None;
+        }
+        let bytes = read_up_to_64k(seg_resp).await?;
+        if bytes.is_empty() || is_html_or_text_error_payload(&bytes) {
+            return None;
+        }
+        if bytes.len() >= 1024 {
+            let secs = t0.elapsed().as_secs_f64().max(0.015);
+            let kbps = ((bytes.len() as f64 / 1024.0) / secs).round() as u64;
+            record_provider_cdn_speed("animeonsen", kbps);
+        }
+    }
+
+    let mut subtitles: Vec<SubtitleOption> = Vec::new();
+    let mut code_to_idx: HashMap<String, usize> = HashMap::new();
+    if let Some(sub_map) = uri.get("subtitles").and_then(|v| v.as_object()) {
+        for (lang_key, url_val) in sub_map {
+            let Some(sub_url) = url_val
+                .as_str()
+                .map(str::trim)
+                .filter(|u| is_valid_http_url(u))
+            else {
+                continue;
+            };
+            let (code, name) = resolve_lang_meta("", lang_key);
+            if let Some(&idx) = code_to_idx.get(&code) {
+                let slot = &mut subtitles[idx];
+                if slot.url != sub_url
+                    && !slot.mirror_urls.iter().any(|m| m == sub_url)
+                    && slot.mirror_urls.len() < 3
+                {
+                    slot.mirror_urls.push(sub_url.to_string());
+                }
+            } else {
+                let idx = subtitles.len();
+                code_to_idx.insert(code.clone(), idx);
+                subtitles.push(SubtitleOption {
+                    code,
+                    name: name.clone(),
+                    stream_label: name,
+                    url: sub_url.to_string(),
+                    source: SubtitleSource::StreamNative,
+                    mirror_urls: Vec::new(),
+                    provider_tag: Some("AnimeOnsen".to_string()),
+                });
+            }
+        }
+    }
+    prioritize_subtitles(&mut subtitles);
+
+    let best_res = qualities.first().map(|q| q.label.clone());
+    let extra_headers = vec![
+        format!("Authorization: Bearer {token}"),
+        "Origin: https://www.animeonsen.xyz".to_string(),
+    ];
+    let info = StreamInfo {
+        master_url: Some(stream_url.clone()),
+        qualities: qualities.clone(),
+        subtitles: subtitles.clone(),
+        audio_tracks: Vec::new(),
+        providers: Vec::new(),
+        dub_available: false,
+        ladder: None,
+    };
+    let prov = ProviderOption {
+        id: "animeonsen".to_string(),
+        name: "AnimeOnsen".to_string(),
+        server_label: "AnimeOnsen DASH".to_string(),
+        master_url: Some(stream_url),
+        qualities,
+        subtitles,
+        supports_sub: true,
+        supports_dub: false,
+        is_verified: true,
+        verified_res: best_res,
+        referer: Some("https://www.animeonsen.xyz/".to_string()),
+        extra_http_headers: extra_headers,
+        needs_hls_proxy: false,
+        embedded_sub: EmbeddedSubtitleKind::None,
+    };
+    Some((info, prov))
 }
 
 #[allow(dead_code)]
@@ -4766,7 +5671,7 @@ pub fn resolve_lang_meta(label: &str, lang: &str) -> (String, String) {
     let lang_base = lang_lower.split('-').next().unwrap_or(lang_lower.as_str());
 
     // Specific regional checks first
-    if l_lower.contains("latin") || l_lower.contains("latam") || l_lower.contains("es-419") || lang_lower == "es-419" {
+    if l_lower.contains("latin") || l_lower.contains("latam") || l_lower.contains("es-419") || lang_lower == "es-419" || lang_lower == "es-la" {
         return ("spa-419".to_string(), "Spanish (Latin America)".to_string());
     }
     if l_lower.contains("espana") || l_lower.contains("españa") || l_lower.contains("castilian") || l_lower.contains("castellano") || l_lower.contains("spain") || lang_lower == "es-es" {
@@ -5086,6 +5991,7 @@ async fn fetch_megaplay_direct_providers(
                 is_verified: true,
                 verified_res: best_res,
                 referer: Some("https://megaplay.buzz/".to_string()),
+                extra_http_headers: Vec::new(),
                 needs_hls_proxy: needs_proxy,
                 embedded_sub: if mode == "hsub" {
                     EmbeddedSubtitleKind::HardsubEn
@@ -5245,6 +6151,7 @@ async fn resolve_vidmoly_provider(
         is_verified: true,
         verified_res: best_res,
         referer: Some(referer.to_string()),
+        extra_http_headers: Vec::new(),
         needs_hls_proxy: needs_proxy,
         embedded_sub: if is_dub {
             EmbeddedSubtitleKind::None
@@ -5379,6 +6286,7 @@ async fn fetch_9anime_and_vidmoly_providers(
                     is_verified: true,
                     verified_res: best_res,
                     referer: Some("https://megaplay.buzz/".to_string()),
+                    extra_http_headers: Vec::new(),
                     needs_hls_proxy: needs_proxy,
                     embedded_sub: EmbeddedSubtitleKind::None,
                 };
@@ -5941,6 +6849,7 @@ index-f1.m3u8
                 is_verified: true,
                 verified_res: Some("900p".into()),
                 referer: None,
+                extra_http_headers: Vec::new(),
                 needs_hls_proxy: false,
                 embedded_sub: EmbeddedSubtitleKind::HardsubEn,
             },
@@ -5956,6 +6865,7 @@ index-f1.m3u8
                 is_verified: true,
                 verified_res: Some("1080p".into()),
                 referer: None,
+                extra_http_headers: Vec::new(),
                 needs_hls_proxy: false,
                 embedded_sub: EmbeddedSubtitleKind::None,
             },
@@ -6194,5 +7104,119 @@ index-f1.m3u8
         assert_eq!(compute_sub_pct(6, 6, true, SubLoadStage::Verifying, true, 5, 10), 75);
         assert_eq!(compute_sub_pct(6, 6, true, SubLoadStage::Verifying, true, 10, 10), 100);
         assert_eq!(compute_sub_pct(0, 6, false, SubLoadStage::Ready, false, 0, 0), 100);
+        assert_eq!(PROVIDER_PROBE_TOTAL, 8);
+        assert_eq!(compute_provider_pct(4, PROVIDER_PROBE_TOTAL), 50);
+        assert_eq!(compute_provider_pct(8, PROVIDER_PROBE_TOTAL), 100);
+    }
+
+    #[test]
+    fn test_anizone_search_and_episode_json_parsing() {
+        let search_html = r#"<script>init(JSON.parse('[{\u0022slug\u0022:\u0022mdkytdqp\u0022,\u0022main_title\u0022:\u0022Sousou no Frieren\u0022,\u0022title_list\u0022:{\u00221\u0022:\u0022Frieren: Beyond Journey`s End\u0022,\u00228\u0022:\u0022\\u846c\\u9001\\u306e\\u30d5\\u30ea\\u30fc\\u30ec\\u30f3\u0022},\u0022type\u0022:\u0022TV Series\u0022}]'))</script>"#;
+        let cands = parse_anizone_search_candidates(search_html);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].slug, "mdkytdqp");
+        assert_eq!(cands[0].main_title, "Sousou no Frieren");
+        assert!(cands[0].all_titles.iter().any(|t| t.contains("Frieren: Beyond")));
+        assert!(cands[0].all_titles.iter().any(|t| t.contains("葬送のフリーレン")));
+
+        let ep_html = r#"<script>mkPlayer(JSON.parse('{\u0022src\u0022:\u0022https:\\\/\\\/seiryuu.vid-cdn.xyz\\\/abc\\\/master.m3u8\u0022,\u0022subtitles\u0022:[{\u0022title\u0022:\u0022English (CC)\u0022,\u0022format\u0022:\u0022ass\u0022,\u0022language\u0022:\u0022en\u0022,\u0022default\u0022:false,\u0022file\u0022:\u0022https:\\\/\\\/seiryuu.vid-cdn.xyz\\\/abc\\\/4_en.ass\u0022},{\u0022title\u0022:\u0022English (US)\u0022,\u0022format\u0022:\u0022ass\u0022,\u0022language\u0022:\u0022en\u0022,\u0022default\u0022:true,\u0022file\u0022:\u0022https:\\\/\\\/seiryuu.vid-cdn.xyz\\\/abc\\\/3_en.ass\u0022},{\u0022title\u0022:\u0022Arabic (Saudi Arabia)\u0022,\u0022format\u0022:\u0022ass\u0022,\u0022language\u0022:\u0022ar\u0022,\u0022default\u0022:false,\u0022file\u0022:\u0022https:\\\/\\\/seiryuu.vid-cdn.xyz\\\/abc\\\/0_ar.ass\u0022}]}'))</script>"#;
+        let (src, subs) = parse_anizone_episode_player(ep_html).expect("should parse AniZone player");
+        assert_eq!(src, "https://seiryuu.vid-cdn.xyz/abc/master.m3u8");
+        let en = subs.iter().find(|s| s.code == "eng").expect("English track");
+        assert_eq!(en.url, "https://seiryuu.vid-cdn.xyz/abc/3_en.ass", "non-CC default English should be primary");
+        assert!(subs.iter().any(|s| s.code == "ara" && s.url.ends_with("0_ar.ass")));
+    }
+
+    #[test]
+    fn test_animeonsen_cookie_decode_and_mpd_parsing() {
+        // Encode "eyJhbGciOiJSUzI1NiJ9" shifted by -1 per char, then base64 + percent-encoded '='
+        let target_jwt = "eyJhbGciOiJSUzI1NiJ9.payload_test";
+        let shifted_down: String = target_jwt
+            .chars()
+            .map(|c| char::from_u32(c as u32 - 1).unwrap())
+            .collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(shifted_down.as_bytes());
+        let cookie_val = b64.replace('=', "%3D");
+        assert_eq!(
+            decode_animeonsen_session_cookie(&cookie_val).as_deref(),
+            Some(target_jwt)
+        );
+
+        let mpd_xml = r#"<?xml version="1.0"?><MPD><Period><AdaptationSet contentType="audio"><Representation id="1" mimeType="audio/mp4" bandwidth="128000"><SegmentTemplate initialization="audio_init$RepresentationID$.m4s" /></Representation></AdaptationSet><AdaptationSet contentType="video"><Representation id="0" mimeType="video/mp4" width="1280" height="720" bandwidth="1500000"><SegmentTemplate initialization="stream_init$RepresentationID$.m4s" /></Representation></AdaptationSet></Period></MPD>"#;
+        let (quals, init_seg) = parse_dash_mpd_qualities(
+            "https://cdn.animeonsen.xyz/video/mp4-dash/abc/1/manifest.mpd",
+            mpd_xml,
+        );
+        assert_eq!(quals.len(), 1);
+        assert_eq!(quals[0].label, "720p");
+        assert_eq!(quals[0].height, Some(720));
+        assert_eq!(quals[0].tbr_kbps, Some(1500));
+        assert_eq!(
+            init_seg.as_deref(),
+            Some("https://cdn.animeonsen.xyz/video/mp4-dash/abc/1/stream_init0.m4s")
+        );
+        assert_eq!(resolve_lang_meta("", "ar-ME").0, "ara");
+        assert_eq!(resolve_lang_meta("", "es-LA").0, "spa-419");
+        assert_eq!(provider_family_key("anizone"), "anizone");
+        assert_eq!(provider_family_key("animeonsen"), "animeonsen");
+        assert_eq!(provider_family_from_referer("https://anizone.to/"), Some("anizone"));
+        assert_eq!(provider_family_from_referer("https://www.animeonsen.xyz/"), Some("animeonsen"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_anizone_and_animeonsen_resolve_frieren_ep1() {
+        let client = build_http_client(false, 12);
+        let identity = AnimeSearchIdentity {
+            anilist_id: 154587,
+            mal_id: Some(52991),
+            title_english: Some("Frieren: Beyond Journey's End".to_string()),
+            title_romaji: "Sousou no Frieren".to_string(),
+            title_native: Some("葬送のフリーレン".to_string()),
+            synonyms: vec!["Frieren".to_string()],
+            season_year: Some(2023),
+            expected_episodes: Some(28),
+            format: Some("TV".to_string()),
+        };
+
+        let (az_sub, az_dub, ao_sub) = tokio::join!(
+            fetch_anizone_provider(&client, &identity, 1, false),
+            fetch_anizone_provider(&client, &identity, 1, true),
+            fetch_animeonsen_provider(&client, &identity, 1, false),
+        );
+
+        let (az_info, az_prov) = az_sub.expect("AniZone Sub should resolve Frieren Ep 1");
+        println!(
+            "LIVE AniZone Sub: res={:?} quals={} subs={} dub_avail={}",
+            az_prov.verified_res,
+            az_prov.qualities.len(),
+            az_info.subtitles.len(),
+            az_prov.supports_dub
+        );
+        assert!(az_prov.is_verified);
+        assert!(!az_prov.qualities.is_empty());
+        assert!(az_info.subtitles.iter().any(|s| s.code == "eng"));
+        assert!(az_info.subtitles.iter().any(|s| s.code == "ara"));
+
+        let (_, az_dub_prov) = az_dub.expect("AniZone Dub should resolve Frieren Ep 1");
+        println!(
+            "LIVE AniZone Dub: res={:?} audio_urls={:?}",
+            az_dub_prov.verified_res,
+            az_dub_prov.qualities.first().map(|q| &q.audio_urls)
+        );
+        assert!(az_dub_prov.supports_dub);
+
+        let (ao_info, ao_prov) = ao_sub.expect("AnimeOnsen Sub should resolve Frieren Ep 1");
+        println!(
+            "LIVE AnimeOnsen Sub: res={:?} quals={} subs={} headers={}",
+            ao_prov.verified_res,
+            ao_prov.qualities.len(),
+            ao_info.subtitles.len(),
+            ao_prov.extra_http_headers.len()
+        );
+        assert!(ao_prov.is_verified);
+        assert!(!ao_prov.extra_http_headers.is_empty());
+        assert!(ao_info.subtitles.iter().any(|s| s.code == "eng"));
+        assert!(ao_info.subtitles.iter().any(|s| s.code == "ara"));
     }
 }

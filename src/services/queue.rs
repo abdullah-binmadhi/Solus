@@ -1047,6 +1047,11 @@ pub async fn resolve_item_prefetch(
         is_sprout: false,
         video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
         referer: stream_info.providers.first().and_then(|p| p.referer.clone()),
+        extra_http_headers: stream_info
+            .providers
+            .first()
+            .map(|p| p.extra_http_headers.clone())
+            .unwrap_or_default(),
         audio_urls: chosen_audio_urls,
         has_demuxed_audio: chosen_demuxed,
         embedded_sub: first_embedded,
@@ -1139,6 +1144,7 @@ mod tests {
                 is_sprout: false,
                 video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
                 referer: None,
+                extra_http_headers: Vec::new(),
                 audio_urls: Vec::new(),
                 has_demuxed_audio: false,
                 embedded_sub: Default::default(),
